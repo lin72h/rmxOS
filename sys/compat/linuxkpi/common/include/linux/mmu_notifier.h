@@ -1,6 +1,9 @@
 /*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
  * Copyright (c) 2017 Mark Johnston <markj@FreeBSD.org>
  * All rights reserved.
+ * Copyright (c) 2026 The FreeBSD Foundation
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -27,29 +30,30 @@
 #ifndef _LINUXKPI_LINUX_MMU_NOTIFIER_H_
 #define	_LINUXKPI_LINUX_MMU_NOTIFIER_H_
 
-#include <sys/types.h>
-#include <sys/time.h>
-
 #include <linux/compiler.h>
+#include <linux/err.h>
+#include <linux/errno.h>
+#include <linux/interval_tree.h>
+#include <linux/kernel.h>
 #include <linux/list.h>
-#include <linux/types.h>
-
-struct mm_struct;
-
-struct mmu_notifier {
-};
+#include <linux/mm_types.h>
+#include <linux/rcupdate.h>
 
 /*
- * Provides the <linux/mmu_notifier.h> MMU interval notifier API on FreeBSD.
- *
- * FreeBSD has no VM hook for per-mapping address-space changes (munmap(),
- * mprotect(), copy-on-write, page reclaim).  The only invalidation delivered
- * is MMU_NOTIFY_RELEASE over [0, ULONG_MAX) when the owning process's address
- * space exits or is replaced by exec (last mm reference).  To remain safe,
- * hmm_range_fault() holds the returned pages until the notifier is invalidated
- * or removed: a device may continue observing the previous pages after an
- * munmap(), but never memory that has been freed and reused.
+ * MMU notifiers, see Linux include/linux/mmu_notifier.h and
+ * mm/mmu_notifier.c.  They are implemented on top of the vm_map
+ * notifiers of the FreeBSD VM: the notifier state of an mm_struct is bound
+ * to the vmspace of the process that first subscribes, and invalidations
+ * are reported when the mappings of that vmspace are removed, write
+ * protected (including copy-on-write at fork) or discarded with
+ * madvise(2).  Invalidations are always blockable.
  */
+
+struct mmu_notifier;
+struct mmu_notifier_range;
+struct mmu_interval_notifier;
+struct mmu_notifier_subscriptions;
+
 enum mmu_notifier_event {
 	MMU_NOTIFY_UNMAP = 0,
 	MMU_NOTIFY_CLEAR,
@@ -72,28 +76,45 @@ struct mmu_notifier_range {
 	void *owner;
 };
 
-struct mmu_interval_notifier;
+struct mmu_notifier_ops {
+	void	(*release)(struct mmu_notifier *, struct mm_struct *);
+	int	(*invalidate_range_start)(struct mmu_notifier *,
+		    const struct mmu_notifier_range *);
+	void	(*invalidate_range_end)(struct mmu_notifier *,
+		    const struct mmu_notifier_range *);
+	struct mmu_notifier *(*alloc_notifier)(struct mm_struct *);
+	void	(*free_notifier)(struct mmu_notifier *);
+};
+
+struct mmu_notifier {
+	struct hlist_node hlist;
+	const struct mmu_notifier_ops *ops;
+	struct mm_struct *mm;
+	struct rcu_head rcu;
+	unsigned int users;
+};
 
 struct mmu_interval_notifier_ops {
-	bool (*invalidate)(struct mmu_interval_notifier *interval_sub,
-	    const struct mmu_notifier_range *range, unsigned long cur_seq);
+	bool	(*invalidate)(struct mmu_interval_notifier *,
+		    const struct mmu_notifier_range *, unsigned long);
 };
 
 struct mmu_interval_notifier {
+	struct interval_tree_node interval_tree;
 	const struct mmu_interval_notifier_ops *ops;
 	struct mm_struct *mm;
+	struct hlist_node deferred_item;
 	unsigned long invalidate_seq;
-	/* LinuxKPI private. */
-	unsigned long lkpi_start;
-	unsigned long lkpi_last;
-	struct list_head lkpi_entry;	/* all notifiers */
-	struct list_head lkpi_holds;	/* pages held by hmm_range_fault() */
-	/* The process that inserted it; vmspace for identity only. */
-	void *lkpi_vmspace;		/* NULL once released or removed */
-	pid_t lkpi_pid;
-	struct timeval lkpi_pstart;
-	int lkpi_busy;			/* invalidate() running */
+	/* LinuxKPI private, see linux_mmu_notifier.c. */
+	int lkpi_deferred_op;
+	struct vm_page **lkpi_held;
 };
+
+static inline int
+mm_has_notifiers(struct mm_struct *mm)
+{
+	return (READ_ONCE(mm->notifier_subscriptions) != NULL);
+}
 
 static inline bool
 mmu_notifier_range_blockable(const struct mmu_notifier_range *range)
@@ -101,33 +122,62 @@ mmu_notifier_range_blockable(const struct mmu_notifier_range *range)
 	return ((range->flags & MMU_NOTIFIER_RANGE_BLOCKABLE) != 0);
 }
 
-int mmu_interval_notifier_insert(struct mmu_interval_notifier *interval_sub,
-    struct mm_struct *mm, unsigned long start, unsigned long length,
-    const struct mmu_interval_notifier_ops *ops);
-void mmu_interval_notifier_remove(struct mmu_interval_notifier *interval_sub);
-unsigned long mmu_interval_read_begin(
-    struct mmu_interval_notifier *interval_sub);
+int	mmu_notifier_register(struct mmu_notifier *, struct mm_struct *);
+int	__mmu_notifier_register(struct mmu_notifier *, struct mm_struct *);
+void	mmu_notifier_unregister(struct mmu_notifier *, struct mm_struct *);
+struct mmu_notifier *mmu_notifier_get_locked(const struct mmu_notifier_ops *,
+	    struct mm_struct *);
+void	mmu_notifier_put(struct mmu_notifier *);
+void	mmu_notifier_synchronize(void);
 
-/* Under the lock that also serializes mmu_interval_read_retry(). */
+static inline struct mmu_notifier *
+mmu_notifier_get(const struct mmu_notifier_ops *ops, struct mm_struct *mm)
+{
+	struct mmu_notifier *mn;
+
+	down_write(&mm->mmap_sem);
+	mn = mmu_notifier_get_locked(ops, mm);
+	up_write(&mm->mmap_sem);
+	return (mn);
+}
+
+int	mmu_interval_notifier_insert(struct mmu_interval_notifier *,
+	    struct mm_struct *, unsigned long, unsigned long,
+	    const struct mmu_interval_notifier_ops *);
+int	mmu_interval_notifier_insert_locked(struct mmu_interval_notifier *,
+	    struct mm_struct *, unsigned long, unsigned long,
+	    const struct mmu_interval_notifier_ops *);
+void	mmu_interval_notifier_remove(struct mmu_interval_notifier *);
+unsigned long mmu_interval_read_begin(struct mmu_interval_notifier *);
+
+/*
+ * Called by the invalidate() callback, under the driver lock that is also
+ * held around mmu_interval_read_retry().  cur_seq is always odd.
+ */
 static inline void
-mmu_interval_set_seq(struct mmu_interval_notifier *interval_sub,
-    unsigned long cur_seq)
+mmu_interval_set_seq(struct mmu_interval_notifier *mni, unsigned long cur_seq)
 {
-	WRITE_ONCE(interval_sub->invalidate_seq, cur_seq);
+	WRITE_ONCE(mni->invalidate_seq, cur_seq);
 }
 
+/*
+ * End a read side critical section started by mmu_interval_read_begin().
+ * Returns true if the range was invalidated in between and the caller must
+ * retry.  Must be called with the driver lock held.
+ */
 static inline bool
-mmu_interval_read_retry(struct mmu_interval_notifier *interval_sub,
-    unsigned long seq)
+mmu_interval_read_retry(struct mmu_interval_notifier *mni, unsigned long seq)
 {
-	return (interval_sub->invalidate_seq != seq);
+	return (mni->invalidate_seq != seq);
 }
 
+/* Lockless and racy variant of mmu_interval_read_retry(). */
 static inline bool
-mmu_interval_check_retry(struct mmu_interval_notifier *interval_sub,
-    unsigned long seq)
+mmu_interval_check_retry(struct mmu_interval_notifier *mni, unsigned long seq)
 {
-	return (READ_ONCE(interval_sub->invalidate_seq) != seq);
+	return (READ_ONCE(mni->invalidate_seq) != seq);
 }
+
+void	linux_mmu_notifier_subscriptions_destroy(struct mm_struct *);
 
 #endif /* _LINUXKPI_LINUX_MMU_NOTIFIER_H_ */

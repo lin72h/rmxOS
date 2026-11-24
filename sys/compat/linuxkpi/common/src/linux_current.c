@@ -34,6 +34,7 @@
 #include <linux/compat.h>
 #include <linux/completion.h>
 #include <linux/mm.h>
+#include <linux/mmu_notifier.h>
 #include <linux/kthread.h>
 #include <linux/moduleparam.h>
 #include <linux/uaccess.h>
@@ -274,6 +275,7 @@ linux_mm_dtor(struct mm_struct *mm)
 {
 	struct lkpi_mm_entry *me;
 
+	linux_mmu_notifier_subscriptions_destroy(mm);
 	mtx_lock(&lkpi_mm_mtx);
 	TAILQ_FOREACH(me, &lkpi_mm_hash[lkpi_mm_hash_of(mm)], link) {
 		if (me->mm == mm) {

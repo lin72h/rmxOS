@@ -25,6 +25,7 @@ SRCS=	linux_compat.c \
 	linux_math.c \
 	linux_mempool.c \
 	linux_netdev.c \
+	linux_mmu_notifier.c \
 	linux_page.c \
 	linuxkpi_page_pool.c \
 	linux_pci.c \
