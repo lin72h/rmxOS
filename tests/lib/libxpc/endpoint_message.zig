@@ -45,6 +45,13 @@
 // reply. The cases look up xpc_dictionary_set_fd, xpc_dictionary_dup_fd,
 // xpc_array_set_fd and xpc_array_dup_fd with dlsym, so that a row on the
 // base library reports a result.
+//
+// op-856 adds two. fdInRequest: an fd value in a request made with a reply
+// expected (the send-once reply right first, then the file), to a forked
+// child that writes through it and answers with a plain value.
+// fdAfterInterruptedSend: an fd value in a message whose send waits on a
+// full port and is interrupted once by a signal the sending thread handles;
+// the sender's descriptors are as before the send once it completes.
 const std = @import("std");
 const c = @cImport({
     @cInclude("sys/cdefs.h");
@@ -61,6 +68,7 @@ const c = @cImport({
     @cInclude("sys/sysctl.h");
     @cInclude("sys/user.h");
     @cInclude("sys/wait.h");
+    @cInclude("sys/thr.h");
     @cInclude("dlfcn.h");
     @cInclude("fcntl.h");
     @cInclude("poll.h");
@@ -2174,18 +2182,21 @@ fn childFdPeer(_: ?*anyopaque, peer: O, o: O) callconv(.c) void {
         reply(peer, o, 61, null, 0, 0);
         return;
     }
-    if (code != 62) return;
+    // 62: fdInMessage's message; 65: fdInRequest's request (op-856).
+    if (code != 62 and code != 65) return;
     const got = newPipes(&child_before);
-    fact(child_case, "child_data_beside", 1, @intFromBool(hasPayload(o)));
+    if (code == 62) fact(child_case, "child_data_beside", 1, @intFromBool(hasPayload(o)));
     fact(child_case, "child_received_pipe_descriptors", 1, got.count);
     fact(child_case, "child_copy_cloexec", 1, if (got.count == 1) cloexec(got.fd) else 0);
     const fd = dupFd(o, "fd");
     fact(child_case, "child_dup_open", 1, @intFromBool(fd >= 0));
     if (fd >= 0) {
         _ = c.printf("xpc_b0 case=%s observed child_copy=%d child_dup=%d dup_fd_flags=%d\n", child_case, got.fd, fd, c.fcntl(fd, c.F_GETFD));
-        fact(child_case, "child_byte_written", 1, @intFromBool(writeByte(fd, 'F')));
+        fact(child_case, "child_byte_written", 1, @intFromBool(writeByte(fd, if (code == 62) 'F' else 'Q')));
         _ = c.close(fd);
     }
+    // The request's answer is a plain value: the reply carries no descriptor.
+    if (code == 65) reply(peer, o, 65, null, 0, 0);
     _ = c.fflush(null);
     bump(&child_messages);
 }
@@ -2404,20 +2415,315 @@ fn fdInReply(_: [*c]const c.atf_tc_t) callconv(.c) void {
     conclude(case);
 }
 
+// ---- fdInRequest (op-856) --------------------------------------------------------
+//
+// A request made with a reply expected carries a pipe's write end: its body
+// is the send-once reply right first, then the file. fdInMessage's forked
+// child serves it (code 65): it takes the descriptor with
+// xpc_dictionary_dup_fd, writes one byte, closes its copy and replies with a
+// plain value. The parent reads the byte from the pipe and receives the
+// reply. Each side's descriptors other than port names are back to where
+// they started once its objects are released: the child's as in
+// fdInMessage, the parent's from before the request was built to after the
+// reply.
+fn fdInRequest(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    const case = "fdInRequest";
+    fdLibrary(case);
+    var buf: [96]u8 = undefined;
+    const name = std.fmt.bufPrintZ(&buf, "org.rmxos.op856.fdrequest.{d}", .{c.getpid()}) catch unreachable;
+    const data = makePipe();
+    // Fork before this process uses libdispatch or libxpc.
+    const child = forkFdChild(case, name.ptr, data);
+    const served = readByte(child.ready, 'r', 3000);
+    fact(case, "child_serving", 1, @intFromBool(served));
+    if (!served) {
+        stopChild(child.pid);
+        conclude(case);
+    }
+    named_events.init();
+    const conn = xpc_connection_create_mach_service(name.ptr, dispatch_queue_create("op856.fdrequest.client", null), 0);
+    need(conn != null, "client of the child's service");
+    setHandler(conn, &recordInto, &named_events, newEnd("fdrequest_client"));
+    xpc_connection_resume(conn);
+    const w = &calls[0];
+    w.init();
+    call(conn, dict(61, OP_REQUEST), w, &callDone);
+    const warm = waitMs(&w.sem, LIMIT_MS);
+    fact(case, "warmup_reply", 61, if (warm) w.code else NONE);
+    var before: Names = undefined;
+    names(&before);
+    const m = dict(65, 0);
+    setFd(m, "fd", data[1]);
+    const k = &calls[1];
+    k.init();
+    call(conn, m, k, &callDone);
+    const done = waitMs(&k.sem, LIMIT_MS);
+    fact(case, "byte_from_child", 1, @intFromBool(readByte(data[0], 'Q', 2000)));
+    fact(case, "reply_value", 65, if (done) k.code else NONE);
+    descriptorsBack(case, "parent_descriptors_back", &before);
+    fact(case, "child_checked", 1, @intFromBool(readByte(child.ready, 'k', 7000)));
+    fact(case, "send_interrupted", 0, named_events.tally(INTERRUPTED));
+    retire(conn);
+    finalEvents(case);
+    const stopped = writeByte(child.stop, 's');
+    const status = reap(child.pid, 4000);
+    if (status == null) stopChild(child.pid);
+    fact(case, "child_stop_sent", 1, @intFromBool(stopped));
+    fact(case, "child_exit_status", 0, if (status) |st| @intCast(st) else NONE);
+    _ = c.close(child.ready);
+    _ = c.close(child.stop);
+    closePipe(data);
+    conclude(case);
+}
+
+// ---- fdAfterInterruptedSend (op-856) ---------------------------------------------
+//
+// An fd value in a message whose send is interrupted. A port with no reader
+// (a listener that is never resumed, which wireRecords also reads) holds
+// five plain messages, its queue limit, so the next send to it waits. A
+// client sends it one dictionary holding a pipe's write end; libxpc's send
+// runs on the client's send queue, on a libdispatch thread, and waits in the
+// kernel (ipc_mqueue_send). The case picks that thread as the one in the
+// Mach wait (wmesg "thread_block") that was not in it before the send, and
+// sends it SIGUSR1, which it handles: the send returns MACH_SEND_INTERRUPTED
+// once, and the kernel gives the message back to its sender
+// (ipc_kmsg_copyout_pseudo), each file as a new descriptor of the sender's,
+// made for the message. Then the case reads the port.
+//
+// That the send was in progress when the handler ran: the handler runs on
+// the picked thread while a flag is set, which the case sets before the send
+// and clears after the send's barrier returns; the port holds its five
+// plain messages at the signal and after the handler; and the picked thread
+// waits again after it. Facts: the dictionary arrives once, a byte written
+// through its received file reaches the pipe, and the sender's descriptors
+// other than port names are as before the message was built (expected=
+// before, observed= after). A resend that moves the descriptors made for the
+// message, as libmach's does for mach_msg_send, leaves each open: the count
+// is then higher by the message's files. The handler stores atomics only;
+// the case reads the port and the thread list from its own thread.
+const FILL_ID: c_int = 856;
+const FILLS: u64 = 5; // MACH_PORT_QLIMIT_DEFAULT
+const MACH_WAIT = "thread_block"; // thread_block's msleep (sys/compat/mach/mach_thread.c), cut to WMESGLEN
+var usr1_runs: u64 = 0;
+var usr1_tid: u64 = 0;
+var usr1_flag: u64 = 0;
+var send_flag: u64 = 0;
+fn onUsr1(_: c_int) callconv(.c) void {
+    var tid: c_long = 0;
+    _ = c.thr_self(&tid);
+    put(&usr1_tid, @intCast(tid));
+    put(&usr1_flag, load(&send_flag));
+    bump(&usr1_runs);
+}
+const Queue = struct { rc: c_int = -1, count: u64 = 0, limit: u64 = 0 };
+fn queued(port: u32) Queue {
+    var st = std.mem.zeroes(c.mach_port_status_t);
+    var n: c.mach_msg_type_number_t = @sizeOf(c.mach_port_status_t) / @sizeOf(c.natural_t);
+    const rc = c.mach_port_get_attributes(c.mach_task_self(), port, c.MACH_PORT_RECEIVE_STATUS, @ptrCast(&st), &n);
+    return .{ .rc = rc, .count = st.mps_msgcount, .limit = st.mps_qlimit };
+}
+// One plain message, a header only, from the receive right's own name.
+fn fill(port: u32) c_int {
+    var h = std.mem.zeroes(c.mach_msg_header_t);
+    h.msgh_bits = c.MACH_MSGH_BITS(c.MACH_MSG_TYPE_MAKE_SEND, 0);
+    h.msgh_size = @sizeOf(c.mach_msg_header_t);
+    h.msgh_remote_port = port;
+    h.msgh_id = FILL_ID;
+    return c.mach_msg(&h, c.MACH_SEND_MSG | c.MACH_SEND_TIMEOUT, h.msgh_size, 0, 0, 0, 0);
+}
+// The task's threads (kinfo_proc records with KERN_PROC_INC_THREAD): each
+// one's id, wait message and whether its mask blocks SIGUSR1.
+const Thread = struct { tid: u64 = 0, wmesg: [16]u8 = @splat(0), blocks_usr1: bool = false };
+const Threads = struct { t: [256]Thread = undefined, n: usize = 0 };
+var threads_before: Threads = .{};
+var threads_now: Threads = .{};
+var thread_record: c.struct_kinfo_proc = undefined;
+fn listThreads(s: *Threads) void {
+    s.n = 0;
+    var mib = [_]c_int{ c.CTL_KERN, c.KERN_PROC, c.KERN_PROC_PID | c.KERN_PROC_INC_THREAD, c.getpid() };
+    var size: usize = 0;
+    need(c.sysctl(&mib, mib.len, null, &size, null, 0) == 0, "thread list size");
+    size += 8 * @sizeOf(c.struct_kinfo_proc);
+    const bytes: [*]u8 = @ptrCast(c.malloc(size) orelse c.atf_tc_fail("setup: thread list buffer"));
+    defer c.free(bytes);
+    need(c.sysctl(&mib, mib.len, bytes, &size, null, 0) == 0, "thread list");
+    const rec = @sizeOf(c.struct_kinfo_proc);
+    need(size % rec == 0, "thread records of kinfo_proc's size");
+    var off: usize = 0;
+    while (off < size) : (off += rec) {
+        need(s.n < s.t.len, "threads fit the list");
+        @memcpy(std.mem.asBytes(&thread_record), bytes[off..][0..rec]);
+        const k = &thread_record;
+        need(k.ki_structsize == rec, "thread record structsize");
+        var t: Thread = .{ .tid = @intCast(k.ki_tid) };
+        const w = std.mem.sliceTo(&k.ki_wmesg, 0);
+        const shown = @min(w.len, t.wmesg.len - 1);
+        @memcpy(t.wmesg[0..shown], w[0..shown]);
+        t.blocks_usr1 = c.sigismember(&k.ki_sigmask, c.SIGUSR1) == 1;
+        s.t[s.n] = t;
+        s.n += 1;
+    }
+}
+fn machWait(t: *const Thread) bool {
+    const w = std.mem.sliceTo(&t.wmesg, 0);
+    return w.len >= 8 and std.mem.startsWith(u8, MACH_WAIT, w);
+}
+fn findThread(s: *const Threads, tid: u64) ?*const Thread {
+    for (s.t[0..s.n]) |*t| if (t.tid == tid) return t;
+    return null;
+}
+// The threads in the Mach wait in now that were not in it in before.
+const Waiters = struct { n: u64 = 0, tid: u64 = 0 };
+fn newWaiters(before: *const Threads, now: *const Threads) Waiters {
+    var r: Waiters = .{};
+    for (now.t[0..now.n]) |*t| {
+        if (!machWait(t)) continue;
+        if (findThread(before, t.tid)) |b| if (machWait(b)) continue;
+        r.n += 1;
+        r.tid = t.tid;
+    }
+    return r;
+}
+fn printThreads(case: [*:0]const u8, label: [*:0]const u8, s: *const Threads) void {
+    for (s.t[0..s.n]) |*t| _ = c.printf("xpc_b0 case=%s %s thread=%llu wmesg=%s blocks_usr1=%u\n", case, label, t.tid, @as([*c]const u8, &t.wmesg), @as(c_uint, @intFromBool(t.blocks_usr1)));
+    _ = c.fflush(null);
+}
+// Every message the port holds, read and released.
+fn drainPort(port: u32) void {
+    while (receiveWire(port, 200) == 0) c.mach_msg_destroy(@ptrCast(&wire));
+}
+fn fdAfterInterruptedSend(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    const case = "fdAfterInterruptedSend";
+    // The handler, and SIGUSR1 unblocked in this thread before libdispatch
+    // makes a thread: its threads take their creator's mask.
+    var action = std.mem.zeroes(c.struct_sigaction);
+    action.__sigaction_u.__sa_handler = &onUsr1;
+    _ = c.sigemptyset(&action.sa_mask);
+    need(c.sigaction(c.SIGUSR1, &action, null) == 0, "SIGUSR1 handler");
+    var mask: c.sigset_t = undefined;
+    _ = c.sigemptyset(&mask);
+    _ = c.sigaddset(&mask, c.SIGUSR1);
+    need(c.pthread_sigmask(c.SIG_UNBLOCK, &mask, null) == 0, "SIGUSR1 unblocked");
+    fdLibrary(case);
+    var port: u32 = 0;
+    const l = listenerWithPort("op856.interrupted.port", &port);
+    // Never resumed: a handler sees its INVALID and does not activate it.
+    capture_events.init();
+    setHandler(l, &recordInto, &capture_events, newEnd("interrupted_listener"));
+    quiet_events.init();
+    const conn = clientOf(l, &quiet_events);
+    // Warm-up: one plain dictionary through the client, read from the port.
+    send(conn, dict(66, 0));
+    fact(case, "warmup_received", 0, @bitCast(@as(i64, receiveWire(port, 2000))));
+    c.mach_msg_destroy(@ptrCast(&wire));
+    barrier(conn);
+    const empty = queued(port);
+    fact(case, "queue_status", 0, @bitCast(@as(i64, empty.rc)));
+    fact(case, "queue_limit", FILLS, empty.limit);
+    fact(case, "queue_empty", 0, empty.count);
+    var fills: u64 = 0;
+    for (0..FILLS) |_| fills += @intFromBool(fill(port) == 0);
+    fact(case, "plain_messages_sent", FILLS, fills);
+    fact(case, "port_at_limit_before_send", FILLS, queued(port).count);
+    const x = makePipe();
+    var before: Names = undefined;
+    names(&before);
+    listThreads(&threads_before);
+    const m = dict(67, 0);
+    setFd(m, "fd", x[1]);
+    put(&send_flag, 1);
+    send(conn, m);
+    // The sending thread: the one in the Mach wait now that was not before.
+    var found: Waiters = .{};
+    const start = nowMs();
+    while (nowMs() - start < LIMIT_MS) {
+        listThreads(&threads_now);
+        found = newWaiters(&threads_before, &threads_now);
+        if (found.n == 1) break;
+        _ = c.usleep(1_000);
+    }
+    printThreads(case, "before_send", &threads_before);
+    printThreads(case, "sending", &threads_now);
+    _ = c.printf("xpc_b0 case=%s observed new_waiters=%llu picked=%llu after_ms=%llu\n", case, found.n, found.tid, nowMs() - start);
+    _ = c.fflush(null);
+    fact(case, "one_sender_waits", 1, found.n);
+    if (found.n != 1) {
+        // No barrier: the send may still wait, and the case ends here.
+        drainPort(port);
+        closePipe(x);
+        conclude(case);
+    }
+    const pick = found.tid;
+    const sender = findThread(&threads_now, pick).?;
+    fact(case, "sender_blocks_usr1", 0, @intFromBool(sender.blocks_usr1));
+    fact(case, "port_at_limit_at_signal", FILLS, queued(port).count);
+    need(c.thr_kill(@intCast(pick), c.SIGUSR1) == 0, "SIGUSR1 to the sender");
+    _ = awaitCount(&usr1_runs, 1, LIMIT_MS);
+    fact(case, "handler_runs", 1, load(&usr1_runs));
+    fact(case, "handler_on_sender", pick, load(&usr1_tid));
+    fact(case, "flag_set_at_handler", 1, load(&usr1_flag));
+    fact(case, "port_at_limit_after_handler", FILLS, queued(port).count);
+    // The send goes on: its thread waits again.
+    var again = false;
+    const resumed = nowMs();
+    while (!again and nowMs() - resumed < LIMIT_MS) {
+        listThreads(&threads_now);
+        if (findThread(&threads_now, pick)) |t| again = machWait(t);
+        if (!again) _ = c.usleep(1_000);
+    }
+    fact(case, "sender_waits_again", 1, @intFromBool(again));
+    // Read the port: the five plain messages, then the dictionary.
+    var plain: u64 = 0;
+    for (0..FILLS) |_| {
+        if (receiveWire(port, 2000) != 0) continue;
+        const h: *c.mach_msg_header_t = @ptrCast(&wire);
+        plain += @intFromBool(h.msgh_id == FILL_ID);
+        c.mach_msg_destroy(h);
+    }
+    fact(case, "plain_messages_read", FILLS, plain);
+    const rc = receiveWire(port, 2000);
+    fact(case, "dictionary_received", 0, @bitCast(@as(i64, rc)));
+    const v = view();
+    printView(case, "interrupted", v);
+    const h: *c.mach_msg_header_t = @ptrCast(&wire);
+    fact(case, "dictionary_is_pipe_message", 1, @intFromBool(rc == 0 and h.msgh_id == XPC_PIPE_MESSAGE_ID));
+    fact(case, "dictionary_descriptors", 1, v.count);
+    fact(case, "file_disposition", PORT_SEND, v.disp[0]);
+    var byte = false;
+    if (rc == 0 and v.count == 1) byte = writeByte(@intCast(v.name[0]), 'I') and readByte(x[0], 'I', 500);
+    fact(case, "byte_through_received_file", 1, @intFromBool(byte));
+    // Its copy of the file is a descriptor: mach_msg_destroy closes it.
+    if (rc == 0) c.mach_msg_destroy(h);
+    const extra = receiveWire(port, 200);
+    if (extra == 0) c.mach_msg_destroy(@ptrCast(&wire));
+    fact(case, "no_second_copy", c.MACH_RCV_TIMED_OUT, @bitCast(@as(i64, extra)));
+    // Once the barrier returns, libxpc's send has returned.
+    barrier(conn);
+    put(&send_flag, 0);
+    descriptorsBack(case, "sender_descriptors_back", &before);
+    fact(case, "sender_descriptor_count", before.no, balance_end.no);
+    fact(case, "send_interrupted", 0, quiet_events.tally(INTERRUPTED));
+    closePipe(x);
+    retire(conn);
+    retire(l);
+    finalEvents(case);
+    conclude(case);
+}
+
 extern fn atf_tp_main(c_int, [*c][*c]u8, *const fn ([*c]c.atf_tp_t) callconv(.c) c.atf_error_t) c_int;
-// endpointInReply and fdInMessage may take 30 s (a forked child), each other 15 s.
+// endpointInReply, fdInMessage and fdInRequest may take 30 s (a forked child), each other 15 s.
 fn longHead(t: [*c]c.atf_tc_t) callconv(.c) void {
     _ = c.atf_tc_set_md_var(t, "timeout", "%s", "30");
 }
 fn shortHead(t: [*c]c.atf_tc_t) callconv(.c) void {
     _ = c.atf_tc_set_md_var(t, "timeout", "%s", "15");
 }
-var cases: [16]c.atf_tc_t = undefined;
+var cases: [18]c.atf_tc_t = undefined;
 fn add(tp: [*c]c.atf_tp_t) callconv(.c) c.atf_error_t {
-    const ids = [_][*:0]const u8{ "endpointInReply", "endpointInMessage", "endpointReleasedBeforeUse", "secondEndpoint", "endpointNames", "endpointCapRefused", "replyEndpointRefused", "fileInEndpointSlot", "endpointIndexOutOfRange", "endpointIndexTwice", "endpointsOverCapReceived", "fileInSendOnceSlot", "fdInMessage", "threeFdsWithData", "fdInArray", "fdInReply" };
-    const bodies = [_]*const fn ([*c]const c.atf_tc_t) callconv(.c) void{ &endpointInReply, &endpointInMessage, &endpointReleasedBeforeUse, &secondEndpoint, &endpointNames, &endpointCapRefused, &replyEndpointRefused, &fileInEndpointSlot, &endpointIndexOutOfRange, &endpointIndexTwice, &endpointsOverCapReceived, &fileInSendOnceSlot, &fdInMessage, &threeFdsWithData, &fdInArray, &fdInReply };
+    const ids = [_][*:0]const u8{ "endpointInReply", "endpointInMessage", "endpointReleasedBeforeUse", "secondEndpoint", "endpointNames", "endpointCapRefused", "replyEndpointRefused", "fileInEndpointSlot", "endpointIndexOutOfRange", "endpointIndexTwice", "endpointsOverCapReceived", "fileInSendOnceSlot", "fdInMessage", "threeFdsWithData", "fdInArray", "fdInReply", "fdInRequest", "fdAfterInterruptedSend" };
+    const bodies = [_]*const fn ([*c]const c.atf_tc_t) callconv(.c) void{ &endpointInReply, &endpointInMessage, &endpointReleasedBeforeUse, &secondEndpoint, &endpointNames, &endpointCapRefused, &replyEndpointRefused, &fileInEndpointSlot, &endpointIndexOutOfRange, &endpointIndexTwice, &endpointsOverCapReceived, &fileInSendOnceSlot, &fdInMessage, &threeFdsWithData, &fdInArray, &fdInReply, &fdInRequest, &fdAfterInterruptedSend };
     for (&cases, ids, bodies, 0..) |*tc, id, body, i| {
-        const long = i == 0 or body == &fdInMessage;
+        const long = i == 0 or body == &fdInMessage or body == &fdInRequest;
         var err = c.atf_tc_init(tc, id, if (long) &longHead else &shortHead, body, null, c.atf_tp_get_config(tp));
         if (c.atf_is_error(err)) return err;
         err = c.atf_tp_add_tc(tp, tc);
