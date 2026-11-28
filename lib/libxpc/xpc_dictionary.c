@@ -696,6 +696,25 @@ xpc_dictionary_set_uuid(xpc_object_t xdict, const char *key, const uuid_t uuid)
 }
 
 void
+xpc_dictionary_set_fd(xpc_object_t xdict, const char *key, int fd)
+{
+	xpc_object_t value;
+
+	value = xpc_fd_create(fd);
+	if (value == NULL)
+		return;
+	xpc_dictionary_set_value(xdict, key, value);
+	xpc_release(value);
+}
+
+int
+xpc_dictionary_dup_fd(xpc_object_t xdict, const char *key)
+{
+
+	return (xpc_fd_dup(xpc_dictionary_get_value(xdict, key)));
+}
+
+void
 xpc_dictionary_set_string(xpc_object_t xdict, const char *key, const char *value)
 {
 	struct xpc_object *xo, *xotmp;

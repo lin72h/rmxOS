@@ -253,11 +253,13 @@ xpc_array_set_uuid(xpc_object_t xarray, size_t index, const uuid_t value)
 void
 xpc_array_set_fd(xpc_object_t xarray, size_t index, int value)
 {
-	struct xpc_object *xo, *xotmp;
+	xpc_object_t xotmp;
 
-	xo = xarray;
-	//xotmp = xpc_fd_create(value);
-	return (xpc_array_set_value(xarray, index, xotmp));
+	xotmp = xpc_fd_create(value);
+	if (xotmp == NULL)
+		return;
+	xpc_array_set_value(xarray, index, xotmp);
+	xpc_release(xotmp);
 }
 
 void
@@ -343,8 +345,8 @@ xpc_array_get_string(xpc_object_t xarray, size_t index)
 int
 xpc_array_dup_fd(xpc_object_t array, size_t index)
 {
-	/* XXX */
-	return (-1);
+
+	return (xpc_fd_dup(xpc_array_get_value(array, index)));
 }
 
 xpc_connection_t

@@ -502,7 +502,9 @@ xpc_fd_create(int fd)
 	struct xpc_object *xo;
 	xpc_u val;
 
-	if (fd < 0 || (val.fd = dup(fd)) < 0)
+	memset(&val, 0, sizeof(val));
+	/* Descriptor zero is MACH_PORT_NULL in a Mach message. */
+	if (fd < 0 || (val.fd = fcntl(fd, F_DUPFD_CLOEXEC, 1)) < 0)
 		return (NULL);
 	if ((xo = _xpc_prim_create(_XPC_TYPE_FD, val, 1)) == NULL)
 		(void)close(val.fd);
