@@ -88,15 +88,20 @@ _Static_assert(offsetof(struct xpc_request_message, size) == 40,
 
 /*
  * The wire of any message (xpc_pipe_send_msg, xpc_pipe_decode). A dictionary
- * without endpoints, sent without a reply right, is a simple message: struct
- * xpc_message, the packed list at 40. Any other is complex: the header, a
- * body of n port descriptors (12 bytes each in a user message), padding to a
- * multiple of 8, size and ID, then the list. A request's first descriptor is
- * its send-once reply right (MAKE_SEND_ONCE, received as PORT_SEND_ONCE);
- * every other descriptor is an endpoint's send right (COPY_SEND, received as
- * PORT_SEND), in walk order, and the list holds each endpoint as its index
- * among the endpoint descriptors: the same list whichever form carries it.
- * One descriptor is struct xpc_request_message, op-757's request wire.
+ * without endpoints or files, sent without a reply right, is a simple
+ * message: struct xpc_message, the packed list at 40. Any other is complex:
+ * the header, a body of n port descriptors (12 bytes each in a user message),
+ * padding to a multiple of 8, size and ID, then the list. A request's first
+ * descriptor is its send-once reply right (MAKE_SEND_ONCE, received as
+ * PORT_SEND_ONCE). Each endpoint's send right follows (COPY_SEND, received as
+ * PORT_SEND), in walk order, then each file's descriptor (COPY_SEND, which
+ * our kernel takes as a copy of the file: ipc_entry_file_to_port; received as
+ * PORT_SEND, a new descriptor with no Mach entry), in walk order. The list
+ * holds each endpoint as its index among the endpoint descriptors
+ * (NV_TYPE_ENDPOINT) and each file as its index among the file descriptors
+ * (NV_TYPE_FD_INDEX): the same list whichever form carries it. The receiver
+ * counts each kind from the list, so a message without files keeps op-796's
+ * wire. One descriptor is struct xpc_request_message, op-757's request wire.
  */
 #define XPC_WIRE_DESCRIPTORS	\
     (sizeof(mach_msg_header_t) + sizeof(mach_msg_body_t))
@@ -108,7 +113,7 @@ _Static_assert(offsetof(struct xpc_message, data) == 40,
     "a simple message's list follows header, size and ID");
 _Static_assert(XPC_WIRE_DATA(1) == offsetof(struct xpc_request_message, data),
     "one descriptor keeps op-757's request wire");
-_Static_assert(XPC_WIRE_DATA(XPC_MAX_ENDPOINTS + 1) < MAX_RECV,
+_Static_assert(XPC_WIRE_DATA(XPC_MAX_ENDPOINTS + XPC_MAX_FDS + 1) < MAX_RECV,
     "every descriptor fits the stack buffer");
 
 struct xpc_recv_message {
@@ -185,10 +190,10 @@ xpc_array_destroy(struct xpc_object *dict)
 
 /*
  * The dictionary's nvlist bytes in a buffer of their own, *size of them, for
- * the caller to free; NULL when the list cannot be packed (nvlist_pack_buffer
- * refuses any descriptor). The list goes on every path, and with it every copy
- * xpc2nv made, a descriptor's duplicate included. ports gets the endpoints'
- * names, which stay their objects' (the send copies them).
+ * the caller to free; NULL when the list cannot be packed. The list goes on
+ * every path, and with it every copy xpc2nv made. ports gets the endpoints'
+ * names and the files' descriptors, which stay their objects' (the send
+ * copies them).
  */
 static void *
 xpc_pack(struct xpc_object *xo, size_t *size, struct xpc_port_table *ports)
@@ -198,6 +203,7 @@ xpc_pack(struct xpc_object *xo, size_t *size, struct xpc_port_table *ports)
 
 	ports->xpt_count = 0;
 	ports->xpt_taken = 0;
+	ports->xpt_fd_count = 0;
 	nv = xpc2nv(xo, ports);
 	if (nv == NULL) {
 		errno = ENOMEM;
@@ -558,14 +564,15 @@ xpc_send_kept(kern_return_t kr)
  * made from local in the header's reply slot when local is not null. When
  * reply is not null, a send-once right made from it is the first body port
  * descriptor; each endpoint in the dictionary, at any depth, follows as a
- * copy of its send right (the wire: XPC_WIRE_DATA). 0 only when the kernel
- * took the message and every right it names. The endpoints keep their own
- * rights whether or not the send succeeds, as do local and reply (made, not
- * moved), and dst when dst_type copies it. After a failure, *kept (when not
- * null) says whether dst's right is still the caller's: always after a
- * refusal here (the pack, more than XPC_MAX_ENDPOINTS endpoints, over the
- * cap, no buffer), and after a kernel failure only by its stage
- * (xpc_send_kept).
+ * copy of its send right, then each file as a copy of its descriptor (the
+ * wire: XPC_WIRE_DATA). 0 only when the kernel took the message and every
+ * right and file it names. The endpoints and files keep their own rights and
+ * descriptors whether or not the send succeeds, as do local and reply (made,
+ * not moved), and dst when dst_type copies it. After a failure, *kept (when
+ * not null) says whether dst's right is still the caller's: always after a
+ * refusal here (the pack, more than XPC_MAX_ENDPOINTS endpoints or
+ * XPC_MAX_FDS files, over the cap, no buffer), and after a kernel failure
+ * only by its stage (xpc_send_kept).
  */
 static int
 xpc_pipe_send_msg(xpc_object_t xobj, mach_port_t dst,
@@ -597,7 +604,15 @@ xpc_pipe_send_msg(xpc_object_t xobj, mach_port_t dst,
 		free(packed);
 		return (EMSGSIZE);
 	}
-	ndesc = ports.xpt_count + (reply != MACH_PORT_NULL ? 1 : 0);
+	if (ports.xpt_fd_count > XPC_MAX_FDS) {
+		os_log_error(xpc_pipe_log(),
+		    "send refused: a message with %zu file descriptors is over the cap of %u file descriptors",
+		    ports.xpt_fd_count, (unsigned)XPC_MAX_FDS);
+		free(packed);
+		return (EMSGSIZE);
+	}
+	ndesc = ports.xpt_count + ports.xpt_fd_count +
+	    (reply != MACH_PORT_NULL ? 1 : 0);
 	offset = ndesc == 0 ? offsetof(struct xpc_message, data) :
 	    XPC_WIRE_DATA(ndesc);
 	/*
@@ -638,6 +653,11 @@ xpc_pipe_send_msg(xpc_object_t xobj, mach_port_t dst,
 		}
 		for (i = 0; i < ports.xpt_count; i++, desc++) {
 			desc->name = ports.xpt_names[i];
+			desc->disposition = MACH_MSG_TYPE_COPY_SEND;
+			desc->type = MACH_MSG_PORT_DESCRIPTOR;
+		}
+		for (i = 0; i < ports.xpt_fd_count; i++, desc++) {
+			desc->name = ports.xpt_fds[i];
 			desc->disposition = MACH_MSG_TYPE_COPY_SEND;
 			desc->type = MACH_MSG_PORT_DESCRIPTOR;
 		}
@@ -741,24 +761,45 @@ xpc_endpoint_name_valid(mach_port_t name)
 }
 
 /*
- * A successful receive owns the header right, a request's send-once right
- * and each endpoint's send right until this helper transfers them. The
- * message is refused (EINVAL), with each of its rights released once by
- * mach_msg_destroy, before any object owns one: a complex message is a
- * request's PORT_SEND_ONCE descriptor first, or none, then up to
- * XPC_MAX_ENDPOINTS PORT_SEND descriptors, at least one descriptor in all.
- * The request's descriptor holds a send-once right or the dead name it
- * became, and each endpoint descriptor a send right or a dead name
- * (xpc_name_holds: a file in either slot is closed by mach_msg_destroy).
- * Its list must name each endpoint descriptor once (nv_endpoints_valid).
- * *idp gets the message's ID.
+ * Whether a name received in a file's PORT_SEND descriptor is a file: an
+ * open descriptor with no Mach entry (mach_port_mod_refs answers
+ * KERN_INVALID_NAME), as our kernel copies a file out
+ * (ipc_entry_port_to_file, which installs it at 16 or above). Null names no
+ * file, even with descriptor 0 open, and a send right or a dead name in a
+ * file's slot is no file.
+ */
+static bool
+xpc_fd_slot_valid(mach_port_t name)
+{
+
+	return (MACH_PORT_VALID(name) &&
+	    mach_port_mod_refs(mach_task_self(), name, MACH_PORT_RIGHT_SEND, 0) ==
+	    KERN_INVALID_NAME && fcntl((int)name, F_GETFD) != -1);
+}
+
+/*
+ * A successful receive owns the header right, a request's send-once right,
+ * each endpoint's send right and each file until this helper transfers them.
+ * The message is refused (EINVAL), with each of its rights and files released
+ * once by mach_msg_destroy, before any object owns one: a complex message is
+ * a request's PORT_SEND_ONCE descriptor first, or none, then up to
+ * XPC_MAX_ENDPOINTS + XPC_MAX_FDS PORT_SEND descriptors, at least one
+ * descriptor in all. The request's descriptor holds a send-once right or the
+ * dead name it became. The list says how many of the PORT_SEND descriptors
+ * are endpoints and how many files (nv_slots_valid): it must name each
+ * endpoint index and each file index once, from 0, the two counts adding up
+ * to the PORT_SEND descriptors. The endpoints' descriptors come first, each a
+ * send right or a dead name (xpc_name_holds: a file there is closed by
+ * mach_msg_destroy); the files' follow, each a file (xpc_fd_slot_valid). Each
+ * file is made close-on-exec before an object owns it. *idp gets the
+ * message's ID.
  */
 static int
 xpc_pipe_decode(struct xpc_recv_message *message, size_t capacity,
     bool own_reply, xpc_object_t *result, uint64_t *idp)
 {
 	mach_msg_header_t *request = &message->header;
-	mach_msg_port_descriptor_t *desc, *endpoints;
+	mach_msg_port_descriptor_t *desc, *fds;
 	struct xpc_port_table ports;
 	mach_msg_audit_trailer_t *tr;
 	struct xpc_object *xo;
@@ -774,7 +815,9 @@ xpc_pipe_decode(struct xpc_recv_message *message, size_t capacity,
 	sonce = MACH_PORT_NULL;
 	ports.xpt_count = 0;
 	ports.xpt_taken = 0;
-	endpoints = NULL;
+	ports.xpt_fd_count = 0;
+	desc = NULL;
+	ndesc = 0;
 	if (body < request->msgh_size || body > capacity ||
 	    capacity - body < sizeof(*tr))
 		goto invalid;
@@ -782,7 +825,7 @@ xpc_pipe_decode(struct xpc_recv_message *message, size_t capacity,
 		if (request->msgh_size < XPC_WIRE_DESCRIPTORS)
 			goto invalid;
 		ndesc = ((mach_msg_body_t *)(request + 1))->msgh_descriptor_count;
-		if (ndesc == 0 || ndesc > XPC_MAX_ENDPOINTS + 1)
+		if (ndesc == 0 || ndesc > XPC_MAX_ENDPOINTS + XPC_MAX_FDS + 1)
 			goto invalid;
 		offset = XPC_WIRE_DATA(ndesc);
 		if (request->msgh_size < offset)
@@ -797,17 +840,10 @@ xpc_pipe_decode(struct xpc_recv_message *message, size_t capacity,
 			desc++;
 			ndesc--;
 		}
-		if (ndesc > XPC_MAX_ENDPOINTS)
-			goto invalid;
-		endpoints = desc;
-		for (i = 0; i < ndesc; i++) {
+		for (i = 0; i < ndesc; i++)
 			if (desc[i].type != MACH_MSG_PORT_DESCRIPTOR ||
-			    desc[i].disposition != MACH_MSG_TYPE_PORT_SEND ||
-			    !xpc_endpoint_name_valid(desc[i].name))
+			    desc[i].disposition != MACH_MSG_TYPE_PORT_SEND)
 				goto invalid;
-			ports.xpt_names[i] = desc[i].name;
-		}
-		ports.xpt_count = ndesc;
 	} else {
 		offset = offsetof(struct xpc_message, data);
 		if (request->msgh_size < offset)
@@ -826,10 +862,22 @@ xpc_pipe_decode(struct xpc_recv_message *message, size_t capacity,
 	nv = xpc_unpack(base + offset, size);
 	if (nv == NULL)
 		goto invalid;
-	if (!nv_endpoints_valid(nv, ports.xpt_count)) {
-		nvlist_destroy(nv);
-		goto invalid;
+	if (!nv_slots_valid(nv, ndesc, &ports))
+		goto invalid_list;
+	for (i = 0; i < ports.xpt_count; i++) {
+		if (!xpc_endpoint_name_valid(desc[i].name))
+			goto invalid_list;
+		ports.xpt_names[i] = desc[i].name;
 	}
+	fds = desc == NULL ? NULL : desc + ports.xpt_count;
+	for (i = 0; i < ports.xpt_fd_count; i++) {
+		if (!xpc_fd_slot_valid(fds[i].name))
+			goto invalid_list;
+		ports.xpt_fds[i] = (int)fds[i].name;
+	}
+	for (i = 0; i < ports.xpt_fd_count; i++)
+		if (fcntl(ports.xpt_fds[i], F_SETFD, FD_CLOEXEC) == -1)
+			goto invalid_list;
 	token = malloc(sizeof(*token));
 #ifdef XPC_CONSUMER_TESTING
 	if (op746_audit_alloc_fail()) {
@@ -845,12 +893,13 @@ xpc_pipe_decode(struct xpc_recv_message *message, size_t capacity,
 	}
 	memcpy(token, &tr->msgh_audit, sizeof(*token));
 	/*
-	 * The endpoints' rights pass to nv2xpc: the message names them no
-	 * more, so a mach_msg_destroy from here releases only its header right
-	 * and a request's send-once right. A right no object took goes here.
+	 * The endpoints' rights and the files pass to nv2xpc: the message names
+	 * them no more, so a mach_msg_destroy from here releases only its header
+	 * right and a request's send-once right. A right or file no object took
+	 * goes here.
 	 */
-	for (i = 0; i < ports.xpt_count; i++)
-		endpoints[i].name = MACH_PORT_NULL;
+	for (i = 0; i < ndesc; i++)
+		desc[i].name = MACH_PORT_NULL;
 	xo = nv2xpc(nv, &ports);
 	nvlist_destroy(nv);
 	for (i = 0; i < ports.xpt_count; i++)
@@ -858,6 +907,9 @@ xpc_pipe_decode(struct xpc_recv_message *message, size_t capacity,
 		    MACH_PORT_VALID(ports.xpt_names[i]))
 			(void)mach_port_deallocate(mach_task_self(),
 			    ports.xpt_names[i]);
+	for (i = 0; i < ports.xpt_fd_count; i++)
+		if (ports.xpt_fds[i] >= 0)
+			(void)close(ports.xpt_fds[i]);
 	if (xo == NULL) {
 		free(token);
 		mach_msg_destroy(request);
@@ -873,6 +925,8 @@ xpc_pipe_decode(struct xpc_recv_message *message, size_t capacity,
 	*result = xo;
 	*idp = id;
 	return (0);
+invalid_list:
+	nvlist_destroy(nv);
 invalid:
 	mach_msg_destroy(request);
 	return (EINVAL);

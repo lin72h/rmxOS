@@ -477,6 +477,7 @@ nvlist_dump(const nvlist_t *nvl, int fd)
 		case NV_TYPE_UINT64:
 		case NV_TYPE_INT64:
 		case NV_TYPE_ENDPOINT:
+		case NV_TYPE_FD_INDEX:
 		case NV_TYPE_DATE:
 			dprintf(fd, " %ju (%jd) (0x%jx)\n",
 			    (uintmax_t)nvpair_get_number(nvp),
@@ -772,6 +773,7 @@ nvlist_xpack(const nvlist_t *nvl, void *ubuf, int64_t *fdidxp, size_t *sizep)
 		case NV_TYPE_UINT64:
 		case NV_TYPE_INT64:
 		case NV_TYPE_ENDPOINT:
+		case NV_TYPE_FD_INDEX:
 		case NV_TYPE_DATE:
 		case NV_TYPE_DOUBLE:
 			ptr = nvpair_pack_number(nvp, ptr, &left);
@@ -957,6 +959,7 @@ nvlist_xunpack(const void *buf, size_t size, const int *fds, size_t nfds)
 		case NV_TYPE_UINT64:
 		case NV_TYPE_INT64:
 		case NV_TYPE_ENDPOINT:
+		case NV_TYPE_FD_INDEX:
 		case NV_TYPE_DATE:
 		case NV_TYPE_DOUBLE:
 			ptr = nvpair_unpack_number(isbe, nvp, ptr, &left);

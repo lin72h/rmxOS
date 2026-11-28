@@ -31,6 +31,7 @@
 #include <xpc/launchd.h>
 #include "xpc_internal.h"
 #include <assert.h>
+#include <errno.h>
 #include <math.h>
 
 #define NVLIST_XPC_TYPE		"__XPC_TYPE"
@@ -52,39 +53,42 @@ nv_release_entry(nvlist_t *nv, const char *key)
 }
 
 /*
- * Whether nv's endpoint entries, at any depth nv2xpc reads, name each of the
- * message's count endpoint descriptors once: every index below count, none
- * twice, and *entries ends as count when every descriptor is named.
+ * The endpoint and file entries of nv, at any depth nv2xpc reads, as a bit
+ * per index in *endpoints and *fds: false for an index at or over its kind's
+ * cap, or named twice. Each kind has its own indices.
  */
 static bool
-nv_endpoints_walk(const nvlist_t *nv, size_t count, uint64_t *seen,
-    size_t *entries)
+nv_slots_walk(const nvlist_t *nv, uint64_t *endpoints, uint64_t *fds)
 {
 	void *cookiep;
 	const char *key;
 	uint64_t index;
+	uint64_t *seen;
 	int type;
 
 	cookiep = NULL;
 	while ((key = nvlist_next(nv, &type, &cookiep)) != NULL) {
 		switch (type) {
 		case NV_TYPE_ENDPOINT:
+		case NV_TYPE_FD_INDEX:
 			index = nvpair_get_number(cookiep);
-			if (index >= count || (*seen & (1ULL << index)) != 0)
+			seen = type == NV_TYPE_ENDPOINT ? endpoints : fds;
+			if (index >= (type == NV_TYPE_ENDPOINT ?
+			    XPC_MAX_ENDPOINTS : XPC_MAX_FDS) ||
+			    (*seen & (1ULL << index)) != 0)
 				return (false);
 			*seen |= 1ULL << index;
-			(*entries)++;
 			break;
 
 		case NV_TYPE_NVLIST_ARRAY:
-			if (!nv_endpoints_walk(nvlist_get_nvlist_array(nv, key),
-			    count, seen, entries))
+			if (!nv_slots_walk(nvlist_get_nvlist_array(nv, key),
+			    endpoints, fds))
 				return (false);
 			break;
 
 		case NV_TYPE_NVLIST_DICTIONARY:
-			if (!nv_endpoints_walk(nvlist_get_nvlist_dictionary(nv,
-			    key), count, seen, entries))
+			if (!nv_slots_walk(nvlist_get_nvlist_dictionary(nv, key),
+			    endpoints, fds))
 				return (false);
 			break;
 		}
@@ -93,22 +97,26 @@ nv_endpoints_walk(const nvlist_t *nv, size_t count, uint64_t *seen,
 }
 
 /*
- * The decoder's check, before any object owns a right: a received list may
- * name only the endpoint descriptors its message carries, each once, and
- * must name every one, so that each received right has exactly one owner.
+ * The decoder's check, before any object owns a right or a file: a received
+ * list names its message's endpoint descriptors as indices 0 to E-1 and its
+ * file descriptors as 0 to F-1, each once, and E + F is count, the message's
+ * descriptors after a request's send-once right. So each received right and
+ * file has exactly one owner. ports gets E and F: the first E descriptors
+ * are the endpoints', the F after them the files'.
  */
 __private_extern__ bool
-nv_endpoints_valid(const nvlist_t *nv, size_t count)
+nv_slots_valid(const nvlist_t *nv, size_t count, struct xpc_port_table *ports)
 {
-	uint64_t seen;
-	size_t entries;
+	uint64_t endpoints, fds;
 
-	if (count > XPC_MAX_ENDPOINTS)
+	endpoints = 0;
+	fds = 0;
+	if (!nv_slots_walk(nv, &endpoints, &fds) ||
+	    (endpoints & (endpoints + 1)) != 0 || (fds & (fds + 1)) != 0)
 		return (false);
-	seen = 0;
-	entries = 0;
-	return (nv_endpoints_walk(nv, count, &seen, &entries) &&
-	    entries == count);
+	ports->xpt_count = __builtin_popcountll(endpoints);
+	ports->xpt_fd_count = __builtin_popcountll(fds);
+	return (ports->xpt_count + ports->xpt_fd_count == count);
 }
 
 /*
@@ -141,8 +149,35 @@ nv2xpc_endpoint(const nvpair_t *nvp, struct xpc_port_table *ports)
 }
 
 /*
+ * The file at a list entry: an fd object that owns the descriptor received
+ * at its index among the message's file descriptors, which the decoder has
+ * made close-on-exec. The descriptor is the object's from here (ports marks
+ * it -1); when no object can be made it stays in ports, and the decoder
+ * closes it.
+ */
+static struct xpc_object *
+nv2xpc_fd(const nvpair_t *nvp, struct xpc_port_table *ports)
+{
+	struct xpc_object *xo;
+	uint64_t index;
+	xpc_u val;
+
+	index = nvpair_get_number(nvp);
+	if (ports == NULL || index >= ports->xpt_fd_count ||
+	    ports->xpt_fds[index] < 0)
+		return (NULL);
+	memset(&val, 0, sizeof(val));
+	val.fd = ports->xpt_fds[index];
+	xo = _xpc_prim_create(_XPC_TYPE_FD, val, 1);
+	if (xo != NULL)
+		ports->xpt_fds[index] = -1;
+	return (xo);
+}
+
+/*
  * The objects of a list. Its endpoint entries take their rights from ports
- * (nv2xpc_endpoint); NULL when the list's own object cannot be made.
+ * (nv2xpc_endpoint) and its file entries their descriptors (nv2xpc_fd); NULL
+ * when the list's own object cannot be made.
  */
 __private_extern__ struct xpc_object *
 nv2xpc(const nvlist_t *nv, struct xpc_port_table *ports)
@@ -207,6 +242,10 @@ nv2xpc(const nvlist_t *nv, struct xpc_port_table *ports)
 
 		case NV_TYPE_ENDPOINT:
 			xotmp = nv2xpc_endpoint(cookiep, ports);
+			break;
+
+		case NV_TYPE_FD_INDEX:
+			xotmp = nv2xpc_fd(cookiep, ports);
 			break;
 
 		case NV_TYPE_BINARY:
@@ -286,6 +325,32 @@ xpc2nv_endpoint(nvlist_t *nv, const char *key, struct xpc_object *xo,
 	nvlist_add_endpoint(nv, key, (int)index);
 }
 
+/*
+ * A file: the object's descriptor goes as the message's next file
+ * descriptor, after every endpoint's (xpc_pipe_send_msg), and the list holds
+ * its index among the files as an NV_TYPE_FD_INDEX entry. Every file is
+ * counted; a message with more than XPC_MAX_FDS is refused by its sender, so
+ * only those that fit are kept. The descriptor stays the object's: the send
+ * copies the file.
+ */
+static void
+xpc2nv_fd(nvlist_t *nv, const char *key, struct xpc_object *xo,
+    struct xpc_port_table *ports)
+{
+	nvpair_t *nvp;
+	size_t index;
+
+	index = ports->xpt_fd_count++;
+	if (index >= XPC_MAX_FDS || nvlist_error(nv) != 0)
+		return;
+	ports->xpt_fds[index] = xo->xo_fd;
+	nvp = nvpair_create_number_type(key, index, NV_TYPE_FD_INDEX);
+	if (nvp == NULL)
+		nvlist_set_error(nv, errno != 0 ? errno : ENOMEM);
+	else
+		nvlist_move_nvpair(nv, nvp);
+}
+
 static void
 xpc2nv_primitive(nvlist_t *nv, const char *key, xpc_object_t value,
     struct xpc_port_table *ports)
@@ -337,7 +402,7 @@ xpc2nv_primitive(nvlist_t *nv, const char *key, xpc_object_t value,
 		break;
 
 	case _XPC_TYPE_FD:
-		nvlist_add_descriptor(nv, key, xotmp->xo_fd);
+		xpc2nv_fd(nv, key, xotmp, ports);
 		break;
 
 	case _XPC_TYPE_SHMEM:
@@ -381,8 +446,8 @@ nvlist_get_xpc_double(const nvlist_t *nv, const char *key)
 }
 
 /*
- * The list of a dictionary or array. Each endpoint in it, at any depth, is
- * named in ports in walk order, which the caller starts empty.
+ * The list of a dictionary or array. Endpoints and files at any depth are
+ * recorded in their own walk order in ports, which the caller starts empty.
  */
 __private_extern__ nvlist_t *
 xpc2nv(struct xpc_object *xo, struct xpc_port_table *ports)

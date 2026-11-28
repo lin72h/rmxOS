@@ -206,18 +206,31 @@ struct xpc_service {
 #define XPC_MAX_ENDPOINTS	64
 
 /*
- * A message's endpoints in walk order (xpc2nv, nv2xpc). The packed list holds
- * each endpoint as its index here, and the message's i-th endpoint
- * descriptor carries xpt_names[i]. The sender counts every endpoint, so
- * xpt_count over XPC_MAX_ENDPOINTS refuses the send; the receiver marks in
- * xpt_taken each name an object took.
+ * The most file descriptor values one message carries, a cap of their own.
+ * Each goes as a port descriptor that names the file, after the endpoints';
+ * a sender refuses a dictionary with more.
+ */
+#define XPC_MAX_FDS		64
+
+/*
+ * A message's endpoints and files, each kind in walk order (xpc2nv,
+ * nv2xpc). The packed list holds each endpoint as its index in xpt_names and
+ * each file as its index in xpt_fds; the message's i-th endpoint descriptor
+ * carries xpt_names[i] and its i-th file descriptor, after every endpoint's,
+ * carries xpt_fds[i]. The sender counts every endpoint and every file, so
+ * xpt_count over XPC_MAX_ENDPOINTS or xpt_fd_count over XPC_MAX_FDS refuses
+ * the send; the receiver marks in xpt_taken each name an object took, and
+ * sets to -1 each descriptor an object took.
  */
 struct xpc_port_table {
 	size_t		xpt_count;
 	uint64_t	xpt_taken;
 	mach_port_t	xpt_names[XPC_MAX_ENDPOINTS];
+	size_t		xpt_fd_count;
+	int		xpt_fds[XPC_MAX_FDS];
 };
 _Static_assert(XPC_MAX_ENDPOINTS <= 64, "xpt_taken has a bit per endpoint");
+_Static_assert(XPC_MAX_FDS <= 64, "nv_slots_valid has a bit per file");
 
 #define xo_nv xo_u.nv
 #define xo_str xo_u.str
@@ -241,7 +254,8 @@ __private_extern__ struct xpc_object *nv2xpc(const nvlist_t *nv,
     struct xpc_port_table *ports);
 __private_extern__ nvlist_t *xpc2nv(struct xpc_object *xo,
     struct xpc_port_table *ports);
-__private_extern__ bool nv_endpoints_valid(const nvlist_t *nv, size_t count);
+__private_extern__ bool nv_slots_valid(const nvlist_t *nv, size_t count,
+    struct xpc_port_table *ports);
 __private_extern__ void xpc_object_destroy(struct xpc_object *xo);
 __private_extern__ void xpc_connection_destroy(struct xpc_connection *conn);
 __private_extern__ int xpc_pipe_send(xpc_object_t obj, mach_port_t dst,
