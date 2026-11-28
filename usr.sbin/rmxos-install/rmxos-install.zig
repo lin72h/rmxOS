@@ -186,6 +186,7 @@ const Run = struct {
     esp: []const u8 = "",
     pool_created: bool = false,
     esp_mounted: ?[]const u8 = null,
+    esp_dir: ?[:0]const u8 = null,
 
     fn did(self: *Run, comptime f: []const u8, args: anytype) !void {
         try self.made.append(self.ctx.a, try self.ctx.fmt(f, args));
@@ -232,7 +233,7 @@ fn install(ctx: Ctx, o: Options) !u8 {
     while (names.next()) |n| if (eq(n, o.pool)) return refuse(ctx, "a pool named {s} is already imported; nothing written", .{o.pool});
     if (ctx.fixture and !std.mem.startsWith(u8, o.pool, "rmxsu")) return refuse(ctx, "{s}: a host run acts only on rmxsu pools; nothing written", .{o.pool});
     if (ctx.fixture and !std.mem.startsWith(u8, o.altroot, try ctx.fmt("{s}/", .{ctx.root}))) return refuse(ctx, "{s}: a host run's alternate root lies below {s}; nothing written", .{ o.altroot, ctx.root });
-    for ([_][]const u8{ o.altroot, try espDir(ctx, o) }) |d| if (!emptyOrAbsent(try ctx.z(d))) return refuse(ctx, "{s} is not an empty directory; nothing written", .{d});
+    if (!emptyOrAbsent(try ctx.z(o.altroot))) return refuse(ctx, "{s} is not an empty directory; nothing written", .{o.altroot});
 
     var r = Run{ .ctx = ctx, .o = o, .disk = disk, .has_table = checked.has_table };
     const clone = try ctx.fmt("{s}/System/{s}", .{ o.pool, full.snapshot });
@@ -248,8 +249,14 @@ fn install(ctx: Ctx, o: Options) !u8 {
     return 0;
 }
 
-fn espDir(ctx: Ctx, o: Options) ![]const u8 {
-    return ctx.fmt("{s}.esp", .{std.mem.trimEnd(u8, o.altroot, "/")});
+// A new directory below the context's /tmp, as softwareupdate mounts the ESP:
+// the running root may be read-only (a live medium's sealed root), and the
+// alternate root's parent need not be writable.
+pub fn espMount(ctx: Ctx) ![:0]const u8 {
+    try sys.mkdirs(ctx.a, try ctx.path("/tmp"));
+    const dir = try ctx.a.dupeZ(u8, try ctx.path("/tmp/rmxos-install-esp-XXXXXX"));
+    if (sys.c.mkdtemp(dir.ptr) == null) return error.EspMountPoint;
+    return dir;
 }
 fn emptyOrAbsent(p: [:0]const u8) bool {
     const dir = dirent.opendir(p) orelse return !sys.exists(p);
@@ -456,7 +463,7 @@ fn steps(r: *Run, key: []const u8, source: []const u8, lineage: []const u8, full
     // Nothing stays mounted; the next import is the machine's own.
     _ = try r.cmd(&.{ "/sbin/zpool", "export", o.pool });
     r.pool_created = false;
-    for ([_][]const u8{ o.altroot, try espDir(ctx, o) }) |d| _ = sys.c.rmdir(try ctx.z(d));
+    _ = sys.c.rmdir(try ctx.z(o.altroot));
 }
 
 // Kept separate so the profile's Data effects can be checked without a disk.
@@ -479,6 +486,14 @@ pub fn checkProfileRoot(ctx: Ctx, o: Options) !void {
         return error.SealedImageRequired;
     var data = std.mem.tokenizeScalar(u8, try o.profile.extras(ctx.a, "data"), '\n');
     while (data.next()) |path| {
+        // Data's copy of a template link would carry the file outside Data.
+        var end: usize = 1;
+        while (end <= path.len) : (end += 1) {
+            if (end < path.len and path[end] != '/') continue;
+            var st: sys.c.struct_stat = undefined;
+            if (sys.c.lstat(try ctx.z(try ctx.fmt("{s}/System/Library/Templates/Data{s}", .{ root, path[0..end] })), &st) != 0) break;
+            if (st.st_mode & sys.c.S_IFMT == sys.c.S_IFLNK) return error.TemplateDataPathLinked;
+        }
         if (sys.exists(try ctx.z(try ctx.fmt("{s}/System/Library/Templates/Data{s}", .{ root, path }))))
             return error.TemplateDataPathExists;
     }
@@ -514,8 +529,8 @@ fn seeds(r: *Run, key: []const u8, label: []const u8, clone: []const u8) !void {
 
 fn espFiles(r: *Run) !void {
     const ctx = r.ctx;
-    const dir = try espDir(ctx, r.o);
-    try sys.mkdirs(ctx.a, dir);
+    const dir = try espMount(ctx);
+    r.esp_dir = dir;
     _ = try r.cmd(&.{ "/sbin/mount_msdosfs", try ctx.fmt("/dev/{s}", .{r.esp}), dir });
     r.esp_mounted = dir;
     // Every loader path an update refreshes, and loader.env: the engine's table.
@@ -523,11 +538,15 @@ fn espFiles(r: *Run) !void {
     try engine.esp.populate(ctx, dir, loader, try ctx.fmt("{s}{s}", .{ try r.o.profile.extras(ctx.a, "loader"), try loaderEnv(ctx.a, r.o.console) }));
     _ = try r.cmd(&.{ "/sbin/umount", dir });
     r.esp_mounted = null;
+    _ = sys.c.rmdir(dir);
+    r.esp_dir = null;
 }
 
 // After a failure: unmount and export, so the disk can be inspected or rerun.
 fn settle(r: *Run) void {
     if (r.esp_mounted) |dir| _ = sys.run(r.ctx.a, &.{ "/sbin/umount", dir }, null) catch {};
+    // rmdir removes only an empty directory: never a still-mounted ESP's files.
+    if (r.esp_dir) |dir| _ = sys.c.rmdir(dir);
     if (r.pool_created) {
         const out = sys.run(r.ctx.a, &.{ "/sbin/zpool", "export", "-f", r.o.pool }, null) catch null;
         if (out != null and out.?.status == 0) r.did("pool {s} exported", .{r.o.pool}) catch {};

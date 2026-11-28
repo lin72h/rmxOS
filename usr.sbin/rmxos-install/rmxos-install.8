@@ -1,4 +1,4 @@
-.Dd November 21, 2026
+.Dd November 28, 2026
 .Dt RMXOS-INSTALL 8
 .Os
 .Sh NAME
@@ -124,6 +124,10 @@ a comma-separated list of loader consoles
 .Pq Cm comconsole , efi , vidconsole , nullconsole , spinconsole .
 No update rewrites
 .Pa loader.env .
+The ESP is mounted on a new directory below
+.Pa /tmp
+while these files are written, so the running root may be read-only, as a
+live medium's sealed root is.
 .El
 .Pp
 Everything is unmounted and the pool exported at the end; the machine's own
@@ -197,6 +201,7 @@ An owner=now profile requires the complete owner option set.
 .Pp
 Disk and VM use Pool; live uses Install-rmxOS. All default to no swap and
 owner provisioning later. Disk and live use comconsole,efi; VM uses comconsole.
+Live disables sshd and sets the host name rmxos-installer.
 VM enables growfs once and creates /private/var/db/firstboot on Data.
 The console is optional when a profile supplies it. --swap none disables swap.
 .Pp
@@ -206,6 +211,7 @@ The optional sealed=yes profile key requires the received root to contain
 /System/Library/Templates/Data.build. VM and plan require this mark.
 This check runs after receiving and mounting the root, before Data creation;
 a refusal reports the already-created disk metadata in the normal partial-write
-report. A data= path already held by the received template is refused at the
-same boundary. Empty Data files are then created exclusively, so an existing
+report. A data= path already held by the received template, or one that passes
+through a symbolic link in the template, is refused at the same boundary.
+Empty Data files are then created exclusively, so an existing
 seed cannot be truncated either.

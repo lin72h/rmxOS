@@ -651,3 +651,77 @@ test "profile data exclusive creation preserves an existing seed" {
     try t.expectError(error.ProfileDataPathExists, ri.applyProfileData(ctx, o));
     try t.expectEqualStrings("keep seed\n", try @import("engine").sys.read(a, path));
 }
+
+test "live profile's rc lines set the installer's host name" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const o = try ri.parse(&.{ "--disk", "md5", "--catalog", "/c", "--profile", "live" });
+    const rc = try o.profile.extras(a, "rc");
+    // Data's rc.conf as seeds writes it: the template's machine lines (its
+    // hostname dropped), then the profile's rc lines.
+    const conf = try std.fmt.allocPrint(a, "{s}{s}", .{ try owner.machineRcConf(a, "hostname=\"template\"\nzfs_enable=\"YES\"\n"), rc });
+    var names: usize = 0;
+    var lines = std.mem.splitScalar(u8, conf, '\n');
+    while (lines.next()) |line| if (std.mem.startsWith(u8, line, "hostname=")) {
+        names += 1;
+        try t.expectEqualStrings("hostname=\"rmxos-installer\"", line);
+    };
+    try t.expectEqual(@as(usize, 1), names);
+    try t.expect(std.mem.indexOf(u8, rc, "sshd_enable=\"NO\"\n") != null);
+}
+
+test "profile data refuses a path through a template symlink before Data is written" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try scratch(a);
+    defer clear(a, root);
+    // The link's target is an empty directory: nothing named f exists there.
+    const outside = try scratch(a);
+    defer clear(a, outside);
+    const ctx: @import("engine").sys.Ctx = .{ .a = a, .root = "", .fixture = false };
+    var o = try ri.parse(&.{ "--disk", "md5", "--catalog", "/c" });
+    o.altroot = root;
+    o.profile = try ri.Profile.parse("pool=Pool\nconsole=efi\nswap=none\nowner=later\ndata=/private/var/db/linked/f\n");
+    const db = try ctx.fmt("{s}/System/Library/Templates/Data/private/var/db", .{root});
+    try sys.mkdirs(a, db);
+    try t.expectEqual(@as(c_int, 0), sys.c.symlink(outside, try ctx.z(try ctx.fmt("{s}/linked", .{db}))));
+    try t.expectError(error.TemplateDataPathLinked, ri.checkProfileRoot(ctx, o));
+    try t.expectError(error.TemplateDataPathLinked, ri.applyProfileData(ctx, o));
+    try t.expect(!sys.exists(try ctx.z(try ctx.fmt("{s}/private", .{root}))));
+    try t.expect(!sys.exists(try ctx.z(try ctx.fmt("{s}/f", .{outside}))));
+    // A link as the last component is refused the same way.
+    o.profile = try ri.Profile.parse("pool=Pool\nconsole=efi\nswap=none\nowner=later\ndata=/private/var/db/linked\n");
+    try t.expectError(error.TemplateDataPathLinked, ri.checkProfileRoot(ctx, o));
+    // A real directory in the template still takes a new file.
+    try sys.mkdirs(a, try ctx.fmt("{s}/real", .{db}));
+    o.profile = try ri.Profile.parse("pool=Pool\nconsole=efi\nswap=none\nowner=later\ndata=/private/var/db/real/f\n");
+    try ri.applyProfileData(ctx, o);
+    try t.expect(sys.exists(try ctx.z(try ctx.fmt("{s}/private/var/db/real/f", .{root}))));
+}
+
+test "the ESP mounts on a new directory under the context's /tmp, not beside the alternate root" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const top = try scratch(a);
+    defer clear(a, top);
+    // A host run's context: its /tmp does not exist yet.
+    const ctx = sys.Ctx{ .a = a, .root = top, .fixture = true };
+    const one = try ri.espMount(ctx);
+    const two = try ri.espMount(ctx);
+    const prefix = try std.fmt.allocPrint(a, "{s}/tmp/rmxos-install-esp-", .{top});
+    for ([_][:0]const u8{ one, two }) |dir| {
+        try t.expect(std.mem.startsWith(u8, dir, prefix) and dir.len == prefix.len + 6);
+        const d = dirent.opendir(dir) orelse return error.TestUnexpectedResult;
+        defer _ = dirent.closedir(d);
+        var entries: usize = 0;
+        while (dirent.readdir(d)) |_| entries += 1;
+        try t.expectEqual(@as(usize, 2), entries);
+    }
+    try t.expect(!std.mem.eql(u8, one, two));
+    // The default alternate root's sibling is never made.
+    const o = try ri.parse(&.{ "--disk", "md5", "--catalog", "/c" });
+    try t.expect(std.mem.indexOf(u8, one, o.altroot) == null and std.mem.indexOf(u8, one, ".esp") == null);
+}
