@@ -12,9 +12,12 @@
 // below one copy of the message per send.
 //
 // descriptorsAfterRefusedSends: 100 sends of a dictionary holding an
-// xpc_fd_create value, each refused at its pack, leave the process's open
-// descriptors other than port names as they were. A small message on the
-// same connection still arrives afterwards.
+// xpc_fd_create value, each received (op-844: a file now goes as a port
+// descriptor; until then each send was refused at its pack) and its objects
+// released, leave the process's open descriptors other than port names as
+// they were: the sender's and the receiver's, both in this process. A small
+// message on the same connection still arrives afterwards. The case keeps
+// its name, and so its plan row.
 //
 // The program links libxpc.so.5 by its soname with no run path, so
 // LD_LIBRARY_PATH selects the library under test; each case prints the path
@@ -57,6 +60,7 @@ extern fn xpc_connection_send_barrier(O, ?*anyopaque) void;
 extern fn xpc_dictionary_create(O, O, usize) O;
 extern fn xpc_dictionary_set_uint64(O, [*:0]const u8, u64) void;
 extern fn xpc_dictionary_get_uint64(O, [*:0]const u8) u64;
+extern fn xpc_dictionary_get_value(O, [*:0]const u8) O;
 extern fn xpc_dictionary_set_data(O, [*:0]const u8, ?*const anyopaque, usize) void;
 extern fn xpc_dictionary_set_string(O, [*:0]const u8, [*:0]const u8) void;
 extern fn xpc_dictionary_set_value(O, [*:0]const u8, O) void;
@@ -72,6 +76,7 @@ extern fn mallctl([*:0]const u8, ?*anyopaque, ?*usize, ?*anyopaque, usize) c_int
 extern const _xpc_error_connection_invalid: u8;
 extern const _xpc_error_connection_interrupted: u8;
 extern const _xpc_type_connection: u8;
+extern const _xpc_type_fd: u8;
 extern const _xpc_type_dictionary: u8;
 extern var _NSConcreteStackBlock: [32]?*anyopaque;
 extern fn _Block_copy(?*const anyopaque) ?*anyopaque;
@@ -262,10 +267,16 @@ const Counts = struct {
     client_interrupted: u64 = 0,
     client_invalid: u64 = 0,
     client_other: u64 = 0,
+    // descriptorsAfterRefusedSends: received dictionaries whose "fd" is an fd object.
+    fd_objects: u64 = 0,
 };
 fn peerEvent(ctx: ?*anyopaque, _: O, o: O) callconv(.c) void {
     const k: *Counts = @ptrCast(@alignCast(ctx.?));
     const code = eventCode(o);
+    if (code == 3) {
+        const v = xpc_dictionary_get_value(o, "fd");
+        if (v != null and xpc_get_type(v) == @as(?*const anyopaque, @ptrCast(&_xpc_type_fd))) bump(&k.fd_objects);
+    }
     if (code < k.by_value.len) bump(&k.by_value[@intCast(code)]) else bump(&k.other);
 }
 fn listenerEvent(ctx: ?*anyopaque, _: O, o: O) callconv(.c) void {
@@ -428,8 +439,20 @@ fn descriptors() Descriptors {
     }
     return d;
 }
-const REFUSED = 100;
+const FD_SENDS = 100;
 var fd_counts: Counts = .{};
+// The descriptors once their count other than port names is before's
+// again, or after ms: each received dictionary holds its file until its
+// handler returns and libxpc releases it.
+fn settledDescriptors(before: Descriptors, ms: u64) Descriptors {
+    const start = nowMs();
+    var d = descriptors();
+    while (d.other_than_ports != before.other_than_ports and nowMs() - start < ms) {
+        _ = c.usleep(10_000);
+        d = descriptors();
+    }
+    return d;
+}
 fn descriptorsAfterRefusedSends(_: [*c]const c.atf_tc_t) callconv(.c) void {
     const case = "descriptorsAfterRefusedSends";
     library(case);
@@ -451,18 +474,21 @@ fn descriptorsAfterRefusedSends(_: [*c]const c.atf_tc_t) callconv(.c) void {
     xpc_release(fdo);
     sendBarrier(p.client);
     const before = descriptors();
-    for (0..REFUSED) |_| xpc_connection_send_message(p.client, m);
+    for (0..FD_SENDS) |_| xpc_connection_send_message(p.client, m);
     sendBarrier(p.client);
-    const after = descriptors();
-    // The connection still sends: a small message arrives after the refusals.
+    const received = awaitCount(&k.by_value[3], FD_SENDS, 10_000);
+    const after = settledDescriptors(before, 2000);
+    // The connection still sends: a small message arrives after them.
     sendValue(p.client, 4);
     const small = awaitCount(&k.by_value[4], 1, 5000);
     _ = c.usleep(100_000);
-    _ = c.printf("xpc_b0 case=%s descriptors before_other=%llu after_other=%llu before_vnodes=%llu after_vnodes=%llu before_ports=%llu after_ports=%llu refused=%u fd_arrived=%llu client_interrupted=%llu client_invalid=%llu client_other=%llu\n", case, before.other_than_ports, after.other_than_ports, before.vnodes, after.vnodes, before.ports, after.ports, @as(c_uint, REFUSED), load(&k.by_value[3]), load(&k.client_interrupted), load(&k.client_invalid), load(&k.client_other));
+    _ = c.printf("xpc_b0 case=%s descriptors before_other=%llu after_other=%llu before_vnodes=%llu after_vnodes=%llu before_ports=%llu after_ports=%llu sends=%u fd_arrived=%llu fd_objects=%llu client_interrupted=%llu client_invalid=%llu client_other=%llu\n", case, before.other_than_ports, after.other_than_ports, before.vnodes, after.vnodes, before.ports, after.ports, @as(c_uint, FD_SENDS), load(&k.by_value[3]), load(&k.fd_objects), load(&k.client_interrupted), load(&k.client_invalid), load(&k.client_other));
     fact(case, "warm_message_received", 1, @intFromBool(warm));
+    fact(case, "fd_dictionaries_received", FD_SENDS, load(&k.by_value[3]));
+    fact(case, "received_with_fd_object", FD_SENDS, load(&k.fd_objects));
+    fact(case, "all_received_in_time", 1, @intFromBool(received));
     fact(case, "descriptors_added", 0, if (after.other_than_ports > before.other_than_ports) after.other_than_ports - before.other_than_ports else 0);
     fact(case, "descriptors_removed", 0, if (before.other_than_ports > after.other_than_ports) before.other_than_ports - after.other_than_ports else 0);
-    fact(case, "refused_dictionaries_received", 0, load(&k.by_value[3]));
     fact(case, "small_message_after", 1, @intFromBool(small));
     xpc_release(m);
     retire(p);

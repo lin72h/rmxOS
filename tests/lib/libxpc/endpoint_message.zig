@@ -33,6 +33,18 @@
 //
 // op-823 adds fileInSendOnceSlot: a file in a request's send-once slot
 // refuses the request and is closed once, and the next request arrives.
+//
+// op-844 adds four cases for file descriptor values in messages, which
+// rax-container's `container` sends (up to three, with data beside them).
+// The sender's libxpc sends each fd value as one more port descriptor after
+// the endpoints' (COPY_SEND: the kernel copies the file), and the list holds
+// its index among the file descriptors; the receiver's libxpc makes the file
+// it received close-on-exec and gives it to an fd object. fdInMessage: to a
+// forked child; threeFdsWithData: three, beside data and an endpoint, on a
+// connection made from an endpoint; fdInArray: in an array; fdInReply: in a
+// reply. The cases look up xpc_dictionary_set_fd, xpc_dictionary_dup_fd,
+// xpc_array_set_fd and xpc_array_dup_fd with dlsym, so that a row on the
+// base library reports a result.
 const std = @import("std");
 const c = @cImport({
     @cInclude("sys/cdefs.h");
@@ -50,6 +62,7 @@ const c = @cImport({
     @cInclude("sys/user.h");
     @cInclude("sys/wait.h");
     @cInclude("dlfcn.h");
+    @cInclude("fcntl.h");
     @cInclude("poll.h");
     @cInclude("semaphore.h");
     @cInclude("signal.h");
@@ -76,11 +89,15 @@ extern fn xpc_dictionary_set_uint64(O, [*:0]const u8, u64) void;
 extern fn xpc_dictionary_get_uint64(O, [*:0]const u8) u64;
 extern fn xpc_dictionary_set_value(O, [*:0]const u8, O) void;
 extern fn xpc_dictionary_get_value(O, [*:0]const u8) O;
+extern fn xpc_dictionary_set_data(O, [*:0]const u8, ?*const anyopaque, usize) void;
+extern fn xpc_dictionary_get_data(O, [*:0]const u8, *usize) ?[*]const u8;
 extern fn xpc_dictionary_get_audit_token(O, *AuditToken) void;
 extern fn xpc_array_create(O, usize) O;
 extern fn xpc_array_append_value(O, O) void;
 extern fn xpc_array_get_value(O, usize) O;
 extern fn xpc_array_get_count(O) usize;
+extern fn xpc_fd_create(c_int) O;
+extern fn xpc_fd_dup(O) c_int;
 extern fn xpc_get_type(O) ?*const anyopaque;
 extern fn xpc_retain(O) O;
 extern fn xpc_release(O) void;
@@ -457,6 +474,8 @@ const OP_HOLD: u64 = 8; // (endpointInReply's server) hold the request unanswere
 const OP_RELEASE: u64 = 9; // ... answer the held request
 const OP_EXIT: u64 = 10; // ... exit
 const OP_RECV_REPLY: u64 = 11; // (replyEndpointRefused) reply with a fresh receive right as "p"
+const OP_FD_USE: u64 = 12; // (op-844) write a byte through each fd value received: "a" + i to fd_keys[i], "L" to list[0]
+const OP_FD_REPLY: u64 = 13; // (fdInReply) reply with a new pipe's write end as "fd", keeping its read end
 
 fn dict(value: u64, op: u64) O {
     const d = xpc_dictionary_create(null, null, 0);
@@ -621,6 +640,12 @@ const Server = struct {
     // and the receive right its reply carried.
     peer: O = null,
     recv: u32 = 0,
+    // op-844: OP_FD_USE's bytes written, its data and endpoint seen; the
+    // read end OP_FD_REPLY kept.
+    fd_used: u64 = 0,
+    fd_data: u64 = 0,
+    fd_endpoint: u64 = 0,
+    fd_read: c_int = -1,
 };
 fn countEndpoints(s: *Server, o: O, slot: usize) u64 {
     const eps = xpc_dictionary_get_value(o, "eps");
@@ -696,6 +721,38 @@ fn serverPeer(ctx: ?*anyopaque, peer: O, o: O) callconv(.c) void {
                     xpc_connection_send_message(peer, rep);
                     xpc_release(rep);
                 } else _ = c.mach_port_mod_refs(c.mach_task_self(), r, c.MACH_PORT_RIGHT_RECEIVE, -1);
+            }
+        },
+        OP_FD_USE => {
+            put(&s.fd_data, @intFromBool(hasPayload(o)));
+            put(&s.fd_endpoint, @intFromBool(isEndpoint(xpc_dictionary_get_value(o, "ep"))));
+            for (fd_keys, 0..) |key, i| {
+                const fd = dupFd(o, key);
+                if (fd < 0) continue;
+                if (writeByte(fd, 'a' + @as(u8, @intCast(i)))) bump(&s.fd_used);
+                _ = c.close(fd);
+            }
+            const list = xpc_dictionary_get_value(o, "list");
+            if (list != null) {
+                const fd = arrayDupFd(list, 0);
+                if (fd >= 0) {
+                    if (writeByte(fd, 'L')) bump(&s.fd_used);
+                    _ = c.close(fd);
+                }
+            }
+        },
+        // The reply's fd object holds its own copy of the write end.
+        OP_FD_REPLY => {
+            const rep = xpc_dictionary_create_reply(o);
+            if (rep != null) {
+                xpc_dictionary_set_uint64(rep, "value", code);
+                var p: [2]c_int = undefined;
+                if (c.pipe(&p) == 0) {
+                    @atomicStore(c_int, &s.fd_read, p[0], .seq_cst);
+                    setFd(rep, "fd", p[1]);
+                    _ = c.close(p[1]);
+                }
+                send(peer, rep);
             }
         },
         else => {},
@@ -1962,20 +2019,406 @@ fn endpointsOverCapReceived(_: [*c]const c.atf_tc_t) callconv(.c) void {
     rawFinish(case, false);
 }
 
+// ---- File descriptors in messages (op-844) --------------------------------------
+//
+// An fd value goes as one more port descriptor after the endpoints'
+// (xpc_pipe_send_msg): COPY_SEND, which our kernel takes as a copy of the
+// file (ipc_entry_file_to_port), and the receiver gets a new descriptor with
+// no Mach entry, which its libxpc makes close-on-exec and gives to an fd
+// object. The four calls are looked up with dlsym. The base library has no
+// xpc_dictionary_set_fd or xpc_dictionary_dup_fd, its xpc_array_set_fd
+// passes an uninitialized object, and its xpc_array_dup_fd answers -1. So
+// on the base an fd value is an xpc_fd_create object, set with
+// xpc_dictionary_set_value or appended, and the base's packer refuses the
+// message (nvlist_pack refuses a descriptor). The calls came in one commit
+// (a313b21a1967): xpc_dictionary_set_fd's presence says which library this
+// is. Each case first exchanges one plain message on its connections, so
+// that the descriptors it compares are taken with those connections set up.
+const SetFd = *const fn (O, [*:0]const u8, c_int) callconv(.c) void;
+const DupFd = *const fn (O, [*:0]const u8) callconv(.c) c_int;
+const ArraySetFd = *const fn (O, usize, c_int) callconv(.c) void;
+const ArrayDupFd = *const fn (O, usize) callconv(.c) c_int;
+var dict_set_fd: ?SetFd = null;
+var dict_dup_fd: ?DupFd = null;
+var array_set_fd: ?ArraySetFd = null;
+var array_dup_fd: ?ArrayDupFd = null;
+const ARRAY_APPEND: usize = std.math.maxInt(usize); // XPC_ARRAY_APPEND
+fn fdLibrary(case: [*:0]const u8) void {
+    library(case);
+    if (c.dlsym(c.RTLD_DEFAULT, "xpc_dictionary_set_fd")) |f| dict_set_fd = @ptrCast(f);
+    if (c.dlsym(c.RTLD_DEFAULT, "xpc_dictionary_dup_fd")) |f| dict_dup_fd = @ptrCast(f);
+    if (c.dlsym(c.RTLD_DEFAULT, "xpc_array_set_fd")) |f| array_set_fd = @ptrCast(f);
+    if (c.dlsym(c.RTLD_DEFAULT, "xpc_array_dup_fd")) |f| array_dup_fd = @ptrCast(f);
+    _ = c.printf("xpc_b0 case=%s calls dictionary_set_fd=%u dictionary_dup_fd=%u array_set_fd=%u array_dup_fd=%u\n", case, @as(c_uint, @intFromBool(dict_set_fd != null)), @as(c_uint, @intFromBool(dict_dup_fd != null)), @as(c_uint, @intFromBool(array_set_fd != null)), @as(c_uint, @intFromBool(array_dup_fd != null)));
+    _ = c.fflush(null);
+}
+fn setFd(o: O, key: [*:0]const u8, fd: c_int) void {
+    if (dict_set_fd) |f| return f(o, key, fd);
+    const v = xpc_fd_create(fd) orelse return;
+    xpc_dictionary_set_value(o, key, v);
+    xpc_release(v);
+}
+fn dupFd(o: O, key: [*:0]const u8) c_int {
+    if (dict_dup_fd) |f| return f(o, key);
+    return xpc_fd_dup(xpc_dictionary_get_value(o, key));
+}
+fn arrayAppendFd(a: O, fd: c_int) void {
+    if (dict_set_fd != null) {
+        if (array_set_fd) |f| return f(a, ARRAY_APPEND, fd);
+    }
+    const v = xpc_fd_create(fd) orelse return;
+    xpc_array_append_value(a, v);
+    xpc_release(v);
+}
+fn arrayDupFd(a: O, index: usize) c_int {
+    if (array_dup_fd) |f| return f(a, index);
+    return -1;
+}
+const fd_keys = [_][*:0]const u8{ "stdin", "stdout", "stderr" };
+const fd_payload = "data beside the descriptors";
+fn hasPayload(m: O) bool {
+    var len: usize = 0;
+    const data = xpc_dictionary_get_data(m, "data", &len) orelse return false;
+    return std.mem.eql(u8, data[0..len], fd_payload);
+}
+fn setPayload(m: O) void {
+    xpc_dictionary_set_data(m, "data", fd_payload, fd_payload.len);
+}
+fn makePipe() [2]c_int {
+    var fds: [2]c_int = undefined;
+    need(c.pipe(&fds) == 0, "pipe");
+    return fds;
+}
+fn closePipe(fds: [2]c_int) void {
+    for (fds) |fd| _ = c.close(fd);
+}
+fn writeByte(fd: c_int, b: u8) bool {
+    return c.write(fd, &b, 1) == 1;
+}
+fn cloexec(fd: c_int) u64 {
+    const flags = c.fcntl(fd, c.F_GETFD);
+    return @intFromBool(flags >= 0 and (flags & c.FD_CLOEXEC) != 0);
+}
+// The descriptors other than port names, each with its kind, as at a.
+fn othersBack(a: *const Names, b: *const Names) bool {
+    return std.mem.eql(c_int, a.others[0..a.no], b.others[0..b.no]) and
+        std.mem.eql(c_int, a.kinds[0..a.no], b.kinds[0..b.no]);
+}
+// Until the descriptors other than port names are as at before, or LIMIT_MS:
+// an object that holds a file is released on its connection's queue, after
+// its handler returns or its send completes. On a difference, every one.
+var balance_end: Names = .{};
+fn descriptorsBack(case: [*:0]const u8, label: [*:0]const u8, before: *const Names) void {
+    const start = nowMs();
+    while (true) {
+        names(&balance_end);
+        if (othersBack(before, &balance_end) or nowMs() - start > LIMIT_MS) break;
+        _ = c.usleep(10_000);
+    }
+    const back = othersBack(before, &balance_end);
+    if (!back) {
+        for (before.others[0..before.no], before.kinds[0..before.no]) |fd, k| _ = c.printf("xpc_b0 case=%s %s start_descriptor=%d kind=%d\n", case, label, fd, k);
+        for (balance_end.others[0..balance_end.no], balance_end.kinds[0..balance_end.no]) |fd, k| _ = c.printf("xpc_b0 case=%s %s end_descriptor=%d kind=%d\n", case, label, fd, k);
+    }
+    _ = c.printf("xpc_b0 case=%s observed %s start=%llu end=%llu\n", case, label, @as(u64, before.no), @as(u64, balance_end.no));
+    _ = c.fflush(null);
+    fact(case, label, 1, @intFromBool(back));
+}
+// The pipe descriptors open now that were not at before: how many, and one.
+const NewPipes = struct { count: u64 = 0, fd: c_int = -1 };
+var pipes_now: Names = .{};
+fn newPipes(before: *const Names) NewPipes {
+    names(&pipes_now);
+    var r: NewPipes = .{};
+    for (pipes_now.others[0..pipes_now.no], pipes_now.kinds[0..pipes_now.no]) |fd, kind| {
+        if (kind != c.KF_TYPE_PIPE or std.mem.indexOfScalar(c_int, before.others[0..before.no], fd) != null) continue;
+        r.count += 1;
+        r.fd = fd;
+    }
+    return r;
+}
+// An in-process server and a client of it made from its endpoint, after one
+// plain message (61) has reached the server's peer.
+fn fdPair(case: [*:0]const u8, tag: [*:0]const u8, port: *u32) struct { s: O, conn: O } {
+    const s = listen(tag, &serverListener, &srv, port);
+    cli.init();
+    const conn = clientOf(s, &cli);
+    send(conn, dict(61, 0));
+    fact(case, "warmup_arrived", 1, @intFromBool(awaitCount(&srv.count[61], 1, LIMIT_MS)));
+    return .{ .s = s, .conn = conn };
+}
+
+// ---- fdInMessage ---------------------------------------------------------------
+//
+// A pipe's write end, with a data value beside it, goes to a forked child.
+// The child closes both ends of the pipe before it serves, so the only write
+// end it can reach is the one in the message. It takes the descriptor with
+// xpc_dictionary_dup_fd and writes one byte, which the parent reads from the
+// pipe. The child's copy, the descriptor its libxpc received and gave to the
+// fd object, is close-on-exec; the dup's flags are printed, not checked.
+// Each side's descriptors other than port names are back to where they
+// started once its objects are released: the child's from the first
+// message's handler (a request the child answers) to after the second's, the
+// parent's from that reply to after its send. The child reports its check
+// on the ready pipe ('k') before the parent cancels, then exits on 's'.
+const FdChild = struct { pid: c.pid_t, ready: c_int, stop: c_int };
+var child_case: [*:0]const u8 = "";
+var child_before: Names = .{};
+var child_warm: u64 = 0;
+var child_messages: u64 = 0;
+fn childFdPeer(_: ?*anyopaque, peer: O, o: O) callconv(.c) void {
+    const code = eventCode(o);
+    if (code == 61) {
+        names(&child_before);
+        put(&child_warm, 1);
+        reply(peer, o, 61, null, 0, 0);
+        return;
+    }
+    if (code != 62) return;
+    const got = newPipes(&child_before);
+    fact(child_case, "child_data_beside", 1, @intFromBool(hasPayload(o)));
+    fact(child_case, "child_received_pipe_descriptors", 1, got.count);
+    fact(child_case, "child_copy_cloexec", 1, if (got.count == 1) cloexec(got.fd) else 0);
+    const fd = dupFd(o, "fd");
+    fact(child_case, "child_dup_open", 1, @intFromBool(fd >= 0));
+    if (fd >= 0) {
+        _ = c.printf("xpc_b0 case=%s observed child_copy=%d child_dup=%d dup_fd_flags=%d\n", child_case, got.fd, fd, c.fcntl(fd, c.F_GETFD));
+        fact(child_case, "child_byte_written", 1, @intFromBool(writeByte(fd, 'F')));
+        _ = c.close(fd);
+    }
+    _ = c.fflush(null);
+    bump(&child_messages);
+}
+fn childFdListener(_: ?*anyopaque, _: O, o: O) callconv(.c) void {
+    if (eventCode(o) != PEER) return;
+    setHandler(o, &childFdPeer, null, null);
+    xpc_connection_resume(o);
+}
+fn childFdServe(case: [*:0]const u8, name: [*:0]const u8, ready: c_int, stop: c_int) noreturn {
+    _ = c.alarm(25);
+    child_case = case;
+    const l = xpc_connection_create_mach_service(name, dispatch_queue_create("op844.child.named", null), LISTENER);
+    if (l == null) c._exit(81);
+    setHandler(l, &childFdListener, null, null);
+    xpc_connection_resume(l);
+    if (!writeByte(ready, 'r')) c._exit(82);
+    const handled = awaitCount(&child_messages, 1, 4000);
+    fact(case, "child_warmup", 1, load(&child_warm));
+    fact(case, "child_fd_messages", 1, load(&child_messages));
+    if (handled) descriptorsBack(case, "child_descriptors_back", &child_before);
+    if (!writeByte(ready, 'k')) c._exit(83);
+    _ = readByte(stop, 's', 15_000);
+    c._exit(if (failed) 1 else 0);
+}
+fn forkFdChild(case: [*:0]const u8, name: [*:0]const u8, data: [2]c_int) FdChild {
+    var ready: [2]c_int = undefined;
+    var stop: [2]c_int = undefined;
+    need(c.pipe(&ready) == 0 and c.pipe(&stop) == 0, "control pipes");
+    const pid = c.fork();
+    need(pid >= 0, "fork");
+    if (pid == 0) {
+        _ = c.close(ready[0]);
+        _ = c.close(stop[1]);
+        closePipe(data);
+        childFdServe(case, name, ready[1], stop[0]);
+    }
+    _ = c.close(ready[1]);
+    _ = c.close(stop[0]);
+    return .{ .pid = pid, .ready = ready[0], .stop = stop[1] };
+}
+fn fdInMessage(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    const case = "fdInMessage";
+    fdLibrary(case);
+    var buf: [96]u8 = undefined;
+    const name = std.fmt.bufPrintZ(&buf, "org.rmxos.op844.fd.{d}", .{c.getpid()}) catch unreachable;
+    const data = makePipe();
+    // Fork before this process uses libdispatch or libxpc.
+    const child = forkFdChild(case, name.ptr, data);
+    const served = readByte(child.ready, 'r', 3000);
+    fact(case, "child_serving", 1, @intFromBool(served));
+    if (!served) {
+        stopChild(child.pid);
+        conclude(case);
+    }
+    named_events.init();
+    const conn = xpc_connection_create_mach_service(name.ptr, dispatch_queue_create("op844.fd.client", null), 0);
+    need(conn != null, "client of the child's service");
+    setHandler(conn, &recordInto, &named_events, newEnd("fd_client"));
+    xpc_connection_resume(conn);
+    const k = &calls[0];
+    k.init();
+    call(conn, dict(61, OP_REQUEST), k, &callDone);
+    const warm = waitMs(&k.sem, LIMIT_MS);
+    fact(case, "warmup_reply", 61, if (warm) k.code else NONE);
+    var before: Names = undefined;
+    names(&before);
+    const m = dict(62, 0);
+    setPayload(m);
+    setFd(m, "fd", data[1]);
+    send(conn, m);
+    barrier(conn);
+    fact(case, "byte_from_child", 1, @intFromBool(readByte(data[0], 'F', 2000)));
+    descriptorsBack(case, "parent_descriptors_back", &before);
+    fact(case, "child_checked", 1, @intFromBool(readByte(child.ready, 'k', 7000)));
+    fact(case, "send_interrupted", 0, named_events.tally(INTERRUPTED));
+    retire(conn);
+    finalEvents(case);
+    const stopped = writeByte(child.stop, 's');
+    const status = reap(child.pid, 4000);
+    if (status == null) stopChild(child.pid);
+    fact(case, "child_stop_sent", 1, @intFromBool(stopped));
+    fact(case, "child_exit_status", 0, if (status) |st| @intCast(st) else NONE);
+    _ = c.close(child.ready);
+    _ = c.close(child.stop);
+    closePipe(data);
+    conclude(case);
+}
+
+// ---- threeFdsWithData ----------------------------------------------------------
+//
+// container's shape: three descriptors under three keys, a data value beside
+// them, and here an endpoint too, so that one message carries both kinds of
+// descriptor (the endpoint's first). On a connection made from an endpoint.
+// The server writes "a", "b" and "c" through the three; each byte arrives
+// on its own pipe, so each key names its own file.
+fn threeFdsWithData(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    const case = "threeFdsWithData";
+    fdLibrary(case);
+    var port: u32 = 0;
+    const p = fdPair(case, "op844.three.server", &port);
+    var before: Names = undefined;
+    names(&before);
+    var pipes: [3][2]c_int = undefined;
+    for (&pipes) |*x| x.* = makePipe();
+    const m = dict(63, OP_FD_USE);
+    setPayload(m);
+    for (fd_keys, pipes) |key, x| setFd(m, key, x[1]);
+    const ep = xpc_endpoint_create(p.s);
+    need(ep != null, "endpoint beside the descriptors");
+    xpc_dictionary_set_value(m, "ep", ep);
+    xpc_release(ep);
+    send(p.conn, m);
+    barrier(p.conn);
+    const arrived = awaitCount(&srv.count[63], 1, LIMIT_MS);
+    var bytes: u64 = 0;
+    for (pipes, 0..) |x, i| bytes += @intFromBool(readByte(x[0], 'a' + @as(u8, @intCast(i)), 500));
+    for (pipes) |x| closePipe(x);
+    fact(case, "message_arrived", 1, @intFromBool(arrived));
+    fact(case, "server_bytes_written", 3, load(&srv.fd_used));
+    fact(case, "bytes_on_their_pipes", 3, bytes);
+    fact(case, "data_beside", 1, load(&srv.fd_data));
+    fact(case, "endpoint_beside", 1, load(&srv.fd_endpoint));
+    fact(case, "send_interrupted", 0, cli.tally(INTERRUPTED));
+    descriptorsBack(case, "descriptors_back", &before);
+    retire(p.conn);
+    retire(p.s);
+    finalEvents(case);
+    conclude(case);
+}
+
+// ---- fdInArray -------------------------------------------------------------------
+//
+// xpc_array_set_fd appends a pipe's write end (XPC_ARRAY_APPEND) and
+// xpc_array_dup_fd gives a working copy of it: in the sender's array, and
+// with the array inside a dictionary, at the server.
+fn fdInArray(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    const case = "fdInArray";
+    fdLibrary(case);
+    var port: u32 = 0;
+    const p = fdPair(case, "op844.array.server", &port);
+    var before: Names = undefined;
+    names(&before);
+    const x = makePipe();
+    const a = xpc_array_create(null, 0);
+    need(a != null, "array");
+    arrayAppendFd(a, x[1]);
+    fact(case, "array_count", 1, xpc_array_get_count(a));
+    const local = arrayDupFd(a, 0);
+    var local_byte: u64 = 0;
+    if (local >= 0) {
+        local_byte = @intFromBool(writeByte(local, 'l') and readByte(x[0], 'l', 500));
+        _ = c.close(local);
+    }
+    fact(case, "local_dup_writes", 1, local_byte);
+    const m = dict(64, OP_FD_USE);
+    setPayload(m);
+    xpc_dictionary_set_value(m, "list", a);
+    xpc_release(a);
+    send(p.conn, m);
+    barrier(p.conn);
+    const arrived = awaitCount(&srv.count[64], 1, LIMIT_MS);
+    const byte = readByte(x[0], 'L', 500);
+    closePipe(x);
+    fact(case, "message_arrived", 1, @intFromBool(arrived));
+    fact(case, "server_bytes_written", 1, load(&srv.fd_used));
+    fact(case, "byte_from_server", 1, @intFromBool(byte));
+    fact(case, "data_beside", 1, load(&srv.fd_data));
+    fact(case, "send_interrupted", 0, cli.tally(INTERRUPTED));
+    descriptorsBack(case, "descriptors_back", &before);
+    retire(p.conn);
+    retire(p.s);
+    finalEvents(case);
+    conclude(case);
+}
+
+// ---- fdInReply -------------------------------------------------------------------
+//
+// The server answers a request with a reply made by
+// xpc_dictionary_create_reply that carries its own pipe's write end; the
+// requester writes one byte through it, which arrives at the read end the
+// server kept.
+var reply_written: u64 = 0;
+fn fdReplyDone(ctx: ?*anyopaque, conn: O, o: O) callconv(.c) void {
+    if (eventCode(o) < INVALID) {
+        const fd = dupFd(o, "fd");
+        if (fd >= 0) {
+            put(&reply_written, @intFromBool(writeByte(fd, 'R')));
+            _ = c.close(fd);
+        }
+    }
+    callDone(ctx, conn, o);
+}
+fn fdInReply(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    const case = "fdInReply";
+    fdLibrary(case);
+    var port: u32 = 0;
+    const p = fdPair(case, "op844.reply.server", &port);
+    var before: Names = undefined;
+    names(&before);
+    const k = &calls[0];
+    k.init();
+    call(p.conn, dict(74, OP_FD_REPLY), k, &fdReplyDone);
+    const done = waitMs(&k.sem, LIMIT_MS);
+    const kept = @atomicLoad(c_int, &srv.fd_read, .seq_cst);
+    const byte = kept >= 0 and readByte(kept, 'R', 500);
+    if (kept >= 0) _ = c.close(kept);
+    fact(case, "server_pipe", 1, @intFromBool(kept >= 0));
+    fact(case, "reply_value", 74, if (done) k.code else NONE);
+    fact(case, "reply_fd_written", 1, load(&reply_written));
+    fact(case, "byte_at_server", 1, @intFromBool(byte));
+    fact(case, "send_interrupted", 0, cli.tally(INTERRUPTED));
+    descriptorsBack(case, "descriptors_back", &before);
+    retire(p.conn);
+    retire(p.s);
+    finalEvents(case);
+    conclude(case);
+}
+
 extern fn atf_tp_main(c_int, [*c][*c]u8, *const fn ([*c]c.atf_tp_t) callconv(.c) c.atf_error_t) c_int;
-// The first case may take 30 s (a forked child), each other 15 s.
+// endpointInReply and fdInMessage may take 30 s (a forked child), each other 15 s.
 fn longHead(t: [*c]c.atf_tc_t) callconv(.c) void {
     _ = c.atf_tc_set_md_var(t, "timeout", "%s", "30");
 }
 fn shortHead(t: [*c]c.atf_tc_t) callconv(.c) void {
     _ = c.atf_tc_set_md_var(t, "timeout", "%s", "15");
 }
-var cases: [12]c.atf_tc_t = undefined;
+var cases: [16]c.atf_tc_t = undefined;
 fn add(tp: [*c]c.atf_tp_t) callconv(.c) c.atf_error_t {
-    const ids = [_][*:0]const u8{ "endpointInReply", "endpointInMessage", "endpointReleasedBeforeUse", "secondEndpoint", "endpointNames", "endpointCapRefused", "replyEndpointRefused", "fileInEndpointSlot", "endpointIndexOutOfRange", "endpointIndexTwice", "endpointsOverCapReceived", "fileInSendOnceSlot" };
-    const bodies = [_]*const fn ([*c]const c.atf_tc_t) callconv(.c) void{ &endpointInReply, &endpointInMessage, &endpointReleasedBeforeUse, &secondEndpoint, &endpointNames, &endpointCapRefused, &replyEndpointRefused, &fileInEndpointSlot, &endpointIndexOutOfRange, &endpointIndexTwice, &endpointsOverCapReceived, &fileInSendOnceSlot };
+    const ids = [_][*:0]const u8{ "endpointInReply", "endpointInMessage", "endpointReleasedBeforeUse", "secondEndpoint", "endpointNames", "endpointCapRefused", "replyEndpointRefused", "fileInEndpointSlot", "endpointIndexOutOfRange", "endpointIndexTwice", "endpointsOverCapReceived", "fileInSendOnceSlot", "fdInMessage", "threeFdsWithData", "fdInArray", "fdInReply" };
+    const bodies = [_]*const fn ([*c]const c.atf_tc_t) callconv(.c) void{ &endpointInReply, &endpointInMessage, &endpointReleasedBeforeUse, &secondEndpoint, &endpointNames, &endpointCapRefused, &replyEndpointRefused, &fileInEndpointSlot, &endpointIndexOutOfRange, &endpointIndexTwice, &endpointsOverCapReceived, &fileInSendOnceSlot, &fdInMessage, &threeFdsWithData, &fdInArray, &fdInReply };
     for (&cases, ids, bodies, 0..) |*tc, id, body, i| {
-        var err = c.atf_tc_init(tc, id, if (i == 0) &longHead else &shortHead, body, null, c.atf_tp_get_config(tp));
+        const long = i == 0 or body == &fdInMessage;
+        var err = c.atf_tc_init(tc, id, if (long) &longHead else &shortHead, body, null, c.atf_tp_get_config(tp));
         if (c.atf_is_error(err)) return err;
         err = c.atf_tp_add_tc(tp, tc);
         if (c.atf_is_error(err)) return err;

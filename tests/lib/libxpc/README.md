@@ -137,8 +137,11 @@ sends one dictionary (data, a nested dictionary and an array) 1,000 times on an
 in-process connection and bounds the live heap (jemalloc `stats.allocated`
 after an epoch refresh) at 1 MiB over the warmed start.
 `descriptorsAfterRefusedSends` sends a dictionary holding an `xpc_fd_create`
-value 100 times; each pack is refused, and the open descriptors other than port
-names stay as they were.
+value 100 times. Until op-844 each pack was refused; since op-844 a file goes
+as a port descriptor, so each send arrives, carrying an fd object, and once
+every received dictionary is released the open descriptors other than port
+names (the sender's and the receiver's, in one process) are as they were. The
+case keeps its name, and so its plan row.
 
 # The listener's reference on a new peer (op-780)
 
@@ -224,3 +227,27 @@ come back to where they started.
 - `fileInSendOnceSlot` (op-823): a pipe's descriptor in a request's
   send-once slot (MAKE_SEND_ONCE on a file) refuses the request, the file is
   closed once, and the next request arrives.
+
+# File descriptor values in messages (op-844)
+
+An fd value in a dictionary or an array, at any depth, goes as one more port
+descriptor after the endpoints' (COPY_SEND: the kernel copies the file), and
+the list holds its index among the message's file descriptors. The receiver
+makes each file close-on-exec and gives it to an fd object. The cases look up
+`xpc_dictionary_set_fd`, `xpc_dictionary_dup_fd`, `xpc_array_set_fd` and
+`xpc_array_dup_fd` with `dlsym`; on the base library an fd value is an
+`xpc_fd_create` object, and the base's packer refuses the message. Each case
+compares its descriptors other than port names from after one plain exchange
+to after its objects are released.
+
+- `fdInMessage`: a pipe's write end, with data beside it, goes to a forked
+  child that holds no end of the pipe; the child writes one byte through its
+  `xpc_dictionary_dup_fd`, and the parent reads it. The child's received
+  copy is close-on-exec.
+- `threeFdsWithData`: three descriptors under three keys, with data and an
+  endpoint beside them, on a connection made from an endpoint; a byte written
+  through each arrives on its own pipe.
+- `fdInArray`: `xpc_array_set_fd` and `xpc_array_dup_fd` in the sender's
+  array, and with the array inside a dictionary at the server.
+- `fdInReply`: a reply from `xpc_dictionary_create_reply` carries the
+  server's own pipe's write end back to the requester.
