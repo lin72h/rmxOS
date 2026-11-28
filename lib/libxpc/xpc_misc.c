@@ -524,9 +524,16 @@ xpc_pipe_routine_reply(xpc_object_t xobj __unused)
  *   MACH_MSG_MASK). A destroyed send-once right tells its receiver that no
  *   reply will come, and its name is free again before the send returns:
  *   released again, it would release whatever right has the name by then.
- * - ipc_mqueue_send's MACH_SEND_TIMED_OUT and _INTERRUPTED come after
- *   copyin; a send-once destination never waits there, and no send here
- *   sets MACH_SEND_TIMEOUT.
+ * - ipc_mqueue_send's MACH_SEND_INTERRUPTED comes after copyin, and the
+ *   kernel then gives the message back to its sender (mach_msg_send's
+ *   ipc_kmsg_copyout_pseudo): each right in it, the destination's with the
+ *   others, is the sender's again under a move disposition, so the message
+ *   is the sender's: kept. libmach sends it again unless the send asks for
+ *   MACH_SEND_INTERRUPT, as only xpc_pipe_send_files does, which sends it
+ *   again too and returns this code only when it gives up. A send-once
+ *   destination never waits there, so a reply never sees it.
+ *   MACH_SEND_TIMED_OUT gives the message back the same way, but no send
+ *   here sets MACH_SEND_TIMEOUT, and it is sorted with the codes below.
  * A code from no stage of the send path (not a send error, system 4
  * subsystem 0) left the message unread: kept. Every other send error is
  * taken: a right kept by mistake leaks, a name released twice may not be
@@ -552,11 +559,170 @@ xpc_send_kept(kern_return_t kr)
 	case MACH_SEND_INVALID_DEST:
 	case MACH_SEND_INVALID_REPLY:
 	case MACH_SEND_INVALID_NOTIFY:
+	case MACH_SEND_INTERRUPTED:
 		return (true);
 	}
 	if (code == 0 || (err_get_system(kr) == 0x4 && err_get_sub(kr) == 0))
 		return (false);
 	return (true);
+}
+
+/*
+ * Whether a message the kernel gave back is laid out as xpc_pipe_send_msg
+ * built it: its size, complex, ndesc port descriptors. The last nfiles
+ * slots are its files.
+ */
+static bool
+xpc_pipe_returned_layout(const mach_msg_header_t *header,
+    mach_msg_size_t size, size_t ndesc)
+{
+	const mach_msg_port_descriptor_t *desc;
+	size_t i;
+
+	if (header->msgh_size != size ||
+	    (header->msgh_bits & MACH_MSGH_BITS_COMPLEX) == 0 ||
+	    ((const mach_msg_body_t *)(header + 1))->msgh_descriptor_count !=
+	    ndesc)
+		return (false);
+	desc = (const mach_msg_port_descriptor_t *)((const char *)header +
+	    XPC_WIRE_DESCRIPTORS);
+	for (i = 0; i < ndesc; i++)
+		if (desc[i].type != MACH_MSG_PORT_DESCRIPTOR)
+			return (false);
+	return (true);
+}
+
+/*
+ * A file slot of a message given back holds a descriptor made for the
+ * message: a valid name under a move disposition, not the fd object's own
+ * descriptor (which stays open while the message holds the object).
+ */
+static bool
+xpc_pipe_made_file(const mach_msg_port_descriptor_t *slot, int own)
+{
+
+	return (slot->disposition == MACH_MSG_TYPE_PORT_SEND &&
+	    MACH_PORT_VALID(slot->name) && (int)slot->name != own);
+}
+
+/*
+ * Releases what a message the kernel gave back holds: the header's copy of
+ * the destination right (when dst_type copied or made it; a moved one stays
+ * the caller's), the local right, each other slot's right under a move
+ * disposition (the send-once reply right, each endpoint's), and each file
+ * slot's descriptor made for the message. A slot whose right the kernel's
+ * copyout lost holds MACH_PORT_NULL or MACH_PORT_DEAD, and is skipped.
+ */
+static void
+xpc_pipe_release_returned(mach_msg_header_t *header,
+    mach_msg_type_name_t dst_type, size_t ndesc, size_t nfiles,
+    const int *fds)
+{
+	mach_msg_port_descriptor_t *desc;
+	mach_msg_type_name_t type;
+	size_t i;
+
+	type = MACH_MSGH_BITS_REMOTE(header->msgh_bits);
+	if (dst_type != MACH_MSG_TYPE_MOVE_SEND &&
+	    dst_type != MACH_MSG_TYPE_MOVE_SEND_ONCE &&
+	    (type == MACH_MSG_TYPE_PORT_SEND ||
+	    type == MACH_MSG_TYPE_PORT_SEND_ONCE) &&
+	    MACH_PORT_VALID(header->msgh_remote_port))
+		(void)mach_port_deallocate(mach_task_self(),
+		    header->msgh_remote_port);
+	type = MACH_MSGH_BITS_LOCAL(header->msgh_bits);
+	if ((type == MACH_MSG_TYPE_PORT_SEND ||
+	    type == MACH_MSG_TYPE_PORT_SEND_ONCE) &&
+	    MACH_PORT_VALID(header->msgh_local_port))
+		(void)mach_port_deallocate(mach_task_self(),
+		    header->msgh_local_port);
+	desc = (mach_msg_port_descriptor_t *)((char *)header +
+	    XPC_WIRE_DESCRIPTORS);
+	for (i = 0; i < ndesc - nfiles; i++)
+		if ((desc[i].disposition == MACH_MSG_TYPE_PORT_SEND ||
+		    desc[i].disposition == MACH_MSG_TYPE_PORT_SEND_ONCE) &&
+		    MACH_PORT_VALID(desc[i].name))
+			(void)mach_port_deallocate(mach_task_self(),
+			    desc[i].name);
+	for (i = 0; i < nfiles; i++)
+		if (xpc_pipe_made_file(&desc[ndesc - nfiles + i], fds[i]))
+			(void)close((int)desc[ndesc - nfiles + i].name);
+}
+
+/*
+ * The send of a message that carries files (xpc_pipe_send_msg: header, a
+ * body of ndesc port descriptors whose last nfiles are files, fds[i] the fd
+ * object's own descriptor in file slot i, as a copy).
+ *
+ * An interrupted send (ipc_mqueue_send: MACH_SEND_INTERRUPTED) gives the
+ * message back to its sender (ipc_kmsg_copyout_pseudo). Each right in it
+ * comes back under a move disposition, which a send again moves back. Each
+ * file comes back as a new descriptor of the sender's, made for the message
+ * (ipc_entry_port_to_file). Our kernel carries a file in a port descriptor
+ * without taking the sender's descriptor (ipc_object_copyin), so a send
+ * again as libmach's for mach_msg_send would leave each of those open. This
+ * send asks for the code (MACH_SEND_INTERRUPT); on it, it closes each
+ * descriptor made for the message, puts the fd object's own descriptor back
+ * in its slot with MACH_MSG_TYPE_COPY_SEND, and sends again. So after any
+ * send the sender holds the descriptors it held before, and each fd object
+ * keeps its own.
+ *
+ * It gives up on a message given back that it cannot send again as built: a
+ * copyout that lost a right (MACH_SEND_INTERRUPTED with MACH_MSG_IPC_SPACE
+ * or _IPC_KERNEL), a layout other than the one built, or a file slot not
+ * holding a descriptor made for the message. It then releases what the
+ * message holds (xpc_pipe_release_returned), unless the layout differs:
+ * then it releases nothing, as a name released by mistake may be another
+ * right's. A send again that the kernel refuses also gives up. Refused
+ * before it took anything (xpc_send_kept), the message holds what came
+ * back, with the fd objects' own descriptors as copies, and that is
+ * released. Refused at its body stage, the kernel destroyed the header's
+ * rights and the descriptors it had copied in, and left the rest, which
+ * this sender cannot tell apart: none is released.
+ */
+static kern_return_t
+xpc_pipe_send_files(mach_msg_header_t *header, mach_msg_size_t size,
+    mach_msg_type_name_t dst_type, size_t ndesc, size_t nfiles,
+    const int *fds)
+{
+	mach_msg_port_descriptor_t *files;
+	kern_return_t kr;
+	bool back, made;
+	size_t i;
+
+	files = (mach_msg_port_descriptor_t *)((char *)header +
+	    XPC_WIRE_DESCRIPTORS) + (ndesc - nfiles);
+	back = false;
+	for (;;) {
+		kr = mach_msg(header, MACH_SEND_MSG | MACH_SEND_INTERRUPT, size,
+		    0, MACH_PORT_NULL, MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL);
+		if ((kr & ~MACH_MSG_MASK) != MACH_SEND_INTERRUPTED)
+			break;
+		back = true;
+		if (!xpc_pipe_returned_layout(header, size, ndesc)) {
+			os_log_error(xpc_pipe_log(),
+			    "send given up: an interrupted message came back as 0x%x laid out otherwise; nothing released",
+			    kr);
+			return (kr);
+		}
+		made = true;
+		for (i = 0; i < nfiles; i++)
+			made = made && xpc_pipe_made_file(&files[i], fds[i]);
+		if (kr != MACH_SEND_INTERRUPTED || !made)
+			break;
+		for (i = 0; i < nfiles; i++) {
+			(void)close((int)files[i].name);
+			files[i].name = fds[i];
+			files[i].disposition = MACH_MSG_TYPE_COPY_SEND;
+		}
+	}
+	if (kr == KERN_SUCCESS || !back)
+		return (kr);
+	if ((kr & ~MACH_MSG_MASK) == MACH_SEND_INTERRUPTED || xpc_send_kept(kr))
+		xpc_pipe_release_returned(header, dst_type, ndesc, nfiles, fds);
+	os_log_error(xpc_pipe_log(),
+	    "send given up after an interrupted send: 0x%x", kr);
+	return (kr);
 }
 
 /*
@@ -568,11 +734,14 @@ xpc_send_kept(kern_return_t kr)
  * wire: XPC_WIRE_DATA). 0 only when the kernel took the message and every
  * right and file it names. The endpoints and files keep their own rights and
  * descriptors whether or not the send succeeds, as do local and reply (made,
- * not moved), and dst when dst_type copies it. After a failure, *kept (when
- * not null) says whether dst's right is still the caller's: always after a
- * refusal here (the pack, more than XPC_MAX_ENDPOINTS endpoints or
- * XPC_MAX_FDS files, over the cap, no buffer), and after a kernel failure
- * only by its stage (xpc_send_kept).
+ * not moved), and dst when dst_type copies it. A send the kernel interrupts
+ * is sent again (libmach does it for a message without files,
+ * xpc_pipe_send_files for one with), so after any send the sender holds the
+ * descriptors it held before. After a failure, *kept (when not null) says
+ * whether dst's right is still the caller's: always after a refusal here
+ * (the pack, more than XPC_MAX_ENDPOINTS endpoints or XPC_MAX_FDS files,
+ * over the cap, no buffer), and after a kernel failure only by its stage
+ * (xpc_send_kept).
  */
 static int
 xpc_pipe_send_msg(xpc_object_t xobj, mach_port_t dst,
@@ -666,7 +835,17 @@ xpc_pipe_send_msg(xpc_object_t xobj, mach_port_t dst,
 	memcpy((char *)header + offset - sizeof(uint64_t) - sizeof(size_t),
 	    &size, sizeof(size_t));
 	memcpy((char *)header + offset - sizeof(uint64_t), &id, sizeof(uint64_t));
-	kr = mach_msg_send(header);
+	/*
+	 * libmach sends a message without files again after an interrupted
+	 * send, which is right for every right it carries (each came back
+	 * under a move disposition); one with files is sent by
+	 * xpc_pipe_send_files, which also puts each file slot back.
+	 */
+	if (ports.xpt_fd_count == 0)
+		kr = mach_msg_send(header);
+	else
+		kr = xpc_pipe_send_files(header, (mach_msg_size_t)msg_size,
+		    dst_type, ndesc, ports.xpt_fd_count, ports.xpt_fds);
 	/* Success is the whole code: MACH_MSG_VM_KERNEL alone is in the mask. */
 	if (kr != KERN_SUCCESS) {
 		err = (kr == KERN_INVALID_TASK || kr == MACH_SEND_INVALID_DEST) ? EPIPE : EINVAL;
