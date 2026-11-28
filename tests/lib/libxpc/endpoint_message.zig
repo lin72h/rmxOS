@@ -2497,7 +2497,8 @@ fn fdInRequest(_: [*c]const c.atf_tc_t) callconv(.c) void {
 // waits again after it. Facts: the dictionary arrives once, a byte written
 // through its received file reaches the pipe, and the sender's descriptors
 // other than port names are as before the message was built (expected=
-// before, observed= after). A resend that moves the descriptors made for the
+// before, observed= after), port sets left out as port names (filesBack).
+// A resend that moves the descriptors made for the
 // message, as libmach's does for mach_msg_send, leaves each open: the count
 // is then higher by the message's files. The handler stores atomics only;
 // the case reads the port and the thread list from its own thread.
@@ -2587,6 +2588,51 @@ fn newWaiters(before: *const Threads, now: *const Threads) Waiters {
 fn printThreads(case: [*:0]const u8, label: [*:0]const u8, s: *const Threads) void {
     for (s.t[0..s.n]) |*t| _ = c.printf("xpc_b0 case=%s %s thread=%llu wmesg=%s blocks_usr1=%u\n", case, label, t.tid, @as([*c]const u8, &t.wmesg), @as(c_uint, @intFromBool(t.blocks_usr1)));
     _ = c.fflush(null);
+}
+// The descriptors other than port names, without port sets. A Mach port set
+// is a port name too (kf_type KF_TYPE_PORTSET, sys/compat/mach/ipc/
+// ipc_entry.c:180), which names() leaves among the others. libdispatch
+// makes its two port sets once each, the first time it puts a port in one
+// (lib/libdispatch/src/source.c: _dispatch_mach_recv_portset_init,
+// _dispatch_mach_portset_init); in this case that can come after the start
+// snapshot (op-856's boot 1, f02: 12 then 14, the two new ones port sets).
+const KF_TYPE_PORTSET: c_int = 18;
+fn portSets(s: *const Names) u64 {
+    var n: u64 = 0;
+    for (s.kinds[0..s.no]) |k| n += @intFromBool(k == KF_TYPE_PORTSET);
+    return n;
+}
+fn withoutPortSets(s: *const Names, out: *Names) void {
+    out.no = 0;
+    for (s.others[0..s.no], s.kinds[0..s.no]) |fd, k| {
+        if (k == KF_TYPE_PORTSET) continue;
+        out.others[out.no] = fd;
+        out.kinds[out.no] = k;
+        out.no += 1;
+    }
+}
+// descriptorsBack's wait and print, over the descriptors other than port
+// names and port sets; the end count, with the start's in files_start.
+var files_start: Names = .{};
+var files_end: Names = .{};
+fn filesBack(case: [*:0]const u8, label: [*:0]const u8, before: *const Names) u64 {
+    withoutPortSets(before, &files_start);
+    const start = nowMs();
+    while (true) {
+        names(&balance_end);
+        withoutPortSets(&balance_end, &files_end);
+        if (othersBack(&files_start, &files_end) or nowMs() - start > LIMIT_MS) break;
+        _ = c.usleep(10_000);
+    }
+    const back = othersBack(&files_start, &files_end);
+    if (!back) {
+        for (files_start.others[0..files_start.no], files_start.kinds[0..files_start.no]) |fd, k| _ = c.printf("xpc_b0 case=%s %s start_descriptor=%d kind=%d\n", case, label, fd, k);
+        for (files_end.others[0..files_end.no], files_end.kinds[0..files_end.no]) |fd, k| _ = c.printf("xpc_b0 case=%s %s end_descriptor=%d kind=%d\n", case, label, fd, k);
+    }
+    _ = c.printf("xpc_b0 case=%s observed %s start=%llu end=%llu port_sets_start=%llu port_sets_end=%llu\n", case, label, @as(u64, files_start.no), @as(u64, files_end.no), portSets(before), portSets(&balance_end));
+    _ = c.fflush(null);
+    fact(case, label, 1, @intFromBool(back));
+    return files_end.no;
 }
 // Every message the port holds, read and released.
 fn drainPort(port: u32) void {
@@ -2700,8 +2746,8 @@ fn fdAfterInterruptedSend(_: [*c]const c.atf_tc_t) callconv(.c) void {
     // Once the barrier returns, libxpc's send has returned.
     barrier(conn);
     put(&send_flag, 0);
-    descriptorsBack(case, "sender_descriptors_back", &before);
-    fact(case, "sender_descriptor_count", before.no, balance_end.no);
+    const end_files = filesBack(case, "sender_descriptors_back", &before);
+    fact(case, "sender_descriptor_count", files_start.no, end_files);
     fact(case, "send_interrupted", 0, quiet_events.tally(INTERRUPTED));
     closePipe(x);
     retire(conn);
