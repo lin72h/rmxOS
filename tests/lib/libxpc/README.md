@@ -251,3 +251,21 @@ to after its objects are released.
   array, and with the array inside a dictionary at the server.
 - `fdInReply`: a reply from `xpc_dictionary_create_reply` carries the
   server's own pipe's write end back to the requester.
+
+## op-856
+
+- `fdInRequest`: a request made with a reply expected carries a pipe's write
+  end (the send-once reply right first, then the file) to `fdInMessage`'s
+  forked child, which writes one byte through its `xpc_dictionary_dup_fd`,
+  closes its copy and replies with a plain value. Each side's descriptors
+  other than port names are back where they started.
+- `fdAfterInterruptedSend`: a never-resumed listener's port holds five plain
+  messages (its queue limit), so a client's send of a dictionary holding a
+  pipe's write end waits in the kernel on libxpc's send-queue thread. The
+  case picks that thread (the one newly in the Mach wait, `thread_block`),
+  sends it `SIGUSR1`, which it handles, and then reads the port. The
+  dictionary arrives once, a byte written through its received file reaches
+  the pipe, and the sender's descriptor count equals its count before the
+  message was built. On a library that sends the message given back as it
+  came (libmach's resend for `mach_msg_send`), the count fact is there to
+  show a descriptor the kernel made for the message and left open.
