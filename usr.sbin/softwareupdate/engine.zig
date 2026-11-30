@@ -256,16 +256,24 @@ const Verified = struct { path: [:0]const u8, at: []const u8 };
 // Also check the ZFS stream's origin, target GUID and snapshot before receive.
 fn verifiedStream(ctx: Ctx, u: catalog.Update, source: []const u8, origin_guid: []const u8) !?Verified {
     const path = (try verifiedStreamFile(ctx, u, source)) orelse return null;
+    const at = (try verifiedStreamHeader(ctx, u, path, origin_guid)) orelse return null;
+    return .{ .path = path, .at = at };
+}
+
+// The installer can check the already verified file before touching the disk.
+// Return the snapshot suffix (including '@'), or null after a refusal.
+pub fn verifiedStreamHeader(ctx: Ctx, u: catalog.Update, path: [:0]const u8, origin_guid: []const u8) !?[]const u8 {
     const hd = header(ctx, path) catch return refused(ctx.refuse("{s}: not a zfs send stream; nothing received", .{u.label}));
     const origin = try ctx.fmt("{d}", .{hd.from});
     const target = try ctx.fmt("{d}", .{hd.to});
     if (!std.mem.eql(u8, origin, origin_guid) or !std.mem.eql(u8, target, u.target_guid))
         return refused(ctx.refuse("{s}: stream origin GUID {s} (target {s}) does not match base GUID {s}; nothing received", .{ u.label, origin, target, origin_guid }));
-    const at = std.mem.lastIndexOfScalar(u8, hd.name, '@') orelse return error.NotAStream;
+    const at = std.mem.lastIndexOfScalar(u8, hd.name, '@') orelse
+        return refused(ctx.refuse("{s}: stream snapshot does not match the catalog; nothing received", .{u.label}));
     if (!std.mem.eql(u8, hd.name[at + 1 ..], u.snapshot)) return refused(ctx.refuse("{s}: stream snapshot does not match the catalog; nothing received", .{u.label}));
-    return .{ .path = path, .at = hd.name[at..] };
+    return hd.name[at..];
 }
-fn refused(_: u8) ?Verified {
+fn refused(_: u8) ?[]const u8 {
     return null;
 }
 
