@@ -469,7 +469,7 @@ fn steps(r: *Run, key: []const u8, source: []const u8, lineage: []const u8, full
 
     // The pool as the image builder creates its own.
     try sys.mkdirs(ctx.a, o.altroot);
-    _ = try r.cmd(&.{ "/sbin/zpool", "create", "-R", o.altroot, "-o", "cachefile=none", "-O", "mountpoint=none", "-O", "atime=off", "-O", "compression=lz4", o.pool, try ctx.fmt("/dev/{s}", .{part}) });
+    _ = try r.cmd(&.{ "/sbin/zpool", "create", "-R", o.altroot, "-o", "cachefile=none", "-o", "ashift=12", "-O", "mountpoint=none", "-O", "atime=off", "-O", "compression=lz4", o.pool, try ctx.fmt("/dev/{s}", .{part}) });
     r.pool_created = true;
     try r.did("pool {s}", .{o.pool});
 
