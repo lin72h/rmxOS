@@ -232,18 +232,30 @@ pub fn installChoice(ctx: Ctx, running_env: Env, u: catalog.Update, source: []co
     return 0;
 }
 
-const Verified = struct { path: [:0]const u8, at: []const u8 };
-// The catalog's stream before anything is received: its size and sha256, a
-// zfs send stream from `origin` to the update's target GUID and snapshot.
+// Resolve the stream and check its bytes before the caller writes a target.
 // Null after a one-line refusal.
-fn verifiedStream(ctx: Ctx, u: catalog.Update, source: []const u8, origin_guid: []const u8) !?Verified {
-    const path = catalog.stream(ctx, source, u) catch return refused(ctx.refuse("{s}: stream {s} unavailable; nothing received", .{ u.label, u.stream }));
+pub fn verifiedStreamFile(ctx: Ctx, u: catalog.Update, source: []const u8) !?[:0]const u8 {
+    const path = catalog.stream(ctx, source, u) catch {
+        _ = ctx.refuse("{s}: stream {s} unavailable; nothing received", .{ u.label, u.stream });
+        return null;
+    };
     const got = sys.size(path) orelse 0;
-    if (got != u.size)
-        return refused(ctx.refuse("{s}: stream is truncated ({d} of {d} bytes); nothing received", .{ u.label, got, u.size }));
+    if (got != u.size) {
+        _ = ctx.refuse("{s}: stream is truncated ({d} of {d} bytes); nothing received", .{ u.label, got, u.size });
+        return null;
+    }
     const digest = try sys.sha256File(path);
-    if (!std.mem.eql(u8, &digest, u.sha256))
-        return refused(ctx.refuse("{s}: stream sha256 {s} does not match the catalog; nothing received", .{ u.label, digest }));
+    if (!std.mem.eql(u8, &digest, u.sha256)) {
+        _ = ctx.refuse("{s}: stream sha256 {s} does not match the catalog; nothing received", .{ u.label, digest });
+        return null;
+    }
+    return path;
+}
+
+const Verified = struct { path: [:0]const u8, at: []const u8 };
+// Also check the ZFS stream's origin, target GUID and snapshot before receive.
+fn verifiedStream(ctx: Ctx, u: catalog.Update, source: []const u8, origin_guid: []const u8) !?Verified {
+    const path = (try verifiedStreamFile(ctx, u, source)) orelse return null;
     const hd = header(ctx, path) catch return refused(ctx.refuse("{s}: not a zfs send stream; nothing received", .{u.label}));
     const origin = try ctx.fmt("{d}", .{hd.from});
     const target = try ctx.fmt("{d}", .{hd.to});

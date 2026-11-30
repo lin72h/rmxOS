@@ -234,6 +234,8 @@ fn install(ctx: Ctx, o: Options) !u8 {
     if (ctx.fixture and !std.mem.startsWith(u8, o.pool, "rmxsu")) return refuse(ctx, "{s}: a host run acts only on rmxsu pools; nothing written", .{o.pool});
     if (ctx.fixture and !std.mem.startsWith(u8, o.altroot, try ctx.fmt("{s}/", .{ctx.root}))) return refuse(ctx, "{s}: a host run's alternate root lies below {s}; nothing written", .{ o.altroot, ctx.root });
     if (!emptyOrAbsent(try ctx.z(o.altroot))) return refuse(ctx, "{s} is not an empty directory; nothing written", .{o.altroot});
+    if (try engine.verifiedStreamFile(ctx, full.update(), loaded.source) == null)
+        return refuse(ctx, "full stream verification failed; nothing written", .{});
 
     var r = Run{ .ctx = ctx, .o = o, .disk = disk, .has_table = checked.has_table };
     const clone = try ctx.fmt("{s}/System/{s}", .{ o.pool, full.snapshot });
