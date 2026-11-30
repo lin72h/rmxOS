@@ -1546,6 +1546,7 @@ zfs_dev_open(struct open_file *f, ...)
 	struct zfs_devdesc	*dev;
 	struct zfsmount	*mount;
 	spa_t		*spa;
+	uint64_t	rootobj;
 	int		rv;
 
 	va_start(args, f);
@@ -1555,13 +1556,20 @@ zfs_dev_open(struct open_file *f, ...)
 	if ((spa = spa_find_by_dev(dev)) == NULL)
 		return (ENXIO);
 
+	rootobj = dev->root_guid;
+	if (rootobj == 0 && zfs_get_root(spa, &rootobj) != 0) {
+		printf("ZFS: can't find root filesystem\n");
+		return (EIO);
+	}
+
 	STAILQ_FOREACH(mount, &zfsmount, next) {
-		if (spa->spa_guid == mount->spa->spa_guid)
+		if (spa->spa_guid == mount->spa->spa_guid &&
+		    rootobj == mount->rootobj)
 			break;
 	}
 
 	rv = 0;
-	/* This device is not set as currdev, mount us private copy. */
+	/* This dataset is not mounted, so open a private mount. */
 	if (mount == NULL)
 		rv = zfs_mount(devformat(&dev->dd), NULL, (void **)&mount);
 
@@ -1581,11 +1589,13 @@ zfs_dev_close(struct open_file *f)
 	mnt = dev->d_opendata;
 
 	STAILQ_FOREACH(mount, &zfsmount, next) {
-		if (mnt->spa->spa_guid == mount->spa->spa_guid)
-			break;
+		if (mnt == mount)
+			return (0);
 	}
 
-	/* XXX */
+	dnode_cache_obj = NULL;
+	free(mnt->path);
+	free(mnt);
 	return (0);
 }
 
