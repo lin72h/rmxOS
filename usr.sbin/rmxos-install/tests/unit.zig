@@ -854,3 +854,22 @@ test "machine rc preserves multiple assignments and semicolons" {
 test "machine rc preserves export assignments" {
     try expectPreservedRc("export k=\"a\"\n");
 }
+
+test "loader rejects a carriage return in its name" {
+    const base = "pool=Pool\nconsole=efi\nswap=none\nowner=later\n";
+    try t.expectError(error.InvalidProfile, ri.Profile.parse(base ++ "loader=a\r=b\n"));
+}
+
+test "loader rejects a carriage return in its value" {
+    const base = "pool=Pool\nconsole=efi\nswap=none\nowner=later\n";
+    try t.expectError(error.InvalidProfile, ri.Profile.parse(base ++ "loader=a=b\rc\n"));
+}
+
+test "loader rejects other control bytes" {
+    const base = "pool=Pool\nconsole=efi\nswap=none\nowner=later\n";
+    for ([_][]const u8{ "a=\x1f", "a=\x7f", "a=b\r" }) |word| {
+        const text = try std.fmt.allocPrint(t.allocator, base ++ "loader={s}\n", .{word});
+        defer t.allocator.free(text);
+        try t.expectError(error.InvalidProfile, ri.Profile.parse(text));
+    }
+}

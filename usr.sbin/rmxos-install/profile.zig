@@ -39,11 +39,12 @@ pub const Profile = struct {
             } else if (eq(k, "rc")) {
                 if (std.mem.indexOfScalar(u8, v, '=') == null) return error.InvalidProfile;
             } else if (eq(k, "loader")) {
-                // Check trailing blanks before the profile's normal trimming.
-                const word = std.mem.trimEnd(u8, left[at + 1 ..], "\r");
+                // Check the original word before the profile's normal trimming.
+                const word = left[at + 1 ..];
                 const delimiter = std.mem.indexOfScalar(u8, word, '=') orelse return error.InvalidProfile;
-                if (delimiter == 0 or word[0] == '-' or word.len > 127 or std.mem.indexOfAny(u8, word, " \t\"'") != null)
+                if (delimiter == 0 or word[0] == '-' or word.len > 127 or std.mem.indexOfAny(u8, word, " \"'") != null)
                     return error.InvalidProfile;
+                for (word) |ch| if (ch < 0x20 or ch == 0x7f) return error.InvalidProfile;
             } else if (eq(k, "data")) {
                 var allowed = false;
                 for ([_][]const u8{ "/private/", "/Users/", "/Library/", "/usr/local/" }) |root| allowed = allowed or std.mem.startsWith(u8, v, root);
