@@ -831,3 +831,26 @@ test "the ESP mounts on a new directory under the context's /tmp, not beside the
     const o = try ri.parse(&.{ "--disk", "md5", "--catalog", "/c" });
     try t.expect(std.mem.indexOf(u8, one, o.altroot) == null and std.mem.indexOf(u8, one, ".esp") == null);
 }
+
+fn expectPreservedRc(template: []const u8) !void {
+    const later = "k=\"c\"\n";
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const want = try std.fmt.allocPrint(a, "{s}ifconfig_DEFAULT=\"DHCP\"\nsshd_enable=\"YES\"\n{s}", .{ template, later });
+    try t.expectEqualStrings(want, try owner.machineRcConf(a, template, later));
+}
+
+test "machine rc preserves continued assignments and blank lines" {
+    try expectPreservedRc("# settings\n\nk=\"a \\\n b\"\n");
+    try expectPreservedRc("other=\"a \\\nk=b\\\n c\"\n");
+}
+
+test "machine rc preserves multiple assignments and semicolons" {
+    try expectPreservedRc("k=\"a\" j=\"b\"\n");
+    try expectPreservedRc("k=\"a\"; j=\"b\"\n");
+}
+
+test "machine rc preserves export assignments" {
+    try expectPreservedRc("export k=\"a\"\n");
+}

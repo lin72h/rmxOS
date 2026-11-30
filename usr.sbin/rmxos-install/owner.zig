@@ -37,6 +37,23 @@ fn rcKey(line: []const u8) ?[]const u8 {
     return key;
 }
 
+// Only a complete, plain shell assignment may be replaced. Leave commands,
+// compound shell words and quoted values containing shell code in place.
+fn plainRcKey(line: []const u8) ?[]const u8 {
+    const trimmed = std.mem.trim(u8, line, " \t");
+    const key = rcKey(trimmed) orelse return null;
+    const value = trimmed[key.len + 1 ..];
+    if (value.len == 0) return key;
+    if (std.mem.indexOfAny(u8, value, ";\\") != null) return null;
+    if (value[0] == '"' or value[0] == '\'') {
+        if (value.len < 2 or value[value.len - 1] != value[0]) return null;
+        const quoted = value[1 .. value.len - 1];
+        if (std.mem.indexOfScalar(u8, quoted, value[0]) != null) return null;
+        if (value[0] == '"' and std.mem.indexOfAny(u8, quoted, "$\x60") != null) return null;
+    } else if (std.mem.indexOfAny(u8, value, " \t\r\"'|&()<>$\x60") != null) return null;
+    return key;
+}
+
 fn ownerKey(key: []const u8) bool {
     for (owner_keys) |k| if (eq(k, key)) return true;
     return false;
@@ -98,12 +115,18 @@ pub fn machineRcConf(a: std.mem.Allocator, template: []const u8, profile: []cons
     var kept: std.ArrayList(?[]const u8) = .empty;
     defer kept.deinit(a);
     for ([_][]const u8{ template, defaults, profile }, 0..) |source, i| {
-        var lines = std.mem.tokenizeScalar(u8, source, '\n');
+        var lines = std.mem.splitScalar(u8, source, '\n');
+        var continued = false;
         while (lines.next()) |line| {
-            if (rcKey(line)) |key| {
+            if (line.len == 0 and lines.index == null) break;
+            const comment = !continued and std.mem.startsWith(u8, std.mem.trimStart(u8, line, " \t"), "#");
+            const continues = !comment and std.mem.endsWith(u8, line, "\\");
+            const key = if (continued or continues) null else plainRcKey(line);
+            continued = continues;
+            if (key) |k| {
                 // Drop owner-specific state inherited from the template.
-                if (i == 0 and ownerKey(key)) continue;
-                const slot = try last.getOrPut(a, key);
+                if (i == 0 and ownerKey(k)) continue;
+                const slot = try last.getOrPut(a, k);
                 if (slot.found_existing) kept.items[slot.value_ptr.*] = null;
                 slot.value_ptr.* = kept.items.len;
             }
