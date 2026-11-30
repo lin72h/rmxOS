@@ -540,6 +540,13 @@ pub fn applyProfileData(ctx: Ctx, o: Options) !void {
         if (fd < 0) return if (sys.c.__error().* == sys.c.EEXIST) error.ProfileDataPathExists else error.CreateProfileData;
         _ = sys.c.close(fd);
     }
+
+    const loader_conf = try o.profile.extras(ctx.a, "loader_conf");
+    if (loader_conf.len == 0) return;
+    const path = try ctx.z(try ctx.fmt("{s}/private/etc/loader.conf", .{std.mem.trimEnd(u8, o.altroot, "/")}));
+    try sys.replace(ctx.a, path, loader_conf);
+    if (sys.c.geteuid() == 0 and sys.c.chown(path, 0, 0) != 0) return error.LoaderConfOwner;
+    if (sys.c.chmod(path, 0o644) != 0) return error.LoaderConfMode;
 }
 
 // The received clone is now mounted, but no Data or seed writes have begun.

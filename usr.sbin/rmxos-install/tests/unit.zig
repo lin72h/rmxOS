@@ -874,6 +874,56 @@ test "loader rejects other control bytes" {
     }
 }
 
+const loader_conf_profile = "pool=Pool\nconsole=efi\nswap=none\nowner=later\n";
+
+test "loader_conf profile accepts a quoted microcode setting" {
+    const line = "cpu_microcode_load=\"YES\"";
+    const profile = try ri.Profile.parse(loader_conf_profile ++ "loader_conf=" ++ line ++ "\n");
+    const extra = try profile.extras(t.allocator, "loader_conf");
+    defer t.allocator.free(extra);
+    try t.expectEqualStrings(line ++ "\n", extra);
+}
+
+test "loader_conf profile rejects invalid assignments" {
+    for ([_][]const u8{ "a=b", "a=\"b\"c\"", "-a=\"b\"", "a=\"b\rc\"", "a=\"b\"\r", "a=\"b\x7fc\"" }) |line| {
+        const text = try std.fmt.allocPrint(t.allocator, loader_conf_profile ++ "loader_conf={s}\n", .{line});
+        defer t.allocator.free(text);
+        try t.expectError(error.InvalidProfile, ri.Profile.parse(text));
+    }
+}
+
+test "loader_conf profile writes Data settings in order and skips an empty profile" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(std.Io.Threaded.global_single_threaded.io(), ".", a);
+    const ctx: sys.Ctx = .{ .a = a, .root = "", .fixture = false };
+    const path = try ctx.z(try ctx.fmt("{s}/private/etc/loader.conf", .{root}));
+    var o = try ri.parse(&.{ "--disk", "md5", "--catalog", "/c" });
+    o.altroot = root;
+
+    for ([_][]const u8{ "disk", "live", "vm", "plan" }) |name| {
+        const profile = try ri.Profile.builtin(name);
+        try t.expectEqualStrings("", try profile.extras(a, "loader_conf"));
+    }
+    try ri.applyProfileData(ctx, o);
+    try t.expect(!sys.exists(path));
+
+    o.profile = try ri.Profile.parse(loader_conf_profile ++
+        "loader_conf=rmxos_loader_probe=\"op901\"\nloader=boot_verbose=YES\nloader_conf=cpu_microcode_load=\"YES\"\n");
+    try ri.applyProfileData(ctx, o);
+    try t.expectEqualStrings("rmxos_loader_probe=\"op901\"\ncpu_microcode_load=\"YES\"\n", try sys.read(a, path));
+    var st: sys.c.struct_stat = undefined;
+    try t.expectEqual(@as(c_int, 0), sys.c.lstat(path, &st));
+    try t.expectEqual(@as(sys.c.mode_t, 0o644), st.st_mode & 0o777);
+    if (sys.c.geteuid() == 0) {
+        try t.expectEqual(@as(sys.c.uid_t, 0), st.st_uid);
+        try t.expectEqual(@as(sys.c.gid_t, 0), st.st_gid);
+    }
+}
+
 test "auto swap caps memory and disk space in whole MiB" {
     const gib = 1024 * 1024 * 1024;
     for ([_]struct { memory: u64, large: u64, small: u64 }{

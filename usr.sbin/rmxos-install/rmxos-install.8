@@ -228,6 +228,23 @@ Each loader value must be a single
 word of at most 127 bytes, with a nonempty name and no spaces,
 single quotes, double quotes or control bytes.
 The word must not start with a hyphen.
+Each
+.Cm loader_conf
+value is a complete
+.Ql name="value"
+assignment.
+The nonempty name uses ASCII letters, digits and underscores.
+The double-quoted value may contain neither double quotes nor bytes below
+0x20 or equal to 0x7f.
+The installer writes these assignments in profile order to
+.Pa /private/etc/loader.conf
+on Data, owned by root:wheel with mode 0644.
+When there are no such assignments, the installer writes no file.
+The ZFS loader reads this file after the boot environment's configuration.
+The
+.Cm loader
+key supplies the ESP's
+.Pa loader.env .
 Repeating data keys create empty files at absolute paths on Data.
 Unknown keys, duplicate scalar keys, incomplete records, and unknown consoles
 are refused.
