@@ -39,7 +39,9 @@ When swap is enabled, its GPT label is the pool name followed by
 .Cm -swap .
 Data's
 .Pa /private/etc/fstab
-enables swap by that label, and
+enables swap by partition UUID under
+.Pa /dev/gptid ,
+and
 .Va dumpdev
 is set to
 .Dq AUTO

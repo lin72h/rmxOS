@@ -944,13 +944,33 @@ test "auto swap caps memory and disk space in whole MiB" {
 
 test "swap fstab keeps template lines and writes the GPT device once" {
     const existing = "# template\n/dev/other none swap sw 0 0";
-    const line = "/dev/gpt/Pool-swap none swap sw 0 0\n";
+    const uuid = "812d8bc8-cf3b-4899-855a-b2dc1dc831c1";
+    const line = "/dev/gptid/812d8bc8-cf3b-4899-855a-b2dc1dc831c1 none swap sw 0 0\n";
     const want = existing ++ "\n" ++ line;
     for ([_][]const u8{ existing, want, want ++ line }) |input| {
-        const actual = try ri.swapFstab(t.allocator, input, "Pool-swap");
+        const actual = try ri.swapFstab(t.allocator, input, uuid);
         defer t.allocator.free(actual);
         try t.expectEqualStrings(want, actual);
     }
+}
+
+test "swap UUID lookup selects the exact provider" {
+    const listed =
+        \\Geom name: md5
+        \\Providers:
+        \\1. Name: md5p1
+        \\   rawuuid: 240b0e9b-7410-4f3a-ac65-922882575dcc
+        \\2. Name: md5p2
+        \\   rawuuid: 812d8bc8-cf3b-4899-855a-b2dc1dc831c1
+        \\   label: Pool-swap
+        \\3. Name: md5p3
+        \\   rawuuid: invalid
+        \\Consumers:
+        \\1. Name: md5
+    ;
+    try t.expectEqualStrings("812d8bc8-cf3b-4899-855a-b2dc1dc831c1", try ri.partitionUuid(listed, "md5p2"));
+    for ([_][]const u8{ "md5", "md5p", "md5p3", "md5p20" }) |provider|
+        try t.expectError(error.GpartUuid, ri.partitionUuid(listed, provider));
 }
 
 const FirmwareRecorder = struct {

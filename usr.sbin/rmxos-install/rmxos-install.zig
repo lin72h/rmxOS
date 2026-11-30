@@ -188,7 +188,7 @@ const Run = struct {
     tables: []const []const u8,
     made: std.ArrayList([]const u8) = .empty,
     esp: []const u8 = "",
-    swap_label: ?[]const u8 = null,
+    swap_uuid: ?[]const u8 = null,
     pool_created: bool = false,
     esp_mounted: ?[]const u8 = null,
     esp_dir: ?[:0]const u8 = null,
@@ -257,8 +257,7 @@ fn install(ctx: Ctx, requested: Options) !u8 {
             o.swap = try ctx.fmt("{d}m", .{size});
         }
     }
-    const swap_label = if (o.swap != null) try ctx.fmt("{s}" ++ swap_suffix, .{o.pool}) else null;
-    var r = Run{ .ctx = ctx, .o = o, .disk = disk, .tables = checked.tables, .swap_label = swap_label, .firmware_check = firmware };
+    var r = Run{ .ctx = ctx, .o = o, .disk = disk, .tables = checked.tables, .firmware_check = firmware };
     const clone = try ctx.fmt("{s}/System/{s}", .{ o.pool, full.snapshot });
     steps(&r, key, loaded.source, loaded.catalog.lineage, full, clone) catch |err| {
         const cause = sys.failure;
@@ -461,6 +460,7 @@ fn steps(r: *Run, key: []const u8, source: []const u8, lineage: []const u8, full
     const ctx = r.ctx;
     const o = r.o;
     const disk = r.disk;
+    const swap_label = if (o.swap != null) try ctx.fmt("{s}" ++ swap_suffix, .{o.pool}) else "";
     if (o.erase) {
         for (r.tables, 0..) |table, i| {
             if (i != 0) {
@@ -481,8 +481,9 @@ fn steps(r: *Run, key: []const u8, source: []const u8, lineage: []const u8, full
     r.esp = esp;
     try r.did("ESP {s}", .{esp});
     if (o.swap) |size| {
-        const swap = try added(ctx, try r.cmd(&.{ "/sbin/gpart", "add", "-a", "1m", "-s", size, "-t", "freebsd-swap", "-l", r.swap_label.?, disk }));
+        const swap = try added(ctx, try r.cmd(&.{ "/sbin/gpart", "add", "-a", "1m", "-s", size, "-t", "freebsd-swap", "-l", swap_label, disk }));
         try r.did("swap {s}", .{swap});
+        r.swap_uuid = try partitionUuid(try r.cmd(&.{ "/sbin/gpart", "list", disk }), swap);
     }
     const part = try added(ctx, try r.cmd(&.{ "/sbin/gpart", "add", "-a", "1m", "-t", "freebsd-zfs", disk }));
     try r.did("ZFS partition {s}", .{part});
@@ -580,19 +581,45 @@ fn added(ctx: Ctx, out: []const u8) ![]const u8 {
     return ctx.a.dupe(u8, name);
 }
 
+pub fn partitionUuid(listed: []const u8, provider: []const u8) ![]const u8 {
+    var lines = std.mem.splitScalar(u8, listed, '\n');
+    var selected = false;
+    while (lines.next()) |raw| {
+        const line = sys.trim(raw);
+        if (eq(line, "Consumers:")) break;
+        var words = std.mem.tokenizeAny(u8, line, " \t");
+        const first = words.next() orelse continue;
+        const field = words.next() orelse continue;
+        if (std.mem.endsWith(u8, first, ".") and eq(field, "Name:")) {
+            selected = eq(words.next() orelse "", provider);
+        } else if (selected and eq(first, "rawuuid:")) {
+            if (field.len != 36 or words.next() != null) return error.GpartUuid;
+            for (field, 0..) |ch, i| {
+                const valid = switch (i) {
+                    8, 13, 18, 23 => ch == '-',
+                    else => std.ascii.isHex(ch),
+                };
+                if (!valid) return error.GpartUuid;
+            }
+            return field;
+        }
+    }
+    return error.GpartUuid;
+}
+
 fn seeds(r: *Run, key: []const u8, label: []const u8, clone: []const u8) !void {
     const ctx = r.ctx;
     const o = r.o;
     const rc = try r.at("/private/etc/rc.conf");
     var settings = try o.profile.extras(ctx.a, "rc");
-    if (r.swap_label) |swap_label| {
+    if (r.swap_uuid) |uuid| {
         const fstab = try r.at("/private/etc/fstab");
         var st: sys.c.struct_stat = undefined;
         const existing = if (sys.c.lstat(fstab, &st) == 0) existing: {
             if (st.st_mode & sys.c.S_IFMT != sys.c.S_IFREG) return error.InvalidFstab;
             break :existing try sys.read(ctx.a, fstab);
         } else if (sys.c.__error().* == sys.c.ENOENT) "" else return error.ReadFstab;
-        try sys.replace(ctx.a, fstab, try swapFstab(ctx.a, existing, swap_label));
+        try sys.replace(ctx.a, fstab, try swapFstab(ctx.a, existing, uuid));
         settings = try ctx.fmt("{s}dumpdev=\"AUTO\"\n", .{settings});
     }
     try sys.replace(ctx.a, rc, try owner.machineRcConf(ctx.a, sys.read(ctx.a, rc) catch "", settings));
@@ -611,8 +638,8 @@ fn seeds(r: *Run, key: []const u8, label: []const u8, clone: []const u8) !void {
     try engine.recordInstalled(.{ .a = ctx.a, .root = std.mem.trimEnd(u8, o.altroot, "/"), .fixture = ctx.fixture }, label, clone);
 }
 
-pub fn swapFstab(a: std.mem.Allocator, existing: []const u8, label: []const u8) ![]const u8 {
-    const entry = try std.fmt.allocPrint(a, "/dev/gpt/{s} none swap sw 0 0", .{label});
+pub fn swapFstab(a: std.mem.Allocator, existing: []const u8, uuid: []const u8) ![]const u8 {
+    const entry = try std.fmt.allocPrint(a, "/dev/gptid/{s} none swap sw 0 0", .{uuid});
     defer a.free(entry);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
