@@ -709,6 +709,19 @@ function config.readConf(file, loaded_files)
 				config.readConf(name, loaded_files)
 			end
 		end
+
+		-- Machine settings on Data override the boot environment's files.
+		local currdev = getEnv("currdev") or ""
+		local pool = currdev:match("^zfs:([^/:]+)[/:]")
+		local data_loader_conf_files = getEnv("data_loader_conf_files")
+		if pool and data_loader_conf_files then
+			for name in data_loader_conf_files:gmatch("%S+") do
+				local fpath = "zfs:" .. pool .. "/" .. name
+				if lfs.attributes(fpath, "mode") == "file" then
+					config.readConf(fpath, loaded_files)
+				end
+			end
+		end
 	end
 end
 
