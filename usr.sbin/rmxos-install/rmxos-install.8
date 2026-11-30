@@ -191,8 +191,14 @@ in the source tree; disk is the default.
 .Fl profile-file Ar file
 instead reads a local replacement in the same format, before any write.
 Required scalar keys are pool, console, swap (none or a size), and owner
-(now or later). Repeating rc and loader keys append configuration lines;
-repeating data keys create empty files at absolute paths on Data.
+(now or later). Repeating rc and loader keys supply configuration lines;
+later rc assignments replace earlier assignments to the same key.
+Each loader value must be a single
+.Ar name=value
+word of at most 127 bytes, with a nonempty name and no spaces, tabs,
+single quotes or double quotes.
+The word must not start with a hyphen.
+Repeating data keys create empty files at absolute paths on Data.
 Unknown keys, duplicate scalar keys, incomplete records, and unknown consoles
 are refused. Command-line pool, console, swap and owner options override
 profile values regardless of argument order. Supplying the complete owner

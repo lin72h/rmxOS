@@ -15,7 +15,8 @@ pub const Profile = struct {
         var sealed_seen = false;
         var lines = std.mem.splitScalar(u8, text, '\n');
         while (lines.next()) |raw| {
-            const line = std.mem.trim(u8, raw, " \t\r");
+            const left = std.mem.trimStart(u8, raw, " \t\r");
+            const line = std.mem.trimEnd(u8, left, " \t\r");
             if (line.len == 0 or line[0] == '#') continue;
             const at = std.mem.indexOfScalar(u8, line, '=') orelse return error.InvalidProfile;
             const k = line[0..at];
@@ -35,8 +36,14 @@ pub const Profile = struct {
                 if (sealed_seen or (!eq(v, "yes") and !eq(v, "no"))) return error.InvalidProfile;
                 sealed_seen = true;
                 p.requires_sealed = eq(v, "yes");
-            } else if (eq(k, "rc") or eq(k, "loader")) {
+            } else if (eq(k, "rc")) {
                 if (std.mem.indexOfScalar(u8, v, '=') == null) return error.InvalidProfile;
+            } else if (eq(k, "loader")) {
+                // Check trailing blanks before the profile's normal trimming.
+                const word = std.mem.trimEnd(u8, left[at + 1 ..], "\r");
+                const delimiter = std.mem.indexOfScalar(u8, word, '=') orelse return error.InvalidProfile;
+                if (delimiter == 0 or word[0] == '-' or word.len > 127 or std.mem.indexOfAny(u8, word, " \t\"'") != null)
+                    return error.InvalidProfile;
             } else if (eq(k, "data")) {
                 var allowed = false;
                 for ([_][]const u8{ "/private/", "/Users/", "/Library/", "/usr/local/" }) |root| allowed = allowed or std.mem.startsWith(u8, v, root);

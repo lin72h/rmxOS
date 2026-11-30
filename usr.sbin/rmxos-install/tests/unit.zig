@@ -748,6 +748,35 @@ test "profile rc lines replace earlier assignments to the same key" {
     }
 }
 
+test "loader profile settings are single loader.env words" {
+    const base = "pool=Pool\nconsole=efi\nswap=none\nowner=later\n";
+    const word = "devmatch_blocklist=if_rtw88";
+    const p = try ri.Profile.parse(base ++ "loader=" ++ word ++ "\n");
+    const a = t.allocator;
+    const actual = try p.extras(a, "loader");
+    defer a.free(actual);
+    try t.expectEqualStrings(word ++ "\n", actual);
+    const max = "a=" ++ ("b" ** 125);
+    _ = try ri.Profile.parse(base ++ "loader=" ++ max ++ "\n");
+    for ([_][]const u8{
+        "devmatch_blocklist=\"if_rtw88\"",
+        "a='b'",
+        "a=b c",
+        "a=b\tc",
+        "a=b ",
+        "a=b\t",
+        "-v",
+        "-a=b",
+        "=b",
+        max ++ "b",
+    }) |invalid| {
+        const text = try std.fmt.allocPrint(a, base ++ "loader={s}\n", .{invalid});
+        defer a.free(text);
+        try t.expectError(error.InvalidProfile, ri.Profile.parse(text));
+    }
+    for ([_][]const u8{ "disk", "live", "vm", "plan" }) |name| _ = try ri.Profile.builtin(name);
+}
+
 test "profile data refuses a path through a template symlink before Data is written" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
