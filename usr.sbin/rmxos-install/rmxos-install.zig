@@ -192,6 +192,7 @@ const Run = struct {
     pool_created: bool = false,
     esp_mounted: ?[]const u8 = null,
     esp_dir: ?[:0]const u8 = null,
+    firmware_check: FirmwarePreflight,
     firmware: []const u8 = "",
 
     fn did(self: *Run, comptime f: []const u8, args: anytype) !void {
@@ -227,6 +228,8 @@ fn refuse(ctx: Ctx, comptime f: []const u8, args: anytype) u8 {
 fn install(ctx: Ctx, requested: Options) !u8 {
     var o = requested;
     // Refusals before any write.
+    const firmware = try firmwarePreflight(ctx, o.profile, FirmwareExec{ .ctx = ctx });
+    if (firmware == .refusal) return refuse(ctx, "{s}", .{firmware.refusal});
     const key = if (o.key.len == 0) "" else publicKey(sys.read(ctx.a, try ctx.z(o.key)) catch return refuse(ctx, "{s}: unreadable; nothing written", .{o.key})) catch
         return refuse(ctx, "{s}: not one OpenSSH public key line; nothing written", .{o.key});
     const loaded = catalog.load(ctx, o.catalog, false) catch |err| return refuse(ctx, "catalog {s}: {s}; nothing written", .{ o.catalog, @errorName(err) });
@@ -255,7 +258,7 @@ fn install(ctx: Ctx, requested: Options) !u8 {
         }
     }
     const swap_label = if (o.swap != null) try ctx.fmt("{s}" ++ swap_suffix, .{o.pool}) else null;
-    var r = Run{ .ctx = ctx, .o = o, .disk = disk, .tables = checked.tables, .swap_label = swap_label };
+    var r = Run{ .ctx = ctx, .o = o, .disk = disk, .tables = checked.tables, .swap_label = swap_label, .firmware_check = firmware };
     const clone = try ctx.fmt("{s}/System/{s}", .{ o.pool, full.snapshot });
     steps(&r, key, loaded.source, loaded.catalog.lineage, full, clone) catch |err| {
         const cause = sys.failure;
@@ -637,11 +640,11 @@ fn espFiles(r: *Run) !void {
     const loader = try sys.read(ctx.a, try r.at("/boot/loader.efi"));
     try engine.esp.populate(ctx, dir, loader, try ctx.fmt("{s}{s}", .{ try r.o.profile.extras(ctx.a, "loader"), try loaderEnv(ctx.a, r.o.console) }));
     try r.did("ESP files", .{});
-    r.firmware = try firmwareEntry(ctx, r.o.profile, dir, owner.Exec{ .ctx = ctx });
+    r.firmware = firmwareEntry(ctx, dir, r.firmware_check, FirmwareExec{ .ctx = ctx });
     if (std.mem.startsWith(u8, r.firmware, "no firmware entry"))
         ctx.out("{s}\n", .{r.firmware})
     else
-        try r.did("{s}", .{r.firmware});
+        r.did("{s}", .{r.firmware}) catch {};
     _ = try r.cmd(&.{ "/sbin/umount", dir });
     r.esp_mounted = null;
     _ = sys.c.rmdir(dir);
@@ -659,42 +662,96 @@ fn bootNumber(text: []const u8) bool {
     return true;
 }
 
-pub fn firmwareEntry(ctx: Ctx, profile: Profile, esp_dir: []const u8, exec: anytype) ![]const u8 {
-    if (ctx.fixture) return "no firmware entry (host fixture)";
-    if (profile.firmware == .none) return "no firmware entry (profile)";
+const FirmwareExec = struct {
+    ctx: Ctx,
+
+    pub fn exists(_: FirmwareExec, path: [:0]const u8) bool {
+        return sys.c.access(path, sys.c.X_OK) == 0;
+    }
+    pub fn capture(self: FirmwareExec, argv: []const []const u8) ![]const u8 {
+        return sys.capture(self.ctx, argv);
+    }
+};
+
+const FirmwarePreflight = union(enum) {
+    skip: []const u8,
+    refusal: []const u8,
+    ready,
+};
+
+pub fn firmwarePreflight(ctx: Ctx, profile: Profile, exec: anytype) !FirmwarePreflight {
+    if (ctx.fixture) return .{ .skip = "no firmware entry (host fixture)" };
+    if (profile.firmware == .none) return .{ .skip = "no firmware entry (profile)" };
     const saved_failure = sys.failure;
-    const method = sys.trim(exec.capture(&.{ "/sbin/sysctl", "-n", "machdep.bootmethod" }) catch {
-        sys.failure = saved_failure;
-        return "no firmware entry (boot method unavailable)";
-    });
-    if (!eq(method, "UEFI")) return ctx.fmt("no firmware entry (boot method {s})", .{method});
+    defer sys.failure = saved_failure;
+    sys.failure = "";
+    const method = sys.trim(exec.capture(&.{ "/sbin/sysctl", "-n", "machdep.bootmethod" }) catch
+        return .{ .skip = "no firmware entry (boot method unavailable)" });
+    if (!eq(method, "UEFI")) return .{ .skip = try ctx.fmt("no firmware entry (boot method {s})", .{method}) };
+    for ([_][:0]const u8{ efibootmgr, efivar }) |path| {
+        if (!exec.exists(path))
+            return .{ .refusal = try ctx.fmt("{s} is unavailable; nothing written", .{path}) };
+    }
+    _ = exec.capture(&.{ efivar, "--list" }) catch |err|
+        return .{ .refusal = try ctx.fmt(efivar ++ " --list: {s}; nothing written", .{firmwareCause(err)}) };
+    return .ready;
+}
+
+fn firmwareCause(err: anyerror) []const u8 {
+    return if (sys.failure.len > 0) sys.failure else @errorName(err);
+}
+
+pub fn firmwareEntry(ctx: Ctx, esp_dir: []const u8, preflight: FirmwarePreflight, exec: anytype) []const u8 {
+    switch (preflight) {
+        .skip => |reason| return reason,
+        .refusal => unreachable,
+        .ready => {},
+    }
+    const saved_failure = sys.failure;
+    defer sys.failure = saved_failure;
+    sys.failure = "";
+    return selectFirmwareEntry(ctx, esp_dir, exec) catch |err|
+        ctx.fmt("no firmware entry ({s})", .{firmwareCause(err)}) catch "no firmware entry (diagnostic unavailable)";
+}
+
+fn selectFirmwareEntry(ctx: Ctx, esp_dir: []const u8, exec: anytype) ![]const u8 {
+    const loader = try ctx.fmt("{s}/efi/freebsd/loader.efi", .{esp_dir});
+    const created = try exec.capture(&.{ efibootmgr, "--create", "--activate", "--label", efi_label, "--loader", loader });
+    const number = try createdBootNumber(created);
+    _ = try exec.capture(&.{ efibootmgr, "--bootnext", "--bootnum", number });
 
     // efibootmgr's ordinary listing only includes BootOrder members. Read the
     // global Boot#### variables and compare their complete UTF-16 descriptions.
-    const listed = try exec.capture(&.{ efivar, "--list", "--raw-guid" });
+    const listed = try exec.capture(&.{ efivar, "--list" });
     var vars = std.mem.tokenizeScalar(u8, listed, '\n');
     while (vars.next()) |name| {
         if (!std.mem.startsWith(u8, name, efi_global_boot)) continue;
-        const number = name[efi_global_boot.len..];
-        if (!bootNumber(number)) continue;
+        const old = name[efi_global_boot.len..];
+        if (!bootNumber(old) or std.ascii.eqlIgnoreCase(old, number)) continue;
         const entry = try exec.capture(&.{ efivar, "--print", "--binary", "--no-name", "--name", name });
         // EFI_LOAD_OPTION: 32-bit attributes, 16-bit path length, description.
         if (entry.len >= 6 and std.mem.startsWith(u8, entry[6..], "r\x00m\x00x\x00O\x00S\x00\x00\x00"))
-            _ = try exec.capture(&.{ efibootmgr, "--delete", "--bootnum", number });
+            _ = try exec.capture(&.{ efibootmgr, "--delete", "--bootnum", old });
     }
-    const loader = try ctx.fmt("{s}/efi/freebsd/loader.efi", .{esp_dir});
-    const created = try exec.capture(&.{ efibootmgr, "--create", "--activate", "--label", efi_label, "--loader", loader });
+    return ctx.fmt("firmware entry Boot{s} selected for next boot", .{number});
+}
+
+fn createdBootNumber(created: []const u8) ![]const u8 {
+    // Creation prepends the new number to BootOrder even when other entries
+    // have exactly the same description.
     var lines = std.mem.tokenizeScalar(u8, created, '\n');
-    var selected: ?[]const u8 = null;
+    const prefix = "BootOrder  :";
+    const order = while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, prefix)) break line[prefix.len..];
+    } else return error.FirmwareEntryNotFound;
+    var numbers = std.mem.tokenizeAny(u8, order, " ,\t");
+    const number = numbers.next() orelse return error.FirmwareEntryNotFound;
+    if (!bootNumber(number)) return error.FirmwareEntryNotFound;
     while (lines.next()) |line| {
         if (line.len < 11 or (line[0] != ' ' and line[0] != '+') or !eq(line[1..5], "Boot")) continue;
-        if (!bootNumber(line[5..9]) or !eq(line[9..], "* " ++ efi_label)) continue;
-        if (selected != null) return error.AmbiguousFirmwareEntry;
-        selected = line[5..9];
+        if (std.ascii.eqlIgnoreCase(line[5..9], number) and eq(line[9..], "* " ++ efi_label)) return number;
     }
-    const number = selected orelse return error.FirmwareEntryNotFound;
-    _ = try exec.capture(&.{ efibootmgr, "--bootnext", "--bootnum", number });
-    return ctx.fmt("firmware entry Boot{s} selected for next boot", .{number});
+    return error.FirmwareEntryNotFound;
 }
 
 // After a failure: unmount and export, so the disk can be inspected or rerun.

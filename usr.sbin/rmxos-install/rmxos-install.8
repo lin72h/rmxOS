@@ -129,12 +129,19 @@ the fallback loader path, and
 .Pa efi/freebsd/loader.efi ;
 and
 .Pa efi/freebsd/loader.env
-holding only the console lines for
+holding the profile's
+.Cm loader=
+words and the console lines for
 .Ar list ,
 a comma-separated list of loader consoles
 .Pq Cm comconsole , efi , vidconsole , nullconsole , spinconsole .
 No update rewrites
 .Pa loader.env .
+The profile's
+.Cm loader_conf=
+lines go in
+.Pa /private/etc/loader.conf
+on Data.
 The ESP is mounted on a new directory below
 .Pa /tmp
 while these files are written, so the running root may be read-only, as a
@@ -142,12 +149,24 @@ live medium's sealed root is.
 .It
 With
 .Cm firmware=entry
-on a system started by UEFI, the installer removes existing entries
-labelled
-.Dq rmxOS ,
-creates an active entry for
+on a system started by UEFI, the installer checks for
+.Xr efibootmgr 8
+and
+.Xr efivar 8
+and requires a successful
+.Cm efivar --list
+before writing the disk.
+The installer creates an entry for
 .Pa efi/freebsd/loader.efi
-on the mounted ESP, and selects it for the next boot.
+on the mounted ESP.
+The
+.Cm --activate
+option to
+.Xr efibootmgr 8
+creates the entry active and first in the boot order.
+The installer selects it for the next boot, then removes older entries
+labelled
+.Dq rmxOS .
 With
 .Cm firmware=none ,
 on a system started another way, or during a host fixture, the installer
@@ -200,8 +219,10 @@ name starts with
 are accepted.
 .El
 .Sh EXIT STATUS
-0 when the disk is written, 1 after a one-line refusal or failure, 2 for a
-usage error.
+0 when the disk is written, including when a firmware command fails
+after the disk is written.
+The closing line includes the firmware failure's cause.
+1 after a refusal or disk installation failure, 2 for a usage error.
 .Sh SEE ALSO
 .Xr mdo 1 ,
 .Xr mac_do 4 ,

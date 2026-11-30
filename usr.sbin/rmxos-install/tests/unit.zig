@@ -956,13 +956,25 @@ test "swap fstab keeps template lines and writes the GPT device once" {
 const FirmwareRecorder = struct {
     a: std.mem.Allocator,
     method: []const u8,
+    fail: ?[]const u8 = null,
+    missing: ?[]const u8 = null,
     calls: std.ArrayList([]const u8) = .empty,
+
+    pub fn exists(self: *FirmwareRecorder, path: [:0]const u8) bool {
+        self.calls.append(self.a, path) catch unreachable;
+        return !std.mem.eql(u8, path, self.missing orelse "");
+    }
 
     pub fn capture(self: *FirmwareRecorder, argv: []const []const u8) ![]const u8 {
         try self.calls.append(self.a, try std.mem.join(self.a, " ", argv));
         if (std.mem.eql(u8, argv[0], "/sbin/sysctl")) return self.method;
+        if (std.mem.eql(u8, argv[1], self.fail orelse "")) {
+            sys.failure = "firmware command refused";
+            return error.CommandFailed;
+        }
         if (std.mem.eql(u8, argv[1], "--list")) return "8be4df61-93ca-11d2-aa0d-00e098032b8c-Boot0009\n" ++
             "8be4df61-93ca-11d2-aa0d-00e098032b8c-Boot000A\n" ++
+            "8be4df61-93ca-11d2-aa0d-00e098032b8c-Boot001a\n" ++
             "8be4df61-93ca-11d2-aa0d-00e098032b8c-Boot00FF\n" ++
             "8be4df61-93ca-11d2-aa0d-00e098032b8c-BootOrder\n" ++
             "11111111-2222-3333-4444-555555555555-Boot005A\n";
@@ -972,28 +984,43 @@ const FirmwareRecorder = struct {
             return old_entry ++ "\x00\x00";
         }
         if (std.mem.eql(u8, argv[1], "--create"))
-            return "BootOrder  : 001A, 00FF\n Boot001A* rmxOS\n+Boot00FF* rmxOS X\n";
+            return "BootOrder  : 001A, 0009, 00FF\n Boot001A* rmxOS\n+Boot0009* rmxOS\n Boot00FF* rmxOS X\n";
         return "";
     }
 };
+
+test "firmware profile accepts only one entry or none setting" {
+    const profile = "pool=Pool\nconsole=efi\nswap=none\nowner=later\n";
+    try t.expectEqual(ri.Profile.Firmware.none, (try ri.Profile.parse(profile)).firmware);
+    try t.expectEqual(ri.Profile.Firmware.none, (try ri.Profile.parse(profile ++ "firmware=none\n")).firmware);
+    try t.expectEqual(ri.Profile.Firmware.entry, (try ri.Profile.parse(profile ++ "firmware=entry\n")).firmware);
+    try t.expectError(error.InvalidProfile, ri.Profile.parse(profile ++ "firmware=yes\n"));
+    try t.expectError(error.InvalidProfile, ri.Profile.parse(profile ++ "firmware=none\nfirmware=entry\n"));
+}
 
 test "firmware commands replace exact labels and select the active entry" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    const ctx = sys.Ctx{ .a = a, .root = "", .fixture = false };
     var exec = FirmwareRecorder{ .a = a, .method = "UEFI\n" };
-    const result = try ri.firmwareEntry(.{ .a = a, .root = "", .fixture = false }, try ri.Profile.builtin("disk"), "/tmp/test esp", &exec);
+    const preflight = try ri.firmwarePreflight(ctx, try ri.Profile.builtin("disk"), &exec);
+    try t.expect(preflight == .ready);
+    const result = ri.firmwareEntry(ctx, "/tmp/test esp", preflight, &exec);
     try t.expectEqualStrings("firmware entry Boot001A selected for next boot", result);
     const expected = [_][]const u8{
         "/sbin/sysctl -n machdep.bootmethod",
-        "/usr/sbin/efivar --list --raw-guid",
+        "/usr/sbin/efibootmgr",
+        "/usr/sbin/efivar",
+        "/usr/sbin/efivar --list",
+        "/usr/sbin/efibootmgr --create --activate --label rmxOS --loader /tmp/test esp/efi/freebsd/loader.efi",
+        "/usr/sbin/efibootmgr --bootnext --bootnum 001A",
+        "/usr/sbin/efivar --list",
         "/usr/sbin/efivar --print --binary --no-name --name 8be4df61-93ca-11d2-aa0d-00e098032b8c-Boot0009",
         "/usr/sbin/efibootmgr --delete --bootnum 0009",
         "/usr/sbin/efivar --print --binary --no-name --name 8be4df61-93ca-11d2-aa0d-00e098032b8c-Boot000A",
         "/usr/sbin/efibootmgr --delete --bootnum 000A",
         "/usr/sbin/efivar --print --binary --no-name --name 8be4df61-93ca-11d2-aa0d-00e098032b8c-Boot00FF",
-        "/usr/sbin/efibootmgr --create --activate --label rmxOS --loader /tmp/test esp/efi/freebsd/loader.efi",
-        "/usr/sbin/efibootmgr --bootnext --bootnum 001A",
     };
     try t.expectEqual(expected.len, exec.calls.items.len);
     for (expected, exec.calls.items) |want, got| try t.expectEqualStrings(want, got);
@@ -1003,24 +1030,60 @@ test "firmware commands are skipped for BIOS, vm and host fixtures" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    const ctx = sys.Ctx{ .a = a, .root = "", .fixture = false };
     const disk = try ri.Profile.builtin("disk");
     var bios = FirmwareRecorder{ .a = a, .method = "BIOS\n" };
-    try t.expectEqualStrings("no firmware entry (boot method BIOS)", try ri.firmwareEntry(.{ .a = a, .root = "", .fixture = false }, disk, "/esp", &bios));
+    try t.expectEqualStrings("no firmware entry (boot method BIOS)", (try ri.firmwarePreflight(ctx, disk, &bios)).skip);
     try t.expectEqual(@as(usize, 1), bios.calls.items.len);
     try t.expectEqualStrings("/sbin/sysctl -n machdep.bootmethod", bios.calls.items[0]);
     var uefi = FirmwareRecorder{ .a = a, .method = "UEFI\n" };
     for ([_][]const u8{ "live", "vm", "plan" }) |name| {
-        try t.expectEqualStrings("no firmware entry (profile)", try ri.firmwareEntry(.{ .a = a, .root = "", .fixture = false }, try ri.Profile.builtin(name), "/esp", &uefi));
+        try t.expectEqualStrings("no firmware entry (profile)", (try ri.firmwarePreflight(ctx, try ri.Profile.builtin(name), &uefi)).skip);
     }
-    try t.expectEqualStrings("no firmware entry (host fixture)", try ri.firmwareEntry(.{ .a = a, .root = "/fixture", .fixture = true }, disk, "/esp", &uefi));
+    try t.expectEqualStrings("no firmware entry (host fixture)", (try ri.firmwarePreflight(.{ .a = a, .root = "/fixture", .fixture = true }, disk, &uefi)).skip);
     try t.expectEqual(@as(usize, 0), uefi.calls.items.len);
 }
 
-test "firmware profile accepts only one entry or none setting" {
-    const profile = "pool=Pool\nconsole=efi\nswap=none\nowner=later\n";
-    try t.expectEqual(ri.Profile.Firmware.none, (try ri.Profile.parse(profile)).firmware);
-    try t.expectEqual(ri.Profile.Firmware.none, (try ri.Profile.parse(profile ++ "firmware=none\n")).firmware);
-    try t.expectEqual(ri.Profile.Firmware.entry, (try ri.Profile.parse(profile ++ "firmware=entry\n")).firmware);
-    try t.expectError(error.InvalidProfile, ri.Profile.parse(profile ++ "firmware=yes\n"));
-    try t.expectError(error.InvalidProfile, ri.Profile.parse(profile ++ "firmware=none\nfirmware=entry\n"));
+test "firmware commands refuse before disk writes when preflight fails" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ctx = sys.Ctx{ .a = a, .root = "", .fixture = false };
+    const disk = try ri.Profile.builtin("disk");
+    var exec = FirmwareRecorder{ .a = a, .method = "UEFI\n", .fail = "--list" };
+    try t.expectEqualStrings("/usr/sbin/efivar --list: firmware command refused; nothing written", (try ri.firmwarePreflight(ctx, disk, &exec)).refusal);
+    try t.expectEqual(@as(usize, 4), exec.calls.items.len);
+    try t.expectEqualStrings("/usr/sbin/efivar --list", exec.calls.items[3]);
+    for ([_][]const u8{ "/usr/sbin/efibootmgr", "/usr/sbin/efivar" }, 2..) |path, count| {
+        exec.calls.clearRetainingCapacity();
+        exec.missing = path;
+        const want = try std.fmt.allocPrint(a, "{s} is unavailable; nothing written", .{path});
+        try t.expectEqualStrings(want, (try ri.firmwarePreflight(ctx, disk, &exec)).refusal);
+        try t.expectEqual(count, exec.calls.items.len);
+    }
+}
+
+test "firmware commands report failure in the installed summary and stop cleanup" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ctx = sys.Ctx{ .a = a, .root = "", .fixture = false };
+    const disk = try ri.Profile.builtin("disk");
+    const steps = [_][]const u8{ "--create", "--bootnext", "--list", "--print", "--delete" };
+    for (steps, 1..) |failed, count| {
+        var exec = FirmwareRecorder{ .a = a, .method = "UEFI\n" };
+        const preflight = try ri.firmwarePreflight(ctx, disk, &exec);
+        exec.fail = failed;
+        exec.calls.clearRetainingCapacity();
+        const result = ri.firmwareEntry(ctx, "/esp", preflight, &exec);
+        try t.expectEqualStrings("no firmware entry (firmware command refused)", result);
+        const summary = try ri.installSummary(a, .{ .console = "efi" }, "rmxOS", "md5", "Pool/System/main", result);
+        try t.expectEqualStrings("Installed rmxOS on md5: pool Pool boots Pool/System/main; no first user yet; console efi; no firmware entry (firmware command refused).\n", summary);
+        try t.expectEqual(count, exec.calls.items.len);
+        for (exec.calls.items, steps[0..count]) |call, step| {
+            var words = std.mem.tokenizeScalar(u8, call, ' ');
+            _ = words.next();
+            try t.expectEqualStrings(step, words.next().?);
+        }
+    }
 }
