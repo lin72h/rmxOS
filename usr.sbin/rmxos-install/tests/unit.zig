@@ -103,6 +103,54 @@ test "table presence includes an empty GPT and matches the whole disk" {
     try t.expectEqualStrings("cannot read partition tables", (try ri.diskUse(arena.allocator(), "md5", inputs)).refusal.?);
 }
 
+test "disk use finds tables on direct label providers" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const labels = .{
+        "diskid/DISK-BHYVE-C803-9978-C638",
+        "diskid/DISK-BHYVE-424D-6220-D86F",
+    };
+    const inputs = ri.DiskLookups{
+        .geom =
+        \\0 DISK vtbd1 67143168 512 hd 0 sc 0
+        \\1 LABEL diskid/DISK-BHYVE-424D-6220-D86F 67143168 512 i 0 o 0
+        \\2 PART diskid/DISK-BHYVE-424D-6220-D86Fp1 67108864 512 i 1 o 17408 ty efi xs GPT xt c12a7328-f81f-11d2-ba4b-00a0c93ec93b
+        \\1 PART vtbd1p1 67108864 512 i 1 o 17408 ty efi xs GPT xt c12a7328-f81f-11d2-ba4b-00a0c93ec93b
+        \\2 LABEL gptid/ec08ea8c-e14b-11f1-067b-ff9d86f8dced 67108864 512 i 0 o 0
+        \\0 DISK vtbd0 13157565952 512 hd 0 sc 0
+        \\1 LABEL diskid/DISK-BHYVE-C803-9978-C638 13157565952 512 i 0 o 0
+        \\2 PART diskid/DISK-BHYVE-C803-9978-C638p2 12884901888 512 i 2 o 272647168 ty freebsd-zfs xs GPT xt 516e7cba-6ecf-11d6-8ff8-00022d09712b
+        \\2 PART diskid/DISK-BHYVE-C803-9978-C638p1 272629760 512 i 1 o 17408 ty efi xs GPT xt c12a7328-f81f-11d2-ba4b-00a0c93ec93b
+        ,
+        .tables =
+        \\=>    34  131072    vtbd1  GPT  (64M)
+        \\      34  131072  vtbd1p1  efi  (64M)
+        \\
+        \\=>      34  25698304    diskid/DISK-BHYVE-C803-9978-C638  GPT  (12G)
+        \\        34    532480  diskid/DISK-BHYVE-C803-9978-C638p1  efi  (260M)
+        \\    532514  25165824  diskid/DISK-BHYVE-C803-9978-C638p2  freebsd-zfs  (12G)
+        \\
+        \\=>    34  131072    diskid/DISK-BHYVE-424D-6220-D86F  GPT  (64M)
+        \\      34  131072  diskid/DISK-BHYVE-424D-6220-D86Fp1  efi  (64M)
+        \\
+        \\=> 34 100 gptid/ec08ea8c-e14b-11f1-067b-ff9d86f8dced GPT (64M)
+        ,
+        .pools = "",
+        .mounts = "",
+        .swaps = "",
+    };
+    const labeled = try ri.diskUse(a, "vtbd0", inputs);
+    try t.expect(labeled.has_table and labeled.refusal == null);
+    try t.expectEqual(@as(usize, 1), labeled.tables.len);
+    try t.expectEqualStrings(labels[0], labeled.tables[0]);
+    const both = try ri.diskUse(a, "vtbd1", inputs);
+    try t.expect(both.has_table and both.refusal == null);
+    try t.expectEqual(@as(usize, 2), both.tables.len);
+    try t.expectEqualStrings(labels[1], both.tables[0]);
+    try t.expectEqualStrings("vtbd1", both.tables[1]);
+}
+
 test "options: required, each once, defaults" {
     const o = try ri.parse(&args);
     try t.expectEqualStrings("md5", o.disk);

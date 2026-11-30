@@ -181,7 +181,7 @@ const Run = struct {
     ctx: Ctx,
     o: Options,
     disk: []const u8,
-    has_table: bool,
+    tables: []const []const u8,
     made: std.ArrayList([]const u8) = .empty,
     esp: []const u8 = "",
     pool_created: bool = false,
@@ -237,7 +237,7 @@ fn install(ctx: Ctx, o: Options) !u8 {
     if (try engine.verifiedStreamFile(ctx, full.update(), loaded.source) == null)
         return refuse(ctx, "full stream verification failed; nothing written", .{});
 
-    var r = Run{ .ctx = ctx, .o = o, .disk = disk, .has_table = checked.has_table };
+    var r = Run{ .ctx = ctx, .o = o, .disk = disk, .tables = checked.tables };
     const clone = try ctx.fmt("{s}/System/{s}", .{ o.pool, full.snapshot });
     steps(&r, key, loaded.source, loaded.catalog.lineage, full, clone) catch |err| {
         const cause = sys.failure;
@@ -270,7 +270,11 @@ fn emptyOrAbsent(p: [:0]const u8) bool {
     return true;
 }
 
-pub const DiskCheck = struct { refusal: ?[]const u8 = null, has_table: bool = false };
+pub const DiskCheck = struct {
+    refusal: ?[]const u8 = null,
+    has_table: bool = false,
+    tables: []const []const u8 = &.{},
+};
 
 // A failed command is null, distinct from a successful empty result.
 pub const DiskLookups = struct {
@@ -283,8 +287,9 @@ pub const DiskLookups = struct {
 
 // conftxt is depth-first. A disk's subtree includes every layered provider,
 // not just PART and LABEL; names outside that subtree must not match it.
-fn diskProviders(a: std.mem.Allocator, disk: []const u8, text: []const u8) ![]const []const u8 {
-    var providers: std.ArrayList([]const u8) = .empty;
+const Provider = struct { name: []const u8, direct_label: bool };
+fn diskProviders(a: std.mem.Allocator, disk: []const u8, text: []const u8) ![]const Provider {
+    var providers: std.ArrayList(Provider) = .empty;
     var root: ?usize = null;
     var previous: usize = 0;
     var rows = std.mem.tokenizeScalar(u8, text, '\n');
@@ -292,7 +297,7 @@ fn diskProviders(a: std.mem.Allocator, disk: []const u8, text: []const u8) ![]co
         var words = std.mem.tokenizeAny(u8, row, " \t\r");
         const first = words.next() orelse continue;
         const level = try std.fmt.parseInt(usize, first, 10);
-        _ = words.next() orelse return error.GeomOutput;
+        const class = words.next() orelse return error.GeomOutput;
         const name = words.next() orelse return error.GeomOutput;
         if (level > previous + 1) return error.GeomOutput;
         previous = level;
@@ -300,10 +305,29 @@ fn diskProviders(a: std.mem.Allocator, disk: []const u8, text: []const u8) ![]co
             if (level <= r) root = null;
         }
         if (eq(name, disk)) root = level;
-        if (root != null) try providers.append(a, name);
+        if (root) |r| try providers.append(a, .{ .name = name, .direct_label = level == r + 1 and eq(class, "LABEL") });
     }
     if (providers.items.len == 0) return error.GeomOutput;
     return providers.items;
+}
+
+fn partitionTables(a: std.mem.Allocator, text: []const u8) ![]const []const u8 {
+    var tables: std.ArrayList([]const u8) = .empty;
+    var rows = std.mem.splitScalar(u8, text, '\n');
+    while (rows.next()) |row| {
+        var words = std.mem.tokenizeAny(u8, row, " \t\r");
+        if (!eq(words.next() orelse continue, "=>")) continue;
+        for (0..2) |_| _ = words.next() orelse return error.GpartOutput;
+        const name = words.next() orelse return error.GpartOutput;
+        _ = words.next() orelse return error.GpartOutput;
+        try tables.append(a, name);
+    }
+    return tables.items;
+}
+
+fn hasProvider(names: []const []const u8, provider: []const u8) bool {
+    for (names) |name| if (eq(name, provider)) return true;
+    return false;
 }
 
 // Pure lookup check: unit tests supply successful text or failed lookups.
@@ -315,17 +339,19 @@ pub fn diskUse(a: std.mem.Allocator, disk: []const u8, lookups: DiskLookups) !Di
     var result = DiskCheck{};
     // Query all tables: successful absence is normal for a blank disk.
     // Querying a named blank disk instead returns a command failure.
-    var rows = std.mem.splitScalar(u8, lookups.tables.?, '\n');
-    while (rows.next()) |row| {
-        var words = std.mem.tokenizeAny(u8, row, " \t\r");
-        if (!eq(words.next() orelse continue, "=>")) continue;
-        for (0..2) |_| _ = words.next() orelse return .{ .refusal = "cannot read partition tables" };
-        const name = words.next() orelse return .{ .refusal = "cannot read partition tables" };
-        _ = words.next() orelse return .{ .refusal = "cannot read partition tables" };
-        if (eq(name, disk)) result.has_table = true;
-    }
+    const all_tables = partitionTables(a, lookups.tables.?) catch return .{ .refusal = "cannot read partition tables" };
+    var tables: std.ArrayList([]const u8) = .empty;
+    // Destroy label tables first, since GEOM can withdraw a label when its
+    // backing disk is opened for writing.
     for (providers) |p| {
-        const path = try std.fmt.allocPrint(a, "/dev/{s}", .{p});
+        if (p.direct_label and hasProvider(all_tables, p.name) and !hasProvider(tables.items, p.name))
+            try tables.append(a, p.name);
+    }
+    if (hasProvider(all_tables, disk)) try tables.append(a, disk);
+    result.tables = tables.items;
+    result.has_table = tables.items.len != 0;
+    for (providers) |p| {
+        const path = try std.fmt.allocPrint(a, "/dev/{s}", .{p.name});
         const reason = if (hasWord(lookups.pools.?, path)) "is in an imported pool" else if (hasWord(lookups.mounts.?, path)) "is mounted" else if (hasWord(lookups.swaps.?, path)) "is in use as swap" else continue;
         result.refusal = try std.fmt.allocPrint(a, "{s} {s}", .{ path, reason });
         return result;
@@ -405,7 +431,15 @@ fn steps(r: *Run, key: []const u8, source: []const u8, lineage: []const u8, full
     const o = r.o;
     const disk = r.disk;
     if (o.erase) {
-        if (r.has_table) _ = try r.cmd(&.{ "/sbin/gpart", "destroy", "-F", disk });
+        for (r.tables, 0..) |table, i| {
+            if (i != 0) {
+                // A previous destroy may also have removed another view of
+                // the same GPT.
+                const remaining = try partitionTables(ctx.a, try r.cmd(&.{ "/sbin/gpart", "show", "-p" }));
+                if (!hasProvider(remaining, table)) continue;
+            }
+            _ = try r.cmd(&.{ "/sbin/gpart", "destroy", "-F", table });
+        }
         try wipeEnds(ctx, try ctx.fmt("/dev/{s}", .{disk}));
         try r.did("erased {s}", .{disk});
     }
