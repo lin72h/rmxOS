@@ -247,8 +247,14 @@ fn install(ctx: Ctx, o: Options) !u8 {
         const list = std.mem.join(ctx.a, ", ", r.made.items) catch "unavailable";
         return refuse(ctx, "{s}{s}{s}; made: {s}; left on {s} (rerun with --erase)", .{ @errorName(err), if (cause.len > 0) ": " else "", cause, if (list.len > 0) list else "nothing", disk });
     };
-    ctx.out("Installed {s} on {s}: pool {s} boots {s}; first user {s}; console {s}.\n", .{ full.label, disk, o.pool, clone, o.user, o.console });
+    const summary = installSummary(ctx.a, o, full.label, disk, clone) catch return 0;
+    sys.writeAll(1, summary) catch {};
     return 0;
+}
+
+pub fn installSummary(a: std.mem.Allocator, o: Options, label: []const u8, disk: []const u8, clone: []const u8) ![]const u8 {
+    const owner_text = if (o.user.len == 0) "no first user yet" else "first user ";
+    return std.fmt.allocPrint(a, "Installed {s} on {s}: pool {s} boots {s}; {s}{s}; console {s}.\n", .{ label, disk, o.pool, clone, owner_text, o.user, o.console });
 }
 
 // A new directory below the context's /tmp, as softwareupdate mounts the ESP:

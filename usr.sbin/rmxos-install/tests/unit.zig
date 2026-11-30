@@ -204,6 +204,22 @@ test "public key: one OpenSSH line" {
     try t.expectError(error.InvalidKey, ri.publicKey(""));
 }
 
+test "install summary reports whether a first user was created" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var o = try ri.parse(&.{ "--disk", "md5", "--catalog", "/c", "--owner", "later", "--console", "efi" });
+    try t.expectEqualStrings(
+        "Installed Tag on md5: pool Pool boots Pool/System/Tag; no first user yet; console efi.\n",
+        try ri.installSummary(a, o, "Tag", "md5", "Pool/System/Tag"),
+    );
+    o = try ri.parse(&args);
+    try t.expectEqualStrings(
+        "Installed Tag on md5: pool Pool boots Pool/System/Tag; first user lin; console comconsole,efi.\n",
+        try ri.installSummary(a, o, "Tag", "md5", "Pool/System/Tag"),
+    );
+}
+
 test "seed texts: loader.env console only, rc.conf, mac_do rule" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
