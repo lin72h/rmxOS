@@ -3,9 +3,9 @@
 # The boot check asserts it: no service both in `service -e` and in
 # `launchctl list`, and every launchd job below loaded.
 #
-# The loader (/boot/loader.conf, sealed base) owns the kernel, modules, root
-# selection and console; an owner's kernel settings live on the ESP's
-# loader.env, written by the installer. softwareupdate never writes either.
+# A machine's loader lines live on Data in /private/etc/loader.conf,
+# written by the installer or the owner. The ESP's loader.env keeps
+# pre-ZFS variables. softwareupdate writes neither file.
 #
 # launchd <label> [<rc service the job replaces> ...]
 launchd	org.rmxos.logd	syslogd asld

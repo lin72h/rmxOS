@@ -12,6 +12,7 @@ hosts.lpd
 hostid
 machine-id
 fstab
+loader.conf
 rc.conf
 rc.conf.local
 rc.conf.d/
