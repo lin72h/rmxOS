@@ -125,7 +125,7 @@ The environment's
 at every ESP path an update refreshes
 .Pq see Xr softwareupdate 8 :
 .Pa EFI/BOOT/BOOTX64.EFI ,
-which the firmware starts because no boot entry is made, and
+the fallback loader path, and
 .Pa efi/freebsd/loader.efi ;
 and
 .Pa efi/freebsd/loader.env
@@ -139,6 +139,20 @@ The ESP is mounted on a new directory below
 .Pa /tmp
 while these files are written, so the running root may be read-only, as a
 live medium's sealed root is.
+.It
+With
+.Cm firmware=entry
+on a system started by UEFI, the installer removes existing entries
+labelled
+.Dq rmxOS ,
+creates an active entry for
+.Pa efi/freebsd/loader.efi
+on the mounted ESP, and selects it for the next boot.
+With
+.Cm firmware=none ,
+on a system started another way, or during a host fixture, the installer
+skips firmware entry creation and prints the reason.
+The closing line reports the firmware outcome.
 .El
 .Pp
 Everything is unmounted and the pool exported at the end; the machine's own
@@ -151,6 +165,8 @@ swap, a disk that is not empty (it has a partition table, or its first or
 last MiB is not zero) unless
 .Fl -erase
 is given, and a catalog without a full stream.
+The full stream's size, checksum, origin and target GUIDs, and snapshot
+name are checked before changing the disk.
 All providers in the disk's GEOM subtree count, including encryption,
 NOP, mirror and label providers above its partitions.
 A failed GEOM, partition-table, imported-pool, mount or swap lookup refuses
@@ -202,22 +218,38 @@ in the source tree; disk is the default.
 .Fl profile-file Ar file
 instead reads a local replacement in the same format, before any write.
 Required scalar keys are pool, console, swap (none, auto or a size), and owner
-(now or later). Repeating rc and loader keys supply configuration lines;
-later rc assignments replace earlier assignments to the same key.
+(now or later).
+Repeating rc and loader keys supply configuration lines.
+A later plain rc assignment replaces earlier plain assignments to the
+same key.
+Continued lines and compound shell statements are kept in order.
 Each loader value must be a single
 .Ar name=value
-word of at most 127 bytes, with a nonempty name and no spaces, tabs,
-single quotes or double quotes.
+word of at most 127 bytes, with a nonempty name and no spaces,
+single quotes, double quotes or control bytes.
 The word must not start with a hyphen.
 Repeating data keys create empty files at absolute paths on Data.
 Unknown keys, duplicate scalar keys, incomplete records, and unknown consoles
-are refused. Command-line pool, console, swap and owner options override
-profile values regardless of argument order. Supplying the complete owner
+are refused.
+Command-line pool, console, swap and owner options override
+profile values regardless of argument order.
+Supplying the complete owner
 option set requests owner creation now; explicit owner=later conflicts with it.
 An owner=now profile requires the complete owner option set.
+The optional
+.Cm firmware
+key accepts
+.Cm entry
+or
+.Cm none .
+The disk profile uses
+.Cm entry ;
+the default and the live, VM and plan profiles use
+.Cm none .
 .Pp
-Disk and VM use Pool; live uses Install-rmxOS. All default to no swap and
-owner provisioning later. Disk and live use comconsole,efi; VM uses comconsole.
+Disk and VM use Pool; live uses Install-rmxOS.
+All default to no swap and owner provisioning later.
+Disk and live use comconsole,efi; VM uses comconsole.
 Live disables sshd and sets the host name rmxos-installer.
 VM enables growfs once and creates /private/var/db/firstboot on Data.
 The console is optional when a profile supplies it.
@@ -230,10 +262,12 @@ tenth of the disk and rounded down to whole MiB.
 The plan profile uses Pool, comconsole, no swap and owner provisioning later;
 sshd is disabled so the unprovisioned root console is local only.
 The optional sealed=yes profile key requires the received root to contain
-/System/Library/Templates/Data.build. VM and plan require this mark.
+.Pa /System/Library/Templates/Data.build .
+VM and plan require this mark.
 This check runs after receiving and mounting the root, before Data creation;
 a refusal reports the already-created disk metadata in the normal partial-write
-report. A data= path already held by the received template, or one that passes
+report.
+A data= path already held by the received template, or one that passes
 through a symbolic link in the template, is refused at the same boundary.
 Empty Data files are then created exclusively, so an existing
 seed cannot be truncated either.

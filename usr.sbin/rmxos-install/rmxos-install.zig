@@ -192,6 +192,7 @@ const Run = struct {
     pool_created: bool = false,
     esp_mounted: ?[]const u8 = null,
     esp_dir: ?[:0]const u8 = null,
+    firmware: []const u8 = "",
 
     fn did(self: *Run, comptime f: []const u8, args: anytype) !void {
         try self.made.append(self.ctx.a, try self.ctx.fmt(f, args));
@@ -264,14 +265,14 @@ fn install(ctx: Ctx, requested: Options) !u8 {
         const list = std.mem.join(ctx.a, ", ", r.made.items) catch "unavailable";
         return refuse(ctx, "{s}{s}{s}; made: {s}; left on {s} (rerun with --erase)", .{ @errorName(err), if (cause.len > 0) ": " else "", cause, if (list.len > 0) list else "nothing", disk });
     };
-    const summary = installSummary(ctx.a, o, full.label, disk, clone) catch return 0;
+    const summary = installSummary(ctx.a, o, full.label, disk, clone, r.firmware) catch return 0;
     sys.writeAll(1, summary) catch {};
     return 0;
 }
 
-pub fn installSummary(a: std.mem.Allocator, o: Options, label: []const u8, disk: []const u8, clone: []const u8) ![]const u8 {
+pub fn installSummary(a: std.mem.Allocator, o: Options, label: []const u8, disk: []const u8, clone: []const u8, firmware: []const u8) ![]const u8 {
     const owner_text = if (o.user.len == 0) "no first user yet" else "first user ";
-    return std.fmt.allocPrint(a, "Installed {s} on {s}: pool {s} boots {s}; {s}{s}; console {s}.\n", .{ label, disk, o.pool, clone, owner_text, o.user, o.console });
+    return std.fmt.allocPrint(a, "Installed {s} on {s}: pool {s} boots {s}; {s}{s}; console {s}; {s}.\n", .{ label, disk, o.pool, clone, owner_text, o.user, o.console, firmware });
 }
 
 // A new directory below the context's /tmp, as softwareupdate mounts the ESP:
@@ -521,7 +522,6 @@ fn steps(r: *Run, key: []const u8, source: []const u8, lineage: []const u8, full
     try applyProfileData(ctx, o);
     try r.did("seeds", .{});
     try espFiles(r);
-    try r.did("ESP files", .{});
 
     // Nothing stays mounted; the next import is the machine's own.
     _ = try r.cmd(&.{ "/sbin/zpool", "export", o.pool });
@@ -629,10 +629,65 @@ fn espFiles(r: *Run) !void {
     // Every loader path an update refreshes, and loader.env: the engine's table.
     const loader = try sys.read(ctx.a, try r.at("/boot/loader.efi"));
     try engine.esp.populate(ctx, dir, loader, try ctx.fmt("{s}{s}", .{ try r.o.profile.extras(ctx.a, "loader"), try loaderEnv(ctx.a, r.o.console) }));
+    try r.did("ESP files", .{});
+    r.firmware = try firmwareEntry(ctx, r.o.profile, dir, owner.Exec{ .ctx = ctx });
+    if (std.mem.startsWith(u8, r.firmware, "no firmware entry"))
+        ctx.out("{s}\n", .{r.firmware})
+    else
+        try r.did("{s}", .{r.firmware});
     _ = try r.cmd(&.{ "/sbin/umount", dir });
     r.esp_mounted = null;
     _ = sys.c.rmdir(dir);
     r.esp_dir = null;
+}
+
+const efi_global_boot = "8be4df61-93ca-11d2-aa0d-00e098032b8c-Boot";
+const efi_label = "rmxOS";
+const efibootmgr = "/usr/sbin/efibootmgr";
+const efivar = "/usr/sbin/efivar";
+
+fn bootNumber(text: []const u8) bool {
+    if (text.len != 4) return false;
+    for (text) |ch| if (!std.ascii.isHex(ch)) return false;
+    return true;
+}
+
+pub fn firmwareEntry(ctx: Ctx, profile: Profile, esp_dir: []const u8, exec: anytype) ![]const u8 {
+    if (ctx.fixture) return "no firmware entry (host fixture)";
+    if (profile.firmware == .none) return "no firmware entry (profile)";
+    const saved_failure = sys.failure;
+    const method = sys.trim(exec.capture(&.{ "/sbin/sysctl", "-n", "machdep.bootmethod" }) catch {
+        sys.failure = saved_failure;
+        return "no firmware entry (boot method unavailable)";
+    });
+    if (!eq(method, "UEFI")) return ctx.fmt("no firmware entry (boot method {s})", .{method});
+
+    // efibootmgr's ordinary listing only includes BootOrder members. Read the
+    // global Boot#### variables and compare their complete UTF-16 descriptions.
+    const listed = try exec.capture(&.{ efivar, "--list", "--raw-guid" });
+    var vars = std.mem.tokenizeScalar(u8, listed, '\n');
+    while (vars.next()) |name| {
+        if (!std.mem.startsWith(u8, name, efi_global_boot)) continue;
+        const number = name[efi_global_boot.len..];
+        if (!bootNumber(number)) continue;
+        const entry = try exec.capture(&.{ efivar, "--print", "--binary", "--no-name", "--name", name });
+        // EFI_LOAD_OPTION: 32-bit attributes, 16-bit path length, description.
+        if (entry.len >= 6 and std.mem.startsWith(u8, entry[6..], "r\x00m\x00x\x00O\x00S\x00\x00\x00"))
+            _ = try exec.capture(&.{ efibootmgr, "--delete", "--bootnum", number });
+    }
+    const loader = try ctx.fmt("{s}/efi/freebsd/loader.efi", .{esp_dir});
+    const created = try exec.capture(&.{ efibootmgr, "--create", "--activate", "--label", efi_label, "--loader", loader });
+    var lines = std.mem.tokenizeScalar(u8, created, '\n');
+    var selected: ?[]const u8 = null;
+    while (lines.next()) |line| {
+        if (line.len < 11 or (line[0] != ' ' and line[0] != '+') or !eq(line[1..5], "Boot")) continue;
+        if (!bootNumber(line[5..9]) or !eq(line[9..], "* " ++ efi_label)) continue;
+        if (selected != null) return error.AmbiguousFirmwareEntry;
+        selected = line[5..9];
+    }
+    const number = selected orelse return error.FirmwareEntryNotFound;
+    _ = try exec.capture(&.{ efibootmgr, "--bootnext", "--bootnum", number });
+    return ctx.fmt("firmware entry Boot{s} selected for next boot", .{number});
 }
 
 // After a failure: unmount and export, so the disk can be inspected or rerun.

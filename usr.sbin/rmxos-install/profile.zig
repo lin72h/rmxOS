@@ -1,18 +1,22 @@
 // Plain key=value profiles, embedded defaults plus an optional local file.
 const std = @import("std");
 pub const Profile = struct {
+    pub const Firmware = enum { none, entry };
+
     text: []const u8,
     pool: []const u8 = "",
     console: []const u8 = "",
     swap: ?[]const u8 = null,
     owner_now: bool = false,
     requires_sealed: bool = false,
+    firmware: Firmware = .none,
 
     pub fn parse(text: []const u8) !Profile {
         if (std.mem.indexOfScalar(u8, text, 0) != null) return error.InvalidProfile;
         var p = Profile{ .text = text };
         var seen: u4 = 0;
         var sealed_seen = false;
+        var firmware_seen = false;
         var lines = std.mem.splitScalar(u8, text, '\n');
         while (lines.next()) |raw| {
             const left = std.mem.trimStart(u8, raw, " \t\r");
@@ -36,6 +40,10 @@ pub const Profile = struct {
                 if (sealed_seen or (!eq(v, "yes") and !eq(v, "no"))) return error.InvalidProfile;
                 sealed_seen = true;
                 p.requires_sealed = eq(v, "yes");
+            } else if (eq(k, "firmware")) {
+                if (firmware_seen) return error.InvalidProfile;
+                firmware_seen = true;
+                p.firmware = std.meta.stringToEnum(Firmware, v) orelse return error.InvalidProfile;
             } else if (eq(k, "rc")) {
                 if (std.mem.indexOfScalar(u8, v, '=') == null) return error.InvalidProfile;
             } else if (eq(k, "loader")) {
