@@ -17,7 +17,7 @@ pub const usage =
     \\usage: rmxos-install --disk DISK --catalog DIR|URL [--profile disk|live|vm|plan]
     \\                     [--profile-file FILE] [--console LIST] [--owner now|later]
     \\                     [--hostname NAME --user NAME --key FILE] [--pool NAME] [--altroot DIR]
-    \\                     [--swap SIZE] [--zone NAME] [--erase]
+    \\                     [--swap SIZE|auto|none] [--zone NAME] [--erase]
     \\
 ;
 
@@ -38,6 +38,7 @@ pub const Options = struct {
 };
 
 const esp_size = "260m";
+const swap_suffix = "-swap";
 // Data as the image builder makes it (sealed_compose.ex receive_and_clone).
 pub const data_sets = [_]struct { name: []const u8, mountpoint: []const u8, insensitive: bool = false }{
     .{ .name = "private", .mountpoint = "/private" },
@@ -138,6 +139,9 @@ pub fn validate(o: Options) !void {
     if (o.zone.len == 0 or o.zone[0] == '/' or std.mem.indexOf(u8, o.zone, "..") != null) return error.InvalidZone;
     for (o.zone) |ch| if (!std.ascii.isAlphanumeric(ch) and std.mem.indexOfScalar(u8, "/_+-", ch) == null) return error.InvalidZone;
     if (o.swap) |s| {
+        // GPT stores at most 36 UTF-16 units; pool names are ASCII.
+        if (o.pool.len + swap_suffix.len > 36) return error.InvalidSwapLabel;
+        if (eq(s, "auto")) return;
         if (s.len < 2) return error.InvalidSwap;
         for (s[0 .. s.len - 1]) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidSwap;
         if (std.mem.indexOfScalar(u8, "kmgKMG", s[s.len - 1]) == null) return error.InvalidSwap;
@@ -184,6 +188,7 @@ const Run = struct {
     tables: []const []const u8,
     made: std.ArrayList([]const u8) = .empty,
     esp: []const u8 = "",
+    swap_label: ?[]const u8 = null,
     pool_created: bool = false,
     esp_mounted: ?[]const u8 = null,
     esp_dir: ?[:0]const u8 = null,
@@ -218,7 +223,8 @@ fn refuse(ctx: Ctx, comptime f: []const u8, args: anytype) u8 {
     return 1;
 }
 
-fn install(ctx: Ctx, o: Options) !u8 {
+fn install(ctx: Ctx, requested: Options) !u8 {
+    var o = requested;
     // Refusals before any write.
     const key = if (o.key.len == 0) "" else publicKey(sys.read(ctx.a, try ctx.z(o.key)) catch return refuse(ctx, "{s}: unreadable; nothing written", .{o.key})) catch
         return refuse(ctx, "{s}: not one OpenSSH public key line; nothing written", .{o.key});
@@ -239,7 +245,16 @@ fn install(ctx: Ctx, o: Options) !u8 {
     if (try engine.verifiedStreamHeader(ctx, full.update(), stream, "0") == null)
         return refuse(ctx, "full stream verification failed; nothing written", .{});
 
-    var r = Run{ .ctx = ctx, .o = o, .disk = disk, .tables = checked.tables };
+    if (o.swap) |swap| {
+        if (eq(swap, "auto")) {
+            const memory = try sys.capture(ctx, &.{ "/sbin/sysctl", "-n", "hw.physmem" });
+            const size = autoSwapMib(try std.fmt.parseInt(u64, sys.trim(memory), 10), try mediaSize(ctx, try ctx.fmt("/dev/{s}", .{disk})));
+            if (size == 0) return refuse(ctx, "disk too small for automatic swap; nothing written", .{});
+            o.swap = try ctx.fmt("{d}m", .{size});
+        }
+    }
+    const swap_label = if (o.swap != null) try ctx.fmt("{s}" ++ swap_suffix, .{o.pool}) else null;
+    var r = Run{ .ctx = ctx, .o = o, .disk = disk, .tables = checked.tables, .swap_label = swap_label };
     const clone = try ctx.fmt("{s}/System/{s}", .{ o.pool, full.snapshot });
     steps(&r, key, loaded.source, loaded.catalog.lineage, full, clone) catch |err| {
         const cause = sys.failure;
@@ -400,6 +415,10 @@ fn hasWord(text: []const u8, word: []const u8) bool {
 }
 
 const mib = 1024 * 1024;
+pub fn autoSwapMib(memory: u64, disk: u64) u64 {
+    return @min(std.math.clamp(memory, 2048 * mib, 8192 * mib), disk / 10) / mib;
+}
+
 fn mediaSize(ctx: Ctx, dev: []const u8) !u64 {
     const text = try sys.capture(ctx, &.{ "/usr/sbin/diskinfo", dev });
     var cols = std.mem.tokenizeAny(u8, text, " \t\r\n");
@@ -458,7 +477,7 @@ fn steps(r: *Run, key: []const u8, source: []const u8, lineage: []const u8, full
     r.esp = esp;
     try r.did("ESP {s}", .{esp});
     if (o.swap) |size| {
-        const swap = try added(ctx, try r.cmd(&.{ "/sbin/gpart", "add", "-a", "1m", "-s", size, "-t", "freebsd-swap", disk }));
+        const swap = try added(ctx, try r.cmd(&.{ "/sbin/gpart", "add", "-a", "1m", "-s", size, "-t", "freebsd-swap", "-l", r.swap_label.?, disk }));
         try r.did("swap {s}", .{swap});
     }
     const part = try added(ctx, try r.cmd(&.{ "/sbin/gpart", "add", "-a", "1m", "-t", "freebsd-zfs", disk }));
@@ -555,7 +574,18 @@ fn seeds(r: *Run, key: []const u8, label: []const u8, clone: []const u8) !void {
     const ctx = r.ctx;
     const o = r.o;
     const rc = try r.at("/private/etc/rc.conf");
-    try sys.replace(ctx.a, rc, try owner.machineRcConf(ctx.a, sys.read(ctx.a, rc) catch "", try o.profile.extras(ctx.a, "rc")));
+    var settings = try o.profile.extras(ctx.a, "rc");
+    if (r.swap_label) |swap_label| {
+        const fstab = try r.at("/private/etc/fstab");
+        var st: sys.c.struct_stat = undefined;
+        const existing = if (sys.c.lstat(fstab, &st) == 0) existing: {
+            if (st.st_mode & sys.c.S_IFMT != sys.c.S_IFREG) return error.InvalidFstab;
+            break :existing try sys.read(ctx.a, fstab);
+        } else if (sys.c.__error().* == sys.c.ENOENT) "" else return error.ReadFstab;
+        try sys.replace(ctx.a, fstab, try swapFstab(ctx.a, existing, swap_label));
+        settings = try ctx.fmt("{s}dumpdev=\"AUTO\"\n", .{settings});
+    }
+    try sys.replace(ctx.a, rc, try owner.machineRcConf(ctx.a, sys.read(ctx.a, rc) catch "", settings));
     if (o.hostname.len != 0) {
         try owner.apply(ctx, o.altroot, .{ .hostname = o.hostname, .user = o.user, .key = key });
         try r.did("user {s}, root locked", .{o.user});
@@ -569,6 +599,25 @@ fn seeds(r: *Run, key: []const u8, label: []const u8, clone: []const u8) !void {
 
     // The lifecycle state's first line, on the new Data.
     try engine.recordInstalled(.{ .a = ctx.a, .root = std.mem.trimEnd(u8, o.altroot, "/"), .fixture = ctx.fixture }, label, clone);
+}
+
+pub fn swapFstab(a: std.mem.Allocator, existing: []const u8, label: []const u8) ![]const u8 {
+    const entry = try std.fmt.allocPrint(a, "/dev/gpt/{s} none swap sw 0 0", .{label});
+    defer a.free(entry);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    var found = false;
+    var lines = std.mem.splitScalar(u8, existing, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0 and lines.index == null) break;
+        if (eq(line, entry)) {
+            if (found) continue;
+            found = true;
+        }
+        try out.print(a, "{s}\n", .{line});
+    }
+    if (!found) try out.print(a, "{s}\n", .{entry});
+    return out.toOwnedSlice(a);
 }
 
 fn espFiles(r: *Run) !void {

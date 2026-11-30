@@ -873,3 +873,32 @@ test "loader rejects other control bytes" {
         try t.expectError(error.InvalidProfile, ri.Profile.parse(text));
     }
 }
+
+test "auto swap caps memory and disk space in whole MiB" {
+    const gib = 1024 * 1024 * 1024;
+    for ([_]struct { memory: u64, large: u64, small: u64 }{
+        .{ .memory = 4 * gib, .large = 4096, .small = 1024 },
+        .{ .memory = 16 * gib, .large = 4096, .small = 1024 },
+        .{ .memory = gib, .large = 2048, .small = 1024 },
+    }) |case| {
+        try t.expectEqual(case.large, ri.autoSwapMib(case.memory, 40 * gib));
+        try t.expectEqual(case.small, ri.autoSwapMib(case.memory, 10 * gib));
+    }
+    try t.expectEqual(@as(u64, 8192), ri.autoSwapMib(16 * gib, 100 * gib));
+    try t.expectEqual(@as(u64, 1024), ri.autoSwapMib(4 * gib, 10 * gib + 9 * 1024 * 1024));
+    try ri.validate(try ri.parse(&.{ "--disk", "md0", "--catalog", "/catalog", "--swap", "auto" }));
+    for ([_][]const u8{ "disk", "live", "vm", "plan" }) |name| {
+        try t.expectEqual(@as(?[]const u8, null), (try ri.Profile.builtin(name)).swap);
+    }
+}
+
+test "swap fstab keeps template lines and writes the GPT device once" {
+    const existing = "# template\n/dev/other none swap sw 0 0";
+    const line = "/dev/gpt/Pool-swap none swap sw 0 0\n";
+    const want = existing ++ "\n" ++ line;
+    for ([_][]const u8{ existing, want, want ++ line }) |input| {
+        const actual = try ri.swapFstab(t.allocator, input, "Pool-swap");
+        defer t.allocator.free(actual);
+        try t.expectEqualStrings(want, actual);
+    }
+}

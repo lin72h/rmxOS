@@ -19,7 +19,7 @@
 .Op Fl -owner Ar now|later
 .Op Fl -pool Ar name
 .Op Fl -altroot Ar dir
-.Op Fl -swap Ar size
+.Op Fl -swap Ar size|auto|none
 .Op Fl -zone Ar name
 .Op Fl -erase
 .Sh DESCRIPTION
@@ -35,6 +35,16 @@ A GPT with a 260 MB FAT32 ESP, optional swap of
 .Ar size ,
 and one ZFS partition.
 There is no BIOS boot partition.
+When swap is enabled, its GPT label is the pool name followed by
+.Cm -swap .
+Data's
+.Pa /private/etc/fstab
+enables swap by that label, and
+.Va dumpdev
+is set to
+.Dq AUTO
+in
+.Pa rc.conf .
 .It
 The pool
 .Ar name
@@ -191,7 +201,7 @@ option selects an embedded plain key=value profile from
 in the source tree; disk is the default.
 .Fl profile-file Ar file
 instead reads a local replacement in the same format, before any write.
-Required scalar keys are pool, console, swap (none or a size), and owner
+Required scalar keys are pool, console, swap (none, auto or a size), and owner
 (now or later). Repeating rc and loader keys supply configuration lines;
 later rc assignments replace earlier assignments to the same key.
 Each loader value must be a single
@@ -210,7 +220,12 @@ Disk and VM use Pool; live uses Install-rmxOS. All default to no swap and
 owner provisioning later. Disk and live use comconsole,efi; VM uses comconsole.
 Live disables sshd and sets the host name rmxos-installer.
 VM enables growfs once and creates /private/var/db/firstboot on Data.
-The console is optional when a profile supplies it. --swap none disables swap.
+The console is optional when a profile supplies it.
+.Fl -swap Cm none
+disables swap.
+.Fl -swap Cm auto
+uses physical memory clamped between 2 and 8 GiB, then limited to one
+tenth of the disk and rounded down to whole MiB.
 .Pp
 The plan profile uses Pool, comconsole, no swap and owner provisioning later;
 sshd is disabled so the unprovisioned root console is local only.
