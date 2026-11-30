@@ -553,7 +553,7 @@ fn seeds(r: *Run, key: []const u8, label: []const u8, clone: []const u8) !void {
     const ctx = r.ctx;
     const o = r.o;
     const rc = try r.at("/private/etc/rc.conf");
-    try sys.replace(ctx.a, rc, try ctx.fmt("{s}{s}", .{ try owner.machineRcConf(ctx.a, sys.read(ctx.a, rc) catch ""), try o.profile.extras(ctx.a, "rc") }));
+    try sys.replace(ctx.a, rc, try owner.machineRcConf(ctx.a, sys.read(ctx.a, rc) catch "", try o.profile.extras(ctx.a, "rc")));
     if (o.hostname.len != 0) {
         try owner.apply(ctx, o.altroot, .{ .hostname = o.hostname, .user = o.user, .key = key });
         try r.did("user {s}, root locked", .{o.user});

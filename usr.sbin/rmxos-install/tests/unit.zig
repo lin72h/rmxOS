@@ -32,7 +32,7 @@ test "machine state contains no owner and owner formatting preserves installed b
     defer arena.deinit();
     const a = arena.allocator();
     const template = "zfs_enable=\"YES\"\nhostname=\"template\"\nkld_list=\"old\"\n";
-    const machine = try owner.machineRcConf(a, template);
+    const machine = try owner.machineRcConf(a, template, "");
     try t.expectEqualStrings("zfs_enable=\"YES\"\nifconfig_DEFAULT=\"DHCP\"\nsshd_enable=\"YES\"\n", machine);
     try t.expectEqualStrings(try ri.rcConf(a, template, "host"), try owner.rcConf(a, machine, "host"));
 }
@@ -716,23 +716,36 @@ test "profile data exclusive creation preserves an existing seed" {
     try t.expectEqualStrings("keep seed\n", try @import("engine").sys.read(a, path));
 }
 
-test "live profile's rc lines set the installer's host name" {
+test "profile rc lines replace earlier assignments to the same key" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const o = try ri.parse(&.{ "--disk", "md5", "--catalog", "/c", "--profile", "live" });
-    const rc = try o.profile.extras(a, "rc");
-    // Data's rc.conf as seeds writes it: the template's machine lines (its
-    // hostname dropped), then the profile's rc lines.
-    const conf = try std.fmt.allocPrint(a, "{s}{s}", .{ try owner.machineRcConf(a, "hostname=\"template\"\nzfs_enable=\"YES\"\n"), rc });
-    var names: usize = 0;
-    var lines = std.mem.splitScalar(u8, conf, '\n');
-    while (lines.next()) |line| if (std.mem.startsWith(u8, line, "hostname=")) {
-        names += 1;
-        try t.expectEqualStrings("hostname=\"rmxos-installer\"", line);
-    };
-    try t.expectEqual(@as(usize, 1), names);
-    try t.expect(std.mem.indexOf(u8, rc, "sshd_enable=\"NO\"\n") != null);
+    const template =
+        \\# network defaults
+        \\hostname="template"
+        \\sshd_enable="YES"
+        \\zfs_enable="NO"
+        \\  zfs_enable="YES"
+    ;
+    const machine =
+        \\# network defaults
+        \\  zfs_enable="YES"
+        \\ifconfig_DEFAULT="DHCP"
+        \\sshd_enable="NO"
+        \\
+    ;
+    for ([_][2][]const u8{
+        .{ "live", machine ++ "hostname=\"rmxos-installer\"\n" },
+        .{ "plan", machine },
+    }) |case| {
+        const p = try ri.Profile.builtin(case[0]);
+        const conf = try owner.machineRcConf(a, template, try p.extras(a, "rc"));
+        try t.expectEqualStrings(case[1], conf);
+        try t.expectEqualStrings(
+            "# network defaults\n  zfs_enable=\"YES\"\nhostname=\"owner-host\"\nifconfig_DEFAULT=\"DHCP\"\nsshd_enable=\"YES\"\nkld_list=\"mac_do\"\n",
+            try owner.rcConf(a, conf, "owner-host"),
+        );
+    }
 }
 
 test "profile data refuses a path through a template symlink before Data is written" {

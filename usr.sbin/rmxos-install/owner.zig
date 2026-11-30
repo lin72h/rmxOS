@@ -26,15 +26,29 @@ pub fn publicKey(text: []const u8) ![]const u8 {
     return error.InvalidKey;
 }
 
+const owner_keys = [_][]const u8{ "hostname", "ifconfig_DEFAULT", "sshd_enable", "kld_list" };
+
+fn rcKey(line: []const u8) ?[]const u8 {
+    const trimmed = std.mem.trimStart(u8, line, " \t");
+    const at_eq = std.mem.indexOfScalar(u8, trimmed, '=') orelse return null;
+    const key = trimmed[0..at_eq];
+    if (key.len == 0 or std.ascii.isDigit(key[0])) return null;
+    for (key) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '_') return null;
+    return key;
+}
+
+fn ownerKey(key: []const u8) bool {
+    for (owner_keys) |k| if (eq(k, key)) return true;
+    return false;
+}
+
 pub fn rcConf(a: std.mem.Allocator, template: []const u8, host: []const u8) ![]const u8 {
-    const keys = [_][]const u8{ "hostname", "ifconfig_DEFAULT", "sshd_enable", "kld_list" };
     var out: std.ArrayList(u8) = .empty;
     var lines = std.mem.splitScalar(u8, template, '\n');
     while (lines.next()) |line| {
         if (line.len == 0) continue;
-        var ours = false;
-        for (keys) |k| ours = ours or (std.mem.startsWith(u8, line, k) and line.len > k.len and line[k.len] == '=');
-        if (!ours) try out.print(a, "{s}\n", .{line});
+        if (ownerKey(rcKey(line) orelse "")) continue;
+        try out.print(a, "{s}\n", .{line});
     }
     // mac_do lets the first user become root with mdo(1); sysctl.conf holds its rule.
     try out.print(a, "hostname=\"{s}\"\nifconfig_DEFAULT=\"DHCP\"\nsshd_enable=\"YES\"\nkld_list=\"mac_do\"\n", .{host});
@@ -77,16 +91,28 @@ fn legacyLocked(ctx: sys.Ctx, root: []const u8) !bool {
     while (lines.next()) |line| if (std.mem.startsWith(u8, line, "root:*LOCKED*")) return true;
     return false;
 }
-pub fn machineRcConf(a: std.mem.Allocator, template: []const u8) ![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
-    var lines = std.mem.splitScalar(u8, template, '\n');
-    while (lines.next()) |line| {
-        if (line.len == 0) continue;
-        var ours = false;
-        for ([_][]const u8{ "hostname", "ifconfig_DEFAULT", "sshd_enable", "kld_list" }) |k| ours = ours or (std.mem.startsWith(u8, line, k) and line.len > k.len and line[k.len] == '=');
-        if (!ours) try out.print(a, "{s}\n", .{line});
+pub fn machineRcConf(a: std.mem.Allocator, template: []const u8, profile: []const u8) ![]const u8 {
+    const defaults = "ifconfig_DEFAULT=\"DHCP\"\nsshd_enable=\"YES\"\n";
+    var last: std.StringHashMapUnmanaged(usize) = .empty;
+    defer last.deinit(a);
+    var kept: std.ArrayList(?[]const u8) = .empty;
+    defer kept.deinit(a);
+    for ([_][]const u8{ template, defaults, profile }, 0..) |source, i| {
+        var lines = std.mem.tokenizeScalar(u8, source, '\n');
+        while (lines.next()) |line| {
+            if (rcKey(line)) |key| {
+                // Drop owner-specific state inherited from the template.
+                if (i == 0 and ownerKey(key)) continue;
+                const slot = try last.getOrPut(a, key);
+                if (slot.found_existing) kept.items[slot.value_ptr.*] = null;
+                slot.value_ptr.* = kept.items.len;
+            }
+            try kept.append(a, line);
+        }
     }
-    try out.appendSlice(a, "ifconfig_DEFAULT=\"DHCP\"\nsshd_enable=\"YES\"\n");
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    for (kept.items) |entry| if (entry) |line| try out.print(a, "{s}\n", .{line});
     return out.items;
 }
 // The running system: rmxos-owner's default root and the boot reader's.
