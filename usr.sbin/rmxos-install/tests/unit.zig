@@ -855,6 +855,33 @@ test "machine rc preserves export assignments" {
     try expectPreservedRc("export k=\"a\"\n");
 }
 
+test "machine rc preserves machine comments while dropping template owner assignments" {
+    const defaults = "ifconfig_DEFAULT=\"DHCP\"\nsshd_enable=\"YES\"\n";
+    const kept = "kld_list=\"a b\" # note\n";
+    for ([_][]const u8{
+        "hostname=\"t\" # note\n",
+        "hostname=\"t\" # this backslash is in a comment \\\n",
+        "hostname=t\\\\\n",
+        "export\t hostname=\"t\"\n",
+        "sshd_enable=NO; service sshd stop\n",
+        "ifconfig_DEFAULT=NO hostname=\"t\"\n",
+    }) |prefix| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const template = try std.mem.concat(a, u8, &.{ prefix, kept });
+        try t.expectEqualStrings(kept ++ defaults, try owner.machineRcConf(a, template, ""));
+    }
+}
+
+test "machine rc preserves the setting after a continued owner assignment" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const template = "hostname=\"a \\\n b \\\n c\"\nkld_list=\"a b\" # note\n";
+    const want = "kld_list=\"a b\" # note\nifconfig_DEFAULT=\"DHCP\"\nsshd_enable=\"YES\"\n";
+    try t.expectEqualStrings(want, try owner.machineRcConf(arena.allocator(), template, ""));
+}
+
 test "loader rejects a carriage return in its name" {
     const base = "pool=Pool\nconsole=efi\nswap=none\nowner=later\n";
     try t.expectError(error.InvalidProfile, ri.Profile.parse(base ++ "loader=a\r=b\n"));

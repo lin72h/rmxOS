@@ -59,6 +59,39 @@ fn ownerKey(key: []const u8) bool {
     return false;
 }
 
+fn templateOwnerAssignment(line: []const u8) bool {
+    var text = std.mem.trimStart(u8, line, " \t");
+    if (text.len > 6 and std.mem.startsWith(u8, text, "export") and
+        (text[6] == ' ' or text[6] == '\t')) text = text[6..];
+    const key = rcKey(text) orelse return false;
+    // kld_list also holds machine settings. Keep its non-plain forms.
+    return ownerKey(key) and !eq(key, "kld_list");
+}
+
+const OwnerRcLine = struct {
+    quote: ?u8 = null,
+    word_start: bool = true,
+
+    fn continues(self: *OwnerRcLine, line: []const u8) bool {
+        var i: usize = 0;
+        while (i < line.len) : (i += 1) {
+            const ch = line[i];
+            if (ch == '\\' and self.quote != '\'') {
+                if (i + 1 == line.len) return true;
+                i += 1;
+                self.word_start = false;
+            } else if (self.quote) |quote| {
+                if (ch == quote) self.quote = null;
+            } else {
+                if (ch == '#' and self.word_start) return false;
+                if (ch == '\'' or ch == '"') self.quote = ch;
+                self.word_start = std.mem.indexOfScalar(u8, " \t;|&()<>", ch) != null;
+            }
+        }
+        return self.quote != null;
+    }
+};
+
 pub fn rcConf(a: std.mem.Allocator, template: []const u8, host: []const u8) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     var lines = std.mem.splitScalar(u8, template, '\n');
@@ -117,8 +150,15 @@ pub fn machineRcConf(a: std.mem.Allocator, template: []const u8, profile: []cons
     for ([_][]const u8{ template, defaults, profile }, 0..) |source, i| {
         var lines = std.mem.splitScalar(u8, source, '\n');
         var continued = false;
+        var dropping: ?OwnerRcLine = null;
         while (lines.next()) |line| {
             if (line.len == 0 and lines.index == null) break;
+            if (i == 0 and !continued and dropping == null and templateOwnerAssignment(line))
+                dropping = .{};
+            if (dropping) |*assignment| {
+                if (!assignment.continues(line)) dropping = null;
+                continue;
+            }
             const comment = !continued and std.mem.startsWith(u8, std.mem.trimStart(u8, line, " \t"), "#");
             const continues = !comment and std.mem.endsWith(u8, line, "\\");
             const key = if (continued or continues) null else plainRcKey(line);

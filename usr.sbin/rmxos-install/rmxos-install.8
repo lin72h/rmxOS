@@ -99,6 +99,8 @@ from
 and the first
 .Cm installed
 line of the update history.
+The installer removes inherited hostname, default-interface and SSH enable
+assignments from the template, including exported and continued assignments.
 If all three owner options are supplied, the shared
 .Xr rmxos-owner 8
 writer also sets the hostname, adds the first user and home
