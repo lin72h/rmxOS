@@ -1005,6 +1005,7 @@ const FirmwareRecorder = struct {
     method: []const u8,
     fail: ?[]const u8 = null,
     missing: ?[]const u8 = null,
+    unreadable_create: bool = false,
     calls: std.ArrayList([]const u8) = .empty,
 
     pub fn exists(self: *FirmwareRecorder, path: [:0]const u8) bool {
@@ -1031,7 +1032,7 @@ const FirmwareRecorder = struct {
             return old_entry ++ "\x00\x00";
         }
         if (std.mem.eql(u8, argv[1], "--create"))
-            return "BootOrder  : 001A, 0009, 00FF\n Boot001A* rmxOS\n+Boot0009* rmxOS\n Boot00FF* rmxOS X\n";
+            return if (self.unreadable_create) "" else "BootOrder  : 001A, 0009, 00FF\n Boot001A* rmxOS\n+Boot0009* rmxOS\n Boot00FF* rmxOS X\n";
         return "";
     }
 };
@@ -1110,27 +1111,55 @@ test "firmware commands refuse before disk writes when preflight fails" {
     }
 }
 
-test "firmware commands report failure in the installed summary and stop cleanup" {
+fn expectFirmwareFailure(fail: ?[]const u8, steps: []const []const u8, closing: []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const ctx = sys.Ctx{ .a = a, .root = "", .fixture = false };
     const disk = try ri.Profile.builtin("disk");
-    const steps = [_][]const u8{ "--create", "--bootnext", "--list", "--print", "--delete" };
-    for (steps, 1..) |failed, count| {
-        var exec = FirmwareRecorder{ .a = a, .method = "UEFI\n" };
-        const preflight = try ri.firmwarePreflight(ctx, disk, &exec);
-        exec.fail = failed;
-        exec.calls.clearRetainingCapacity();
-        const result = ri.firmwareEntry(ctx, "/esp", preflight, &exec);
-        try t.expectEqualStrings("no firmware entry (firmware command refused)", result);
-        const summary = try ri.installSummary(a, .{ .console = "efi" }, "rmxOS", "md5", "Pool/System/main", result);
-        try t.expectEqualStrings("Installed rmxOS on md5: pool Pool boots Pool/System/main; no first user yet; console efi; no firmware entry (firmware command refused).\n", summary);
-        try t.expectEqual(count, exec.calls.items.len);
-        for (exec.calls.items, steps[0..count]) |call, step| {
-            var words = std.mem.tokenizeScalar(u8, call, ' ');
-            _ = words.next();
-            try t.expectEqualStrings(step, words.next().?);
-        }
+    var exec = FirmwareRecorder{ .a = a, .method = "UEFI\n" };
+    const preflight = try ri.firmwarePreflight(ctx, disk, &exec);
+    exec.fail = fail;
+    exec.unreadable_create = fail == null;
+    exec.calls.clearRetainingCapacity();
+    const result = ri.firmwareEntry(ctx, "/esp", preflight, &exec);
+    try t.expectEqual(steps.len, exec.calls.items.len);
+    for (exec.calls.items, steps) |call, step| {
+        var words = std.mem.tokenizeScalar(u8, call, ' ');
+        _ = words.next();
+        try t.expectEqualStrings(step, words.next().?);
     }
+    const summary = try ri.installSummary(a, .{ .console = "efi" }, "rmxOS", "md5", "Pool/System/main", result);
+    try t.expectEqualStrings(closing, summary);
+}
+
+const firmware_summary_prefix = "Installed rmxOS on md5: pool Pool boots Pool/System/main; no first user yet; console efi; ";
+const firmware_cleanup_summary = firmware_summary_prefix ++
+    "firmware entry Boot001A selected for next boot; older entries not all removed (firmware command refused).\n";
+
+test "firmware summary after create fails" {
+    try expectFirmwareFailure("--create", &.{"--create"}, firmware_summary_prefix ++
+        "no firmware entry in the boot order (firmware command refused).\n");
+}
+
+test "firmware summary after create returns no boot number" {
+    try expectFirmwareFailure(null, &.{"--create"}, firmware_summary_prefix ++
+        "firmware entry created, number not read (FirmwareEntryNotFound).\n");
+}
+
+test "firmware summary after bootnext fails without cleanup" {
+    try expectFirmwareFailure("--bootnext", &.{ "--create", "--bootnext" }, firmware_summary_prefix ++
+        "firmware entry Boot001A first in the boot order; next boot not set (firmware command refused).\n");
+}
+
+test "firmware summary after cleanup listing fails" {
+    try expectFirmwareFailure("--list", &.{ "--create", "--bootnext", "--list" }, firmware_cleanup_summary);
+}
+
+test "firmware summary after cleanup print fails" {
+    try expectFirmwareFailure("--print", &.{ "--create", "--bootnext", "--list", "--print" }, firmware_cleanup_summary);
+}
+
+test "firmware summary after cleanup delete fails" {
+    try expectFirmwareFailure("--delete", &.{ "--create", "--bootnext", "--list", "--print", "--delete" }, firmware_cleanup_summary);
 }

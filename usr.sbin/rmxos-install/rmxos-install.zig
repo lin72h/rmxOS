@@ -738,15 +738,27 @@ pub fn firmwareEntry(ctx: Ctx, esp_dir: []const u8, preflight: FirmwarePreflight
     defer sys.failure = saved_failure;
     sys.failure = "";
     return selectFirmwareEntry(ctx, esp_dir, exec) catch |err|
-        ctx.fmt("no firmware entry ({s})", .{firmwareCause(err)}) catch "no firmware entry (diagnostic unavailable)";
+        ctx.fmt("no firmware entry in the boot order ({s})", .{firmwareCause(err)}) catch
+        "no firmware entry in the boot order";
 }
 
 fn selectFirmwareEntry(ctx: Ctx, esp_dir: []const u8, exec: anytype) ![]const u8 {
     const loader = try ctx.fmt("{s}/efi/freebsd/loader.efi", .{esp_dir});
     const created = try exec.capture(&.{ efibootmgr, "--create", "--activate", "--label", efi_label, "--loader", loader });
-    const number = try createdBootNumber(created);
-    _ = try exec.capture(&.{ efibootmgr, "--bootnext", "--bootnum", number });
+    const number = createdBootNumber(created) catch |err|
+        return ctx.fmt("firmware entry created, number not read ({s})", .{firmwareCause(err)}) catch
+            "firmware entry created, number not read";
+    _ = exec.capture(&.{ efibootmgr, "--bootnext", "--bootnum", number }) catch |err|
+        return ctx.fmt("firmware entry Boot{s} first in the boot order; next boot not set ({s})", .{ number, firmwareCause(err) }) catch
+            "firmware entry first in the boot order; next boot not set";
+    removeOlderFirmwareEntries(exec, number) catch |err|
+        return ctx.fmt("firmware entry Boot{s} selected for next boot; older entries not all removed ({s})", .{ number, firmwareCause(err) }) catch
+            "firmware entry selected for next boot; older entries not all removed";
+    return ctx.fmt("firmware entry Boot{s} selected for next boot", .{number}) catch
+        "firmware entry selected for next boot";
+}
 
+fn removeOlderFirmwareEntries(exec: anytype, number: []const u8) !void {
     // efibootmgr's ordinary listing only includes BootOrder members. Read the
     // global Boot#### variables and compare their complete UTF-16 descriptions.
     const listed = try exec.capture(&.{ efivar, "--list" });
@@ -760,7 +772,6 @@ fn selectFirmwareEntry(ctx: Ctx, esp_dir: []const u8, exec: anytype) ![]const u8
         if (entry.len >= 6 and std.mem.startsWith(u8, entry[6..], "r\x00m\x00x\x00O\x00S\x00\x00\x00"))
             _ = try exec.capture(&.{ efibootmgr, "--delete", "--bootnum", old });
     }
-    return ctx.fmt("firmware entry Boot{s} selected for next boot", .{number});
 }
 
 fn createdBootNumber(created: []const u8) ![]const u8 {
