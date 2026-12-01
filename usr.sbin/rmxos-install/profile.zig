@@ -56,15 +56,14 @@ pub const Profile = struct {
             } else if (eq(k, "loader_conf")) {
                 const assignment = left[at + 1 ..];
                 const delimiter = std.mem.indexOfScalar(u8, assignment, '=') orelse return error.InvalidProfile;
-                if (delimiter == 0) return error.InvalidProfile;
-                for (assignment[0..delimiter]) |ch|
+                if (delimiter == 0 or !std.ascii.isAlphanumeric(assignment[0])) return error.InvalidProfile;
+                for (assignment[1..delimiter]) |ch|
                     if (!std.ascii.isAlphanumeric(ch) and ch != '_') return error.InvalidProfile;
 
                 const value = assignment[delimiter + 1 ..];
                 if (value.len < 2 or value[0] != '"' or value[value.len - 1] != '"')
                     return error.InvalidProfile;
-                for (value[1 .. value.len - 1]) |ch|
-                    if (ch == '"' or ch < 0x20 or ch == 0x7f) return error.InvalidProfile;
+                try validateLoaderConfValue(value[1 .. value.len - 1]);
             } else if (eq(k, "data")) {
                 var allowed = false;
                 for ([_][]const u8{ "/private/", "/Users/", "/Library/", "/usr/local/" }) |root| allowed = allowed or std.mem.startsWith(u8, v, root);
@@ -94,6 +93,34 @@ pub const Profile = struct {
         return out.toOwnedSlice();
     }
 };
+
+fn validateLoaderConfValue(value: []const u8) !void {
+    for (value) |ch|
+        if (ch == '"' or ch < 0x20 or ch == 0x7f) return error.InvalidProfile;
+
+    // Match processEnvVar in stand/lua/config.lua.
+    var i: usize = 0;
+    while (i < value.len) : (i += 1) {
+        switch (value[i]) {
+            '\\' => {
+                i += 1;
+                if (i == value.len) return error.InvalidProfile;
+            },
+            '$' => {
+                i += 1;
+                if (i == value.len) return error.InvalidProfile;
+                if (value[i] == '{') {
+                    const name = i + 1;
+                    const end = std.mem.indexOfScalar(u8, value[name..], '}') orelse return error.InvalidProfile;
+                    if (end == 0) return error.InvalidProfile;
+                    i = name + end;
+                } else if (!std.ascii.isAlphanumeric(value[i])) return error.InvalidProfile;
+            },
+            else => {},
+        }
+    }
+}
+
 fn eq(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
 }

@@ -933,6 +933,51 @@ test "loader_conf profile rejects invalid assignments" {
     }
 }
 
+fn expectInvalidLoaderConf(comptime line: []const u8) !void {
+    try t.expectError(error.InvalidProfile, ri.Profile.parse(loader_conf_profile ++ "loader_conf=" ++ line ++ "\n"));
+}
+
+test "loader_conf syntax rejects a leading underscore" {
+    try expectInvalidLoaderConf("_a=\"b\"");
+}
+
+test "loader_conf syntax rejects a trailing backslash" {
+    try expectInvalidLoaderConf("a=\"x\\\"");
+}
+
+test "loader_conf syntax rejects a trailing dollar sign" {
+    try expectInvalidLoaderConf("a=\"$\"");
+}
+
+test "loader_conf syntax rejects an unclosed variable" {
+    try expectInvalidLoaderConf("a=\"${x\"");
+}
+
+test "loader_conf syntax rejects an empty braced variable" {
+    try expectInvalidLoaderConf("a=\"${}\"");
+}
+
+test "loader_conf syntax rejects a hyphen after a dollar sign" {
+    try expectInvalidLoaderConf("a=\"$-\"");
+}
+
+test "loader_conf syntax preserves accepted names, escapes and variable references" {
+    const assignments = [_][]const u8{
+        "a=\"C:\\new\"",
+        "a=\"${module_blacklist} foo\"",
+        "a=\"$x\"",
+        "a1=\"b\"",
+        "a=\"\\$\"",
+        "a=\"x\\\\\"",
+    };
+    inline for (assignments) |line| {
+        const profile = try ri.Profile.parse(loader_conf_profile ++ "loader_conf=" ++ line ++ "\n");
+        const extra = try profile.extras(t.allocator, "loader_conf");
+        defer t.allocator.free(extra);
+        try t.expectEqualStrings(line ++ "\n", extra);
+    }
+}
+
 test "loader_conf profile writes Data settings in order and skips an empty profile" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();

@@ -263,9 +263,14 @@ Each
 value is a complete
 .Ql name="value"
 assignment.
-The nonempty name uses ASCII letters, digits and underscores.
+The name starts with an ASCII letter or digit and may also contain underscores.
 The double-quoted value may contain neither double quotes nor bytes below
 0x20 or equal to 0x7f.
+The loader treats a backslash as escaping the next byte and expands variable
+references of the form
+.Ql $name
+or
+.Ql ${name} .
 The installer writes these assignments in profile order to
 .Pa /private/etc/loader.conf
 on Data, owned by root:wheel with mode 0644.
