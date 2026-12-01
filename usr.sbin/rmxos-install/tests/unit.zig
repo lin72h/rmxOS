@@ -857,7 +857,7 @@ test "machine rc preserves export assignments" {
 
 test "machine rc preserves machine comments while dropping template owner assignments" {
     const defaults = "ifconfig_DEFAULT=\"DHCP\"\nsshd_enable=\"YES\"\n";
-    const kept = "kld_list=\"a b\" # note\n";
+    const kept = "ntpd_enable=\"YES\" # note\n";
     for ([_][]const u8{
         "hostname=\"t\" # note\n",
         "hostname=\"t\" # this backslash is in a comment \\\n",
@@ -865,6 +865,7 @@ test "machine rc preserves machine comments while dropping template owner assign
         "export\t hostname=\"t\"\n",
         "sshd_enable=NO; service sshd stop\n",
         "ifconfig_DEFAULT=NO hostname=\"t\"\n",
+        "kld_list=\"a b\" # note\n",
     }) |prefix| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
@@ -877,8 +878,21 @@ test "machine rc preserves machine comments while dropping template owner assign
 test "machine rc preserves the setting after a continued owner assignment" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    const template = "hostname=\"a \\\n b \\\n c\"\nkld_list=\"a b\" # note\n";
-    const want = "kld_list=\"a b\" # note\nifconfig_DEFAULT=\"DHCP\"\nsshd_enable=\"YES\"\n";
+    const kept = "ntpd_enable=\"YES\" # note\n";
+    const want = kept ++ "ifconfig_DEFAULT=\"DHCP\"\nsshd_enable=\"YES\"\n";
+    for ([_][]const u8{
+        "hostname=\"a \\\n b \\\n c\"\n" ++ kept,
+        "export kld_list=\"a \\\n b \\\n c\"\n" ++ kept,
+    }) |template| {
+        try t.expectEqualStrings(want, try owner.machineRcConf(arena.allocator(), template, ""));
+    }
+}
+
+test "machine rc drops adjacent hostname and kld_list with comments" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const template = "hostname=\"t\" # note\nkld_list=\"a b\" # note\n";
+    const want = "ifconfig_DEFAULT=\"DHCP\"\nsshd_enable=\"YES\"\n";
     try t.expectEqualStrings(want, try owner.machineRcConf(arena.allocator(), template, ""));
 }
 

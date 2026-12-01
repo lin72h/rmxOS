@@ -64,8 +64,7 @@ fn templateOwnerAssignment(line: []const u8) bool {
     if (text.len > 6 and std.mem.startsWith(u8, text, "export") and
         (text[6] == ' ' or text[6] == '\t')) text = text[6..];
     const key = rcKey(text) orelse return false;
-    // kld_list also holds machine settings. Keep its non-plain forms.
-    return ownerKey(key) and !eq(key, "kld_list");
+    return ownerKey(key);
 }
 
 const OwnerRcLine = struct {
