@@ -1486,12 +1486,13 @@ fn endpointCapRefused(_: [*c]const c.atf_tc_t) callconv(.c) void {
 // each mach_msg_send call (libxpc's, and any other library's).
 const MOVE_SEND_ONCE: u32 = 18; // MACH_MSG_TYPE_MOVE_SEND_ONCE
 const XPC_PIPE_MESSAGE_ID: c_int = 0x58504300; // lib/libxpc/xpc/launchd.h
+const XPC_PIPE_PEER_PORT_REQUEST_ID: c_int = 0x58504301; // lib/libxpc/xpc_internal.h
 const SendFn = *const fn (*c.mach_msg_header_t) callconv(.c) c.mach_msg_return_t;
 var next_send: ?SendFn = null;
 const Hook = struct {
     armed: u64 = 0,
     all: u64 = 0, // every message through this mach_msg_send: 0 means not bound
-    sends: u64 = 0, // of those, pipe messages (XPC_PIPE_MESSAGE_ID)
+    sends: u64 = 0, // of those, pipe messages
     replies: u64 = 0, // of those, on a send-once right
     fired: u64 = 0,
     recorded: u32 = 0, // the refused reply's header destination
@@ -1509,7 +1510,7 @@ fn realSend(h: *c.mach_msg_header_t) c.mach_msg_return_t {
 pub export fn mach_msg_send(h: *c.mach_msg_header_t) c.mach_msg_return_t {
     const name: u32 = h.msgh_remote_port;
     const remote: u32 = h.msgh_bits & 0x1f; // MACH_MSGH_BITS_REMOTE_MASK
-    const pipe = h.msgh_id == XPC_PIPE_MESSAGE_ID;
+    const pipe = h.msgh_id == XPC_PIPE_MESSAGE_ID or h.msgh_id == XPC_PIPE_PEER_PORT_REQUEST_ID;
     const kr = realSend(h);
     bump(&hook.all);
     if (pipe) {
