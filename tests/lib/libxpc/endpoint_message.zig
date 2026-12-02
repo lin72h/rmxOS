@@ -1124,7 +1124,7 @@ fn printView(case: [*:0]const u8, form: [*:0]const u8, v: View) void {
 // header to dest with a send right made from reply; two descriptors, a
 // send-once right to reply and a copy of the send right carried, ending at
 // 52; 4 bytes of padding; size at 56, ID at 64 and the packed list at 72.
-fn sendRequest(dest: u32, reply_port: u32, carried: u32, payload: []const u8, id: u64) c_int {
+fn sendRequest(dest: u32, reply_port: u32, carried: u32, payload: []const u8, id: u64, message_id: c_int) c_int {
     const total = std.mem.alignForward(usize, 72 + payload.len, 8);
     const buf: [*]align(8) u8 = @ptrCast(@alignCast(c.calloc(1, total) orelse c.atf_tc_fail("setup: request buffer")));
     defer c.free(buf);
@@ -1133,7 +1133,7 @@ fn sendRequest(dest: u32, reply_port: u32, carried: u32, payload: []const u8, id
     h.msgh_size = @intCast(total);
     h.msgh_remote_port = dest;
     h.msgh_local_port = reply_port;
-    h.msgh_id = 0x10000000; // not libxpc's XPC_PIPE_MESSAGE_ID (0x58504300); the decoder reads no ID
+    h.msgh_id = message_id;
     std.mem.writeInt(u32, buf[24..28], 2, .little);
     const d: [*]align(4) PortDescriptor = @ptrCast(@alignCast(buf + 28));
     d[0] = .{ .name = reply_port, .pad1 = 0, .pad2 = 0, .disposition = c.MACH_MSG_TYPE_MAKE_SEND_ONCE, .kind = c.MACH_MSG_PORT_DESCRIPTOR };
@@ -1182,31 +1182,41 @@ fn wireRecords(case: [*:0]const u8, et: O, tport: u32, sport: u32) void {
     fact(case, "request_d1_names_target", tport, r.name[1]);
     fact(case, "request_list_at_72", 0x6c, if (r.list == 72) r.magic else 0);
     fact(case, "request_endpoint_index", 0, @bitCast(r.index));
+    const request_header: *const c.mach_msg_header_t = @ptrCast(&wire);
+    const request_id = request_header.msgh_id;
     const n: usize = if (r.size <= captured.len and r.list == 72) @intCast(r.size) else 0;
     @memcpy(captured[0..n], wire[72..][0..n]);
     // The request's send-once right goes with it: its call completes with an error.
     c.mach_msg_destroy(@ptrCast(&wire));
     _ = waitMs(&kr.sem, LIMIT_MS);
-    // Reply: the captured request, sent to the server with a reply right of the case's own.
-    var own: u32 = 0;
-    need(c.mach_port_allocate(c.mach_task_self(), c.MACH_PORT_RIGHT_RECEIVE, &own) == 0, "reply port");
+    // Replay the payload under both legacy IDs and the live client's ID.
     need(n != 0, "captured request list");
-    fact(case, "raw_request_sent", 0, @bitCast(@as(i64, sendRequest(sport, own, tport, captured[0..n], 796))));
-    fact(case, "reply_received", 0, @bitCast(@as(i64, receiveWire(own, 2000))));
-    const p = view();
-    printView(case, "reply", p);
-    fact(case, "reply_complex", 1, p.complex);
-    fact(case, "reply_descriptors", 1, p.count);
-    fact(case, "reply_d0_disposition", PORT_SEND, p.disp[0]);
-    fact(case, "reply_d0_names_target", tport, p.name[0]);
-    fact(case, "reply_list_at_56", 0x6c, if (p.list == 56) p.magic else 0);
-    fact(case, "reply_endpoint_index", 0, @bitCast(p.index));
-    fact(case, "reply_id", 796, p.id);
-    fact(case, "reply_has_no_reply_port", 0, p.reply_port);
-    c.mach_msg_destroy(@ptrCast(&wire));
+    for ([_]c_int{ 0x10000000, XPC_PIPE_MESSAGE_ID, request_id }, [_]bool{ false, false, true }, 796..) |message_id, accepts_peer_port, id| {
+        var own: u32 = 0;
+        need(c.mach_port_allocate(c.mach_task_self(), c.MACH_PORT_RIGHT_RECEIVE, &own) == 0, "reply port");
+        fact(case, "raw_request_sent", 0, @bitCast(@as(i64, sendRequest(sport, own, tport, captured[0..n], id, message_id))));
+        fact(case, "reply_received", 0, @bitCast(@as(i64, receiveWire(own, 2000))));
+        const p = view();
+        printView(case, "reply", p);
+        fact(case, "reply_complex", 1, p.complex);
+        fact(case, "reply_descriptors", 1, p.count);
+        fact(case, "reply_d0_disposition", PORT_SEND, p.disp[0]);
+        fact(case, "reply_d0_names_target", tport, p.name[0]);
+        fact(case, "reply_list_at_56", 0x6c, if (p.list == 56) p.magic else 0);
+        fact(case, "reply_endpoint_index", 0, @bitCast(p.index));
+        fact(case, "reply_id", id, p.id);
+        if (accepts_peer_port) {
+            var kind: c.mach_port_type_t = 0;
+            const rc = c.mach_port_type(c.mach_task_self(), p.reply_port, &kind);
+            fact(case, "reply_has_peer_send_right", 1, @intFromBool(rc == 0 and (kind & c.MACH_PORT_TYPE_SEND) != 0));
+        } else {
+            fact(case, "reply_has_no_reply_port", 0, p.reply_port);
+        }
+        c.mach_msg_destroy(@ptrCast(&wire));
+        _ = c.mach_port_mod_refs(c.mach_task_self(), own, c.MACH_PORT_RIGHT_RECEIVE, -1);
+    }
     retire(cc);
     retire(cap);
-    _ = c.mach_port_mod_refs(c.mach_task_self(), own, c.MACH_PORT_RIGHT_RECEIVE, -1);
 }
 
 // ---- endpointReleasedBeforeUse ---------------------------------------------------

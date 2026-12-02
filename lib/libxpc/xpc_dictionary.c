@@ -530,7 +530,8 @@ xpc_dictionary_create_reply(xpc_object_t original)
 	 */
 	xo->xo_reply_once = atomic_readandclear_32(&xo_orig->xo_reply_once);
 	if (xo->xo_reply_once != MACH_PORT_NULL)
-		xo->xo_flags |= _XPC_REPLY;
+		xo->xo_flags |= _XPC_REPLY |
+		    (xo_orig->xo_flags & _XPC_REPLY_PEER_PORT);
 	return (xo);
 }
 

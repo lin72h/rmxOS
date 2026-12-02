@@ -95,6 +95,12 @@ typedef union {
  * send-once right: once that right is used, the reply is sent nowhere.
  */
 #define _XPC_REPLY		0x8
+/* The requester accepts the server peer's send right in the reply header. */
+#define _XPC_REPLY_PEER_PORT	0x10
+
+/* A pipe request that opts in to receiving the server peer's send right. */
+#define XPC_PIPE_PEER_PORT_REQUEST_ID	0x58504301
+
 struct xpc_object {
 	uint8_t			xo_xpc_type;
 	uint16_t		xo_flags;

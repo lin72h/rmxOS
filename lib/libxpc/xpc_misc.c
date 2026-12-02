@@ -808,7 +808,8 @@ xpc_pipe_send_msg(xpc_object_t xobj, mach_port_t dst,
 	header->msgh_bits = MACH_MSGH_BITS(dst_type, MACH_MSG_TYPE_MAKE_SEND);
 	header->msgh_remote_port = dst;
 	header->msgh_local_port = local;
-	header->msgh_id = XPC_PIPE_MESSAGE_ID;
+	header->msgh_id = reply == MACH_PORT_NULL ? XPC_PIPE_MESSAGE_ID :
+	    XPC_PIPE_PEER_PORT_REQUEST_ID;
 	if (ndesc != 0) {
 		header->msgh_bits |= MACH_MSGH_BITS_COMPLEX;
 		((mach_msg_body_t *)(header + 1))->msgh_descriptor_count = ndesc;
@@ -1096,6 +1097,9 @@ xpc_pipe_decode(struct xpc_recv_message *message, size_t capacity,
 	}
 	xo->xo_audit_token = token;
 	xo->xo_flags |= _XPC_FROM_WIRE;
+	if (sonce != MACH_PORT_NULL &&
+	    request->msgh_id == XPC_PIPE_PEER_PORT_REQUEST_ID)
+		xo->xo_flags |= _XPC_REPLY_PEER_PORT;
 	xpc_dictionary_set_uint64(xo, XPC_SEQID, id);
 	/* No failure follows: the rights pass to the object or the caller. */
 	if (own_reply)

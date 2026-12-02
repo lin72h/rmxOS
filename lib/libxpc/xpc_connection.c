@@ -759,7 +759,7 @@ xpc_send(xpc_connection_t xconn, xpc_object_t message, uint64_t id,
 {
 	struct xpc_connection *conn;
 	struct xpc_object *xo;
-	mach_port_t sonce;
+	mach_port_t local, sonce;
 	kern_return_t kr;
 	bool kept;
 
@@ -782,8 +782,9 @@ xpc_send(xpc_connection_t xconn, xpc_object_t message, uint64_t id,
 		sonce = atomic_readandclear_32(&xo->xo_reply_once);
 		if (sonce == MACH_PORT_NULL)
 			return (false);
-		if (xpc_pipe_send_reply(message, sonce, conn->xc_local_port, id,
-		    &kept) == 0)
+		local = (xo->xo_flags & _XPC_REPLY_PEER_PORT) != 0 ?
+		    conn->xc_local_port : MACH_PORT_NULL;
+		if (xpc_pipe_send_reply(message, sonce, local, id, &kept) == 0)
 			return (true);
 		if (kept)
 			(void)mach_port_deallocate(mach_task_self(), sonce);
