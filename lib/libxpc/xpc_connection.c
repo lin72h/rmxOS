@@ -1007,6 +1007,15 @@ xpc_connection_reply_event(void *context)
 		if (result != NULL)
 			xpc_retain(result);
 		call->xp_response = error != NULL ? xpc_retain(error) : result;
+		/*
+		 * A reply on the default queue must precede the interruption
+		 * queued below. The receive queue can drain its own work
+		 * before returning to its target queue.
+		 */
+		if (result != NULL && call->xp_queue == NULL) {
+			call->xp_queue = conn->xc_recv_queue;
+			dispatch_retain(call->xp_queue);
+		}
 		xpc_connection_dispatch_pending(conn, call);
 		/* Queue the reply before reporting a dead header port. */
 		if (result != NULL) {
