@@ -1121,6 +1121,7 @@ fn startJob() void {
             "<key>Label</key><string>%s</string>" ++
             "<key>LimitLoadToSessionType</key><array><string>System</string></array>" ++
             "<key>MachServices</key><dict><key>%s</key><true/></dict>" ++
+            "<key>ThrottleInterval</key><integer>0</integer>" ++
             "<key>ProgramArguments</key><array><string>%s</string><string>--declared-service</string><string>%s</string></array>" ++
             "<key>EnvironmentVariables</key><dict><key>LD_LIBRARY_PATH</key><string>%s</string></dict>" ++
             "</dict></plist>\n",
@@ -1223,12 +1224,17 @@ extern fn atf_tp_main(c_int, [*c][*c]u8, *const fn ([*c]c.atf_tp_t) callconv(.c)
 fn head(t: [*c]c.atf_tc_t) callconv(.c) void {
     _ = c.atf_tc_set_md_var(t, "timeout", "%s", "25");
 }
+fn declaredHead(t: [*c]c.atf_tc_t) callconv(.c) void {
+    head(t);
+    _ = c.atf_tc_set_md_var(t, "require.user", "%s", "root");
+}
 var cases: [7]c.atf_tc_t = undefined;
 fn add(tp: [*c]c.atf_tp_t) callconv(.c) c.atf_error_t {
     const ids = [_][*:0]const u8{ "unrepliedRequestInterrupted_released", "unrepliedRequestInterrupted_exit", "unexpectedDescriptorReleased", "replyPortsReleased", "replyAfterCancel", "declaredServiceExit", "replyThenExit" };
     const bodies = [_]*const fn ([*c]const c.atf_tc_t) callconv(.c) void{ &unrepliedReleased, &unrepliedExit, &unexpectedDescriptorReleased, &replyPortsReleased, &replyAfterCancel, &declaredServiceExit, &replyThenExit };
     for (&cases, ids, bodies) |*tc, id, body| {
-        var err = c.atf_tc_init(tc, id, &head, body, null, c.atf_tp_get_config(tp));
+        const metadata = if (body == &declaredServiceExit or body == &replyThenExit) &declaredHead else &head;
+        var err = c.atf_tc_init(tc, id, metadata, body, null, c.atf_tp_get_config(tp));
         if (c.atf_is_error(err)) return err;
         err = c.atf_tp_add_tc(tp, tc);
         if (c.atf_is_error(err)) return err;

@@ -363,6 +363,8 @@ pub fn processWatcher() void {
     fence(op500_recv_queue(conn));
     const a_port = op922_peer_port(conn);
     const saw_a = @intFromBool(op507_remote_pid(conn) == a.pid and a_port != 0 and a_port != remote);
+    // Reserve A's name across reconnect so B cannot reuse its descriptor.
+    need(c.mach_port_mod_refs(c.mach_task_self(), a_port, c.MACH_PORT_RIGHT_SEND, 1) == 0, "retain A watch name");
     command(a, 'd');
     need(wait(&events, 3000), "A send-right death");
     request(null);
@@ -392,6 +394,7 @@ pub fn processWatcher() void {
     const error_pending = get(&pending_interrupted);
     const bad = get(&invalids);
     finish();
+    _ = c.mach_port_deallocate(c.mach_task_self(), a_port);
     _ = c.mach_port_deallocate(c.mach_task_self(), remote);
     _ = c.mach_port_destroy(c.mach_task_self(), replacement);
     _ = c.mach_port_mod_refs(c.mach_task_self(), back, c.MACH_PORT_RIGHT_RECEIVE, -1);
