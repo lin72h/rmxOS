@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause
-// Bounded real queue cycles and native child-server process watchers.
+// Bounded real queue cycles and native child-server port watchers.
 const std = @import("std");
 const c = @cImport({
     @cInclude("atf-c.h");
@@ -37,8 +37,11 @@ extern fn op500_event_handler(O, O, *const fn (O, O) callconv(.c) void) void;
 extern fn op500_reply(O, O, O, O, *const fn (O, O) callconv(.c) void) void;
 extern fn op500_pipe_send(O, u32, u32, u64) c_int;
 extern fn op507_barrier(O, O, *const fn (O) callconv(.c) void) void;
-extern fn op507_proc_pid(O) c_int;
+extern fn op922_peer_port(O) u32;
 extern fn op507_remote_pid(O) c_int;
+extern var bootstrap_port: u32;
+extern fn bootstrap_check_in(u32, [*:0]const u8, *u32) c_int;
+extern fn bootstrap_look_up(u32, [*:0]const u8, *u32) c_int;
 const Hooks = extern struct {
     before_handler: ?*const fn (O) callconv(.c) void = null,
     after_receive: ?*const fn (O, c_int) callconv(.c) void = null,
@@ -174,27 +177,30 @@ fn finish() void {
 // port descriptor with its send-once reply right, then size, ID and bytes.
 pub const PortDescriptor = extern struct { name: u32, pad1: u32, pad2: u16, disposition: u8, kind: u8 };
 pub const RequestWire = extern struct { header: c.mach_msg_header_t, count: u32, port: PortDescriptor, size: usize, id: u64 };
-extern fn op757_pipe_reply(O, u32, u64) c_int;
+extern fn op922_pipe_reply(O, u32, u32, u64) c_int;
 // Answer a received request as its server would, with "value" on its own
 // send-once right. That right is used then: its name is cleared so that
 // mach_msg_destroy of the request does not release it a second time.
 pub fn replyOnce(bytes: *align(8) [8192]u8, value: u64) c_int {
+    return replyFrom(bytes, value, 0);
+}
+fn replyFrom(bytes: *align(8) [8192]u8, value: u64, local: u32) c_int {
     const w: *RequestWire = @ptrCast(bytes);
     if ((w.header.msgh_bits & c.MACH_MSGH_BITS_COMPLEX) == 0 or w.count != 1 or
         w.port.kind != c.MACH_MSG_PORT_DESCRIPTOR or w.port.disposition != c.MACH_MSG_TYPE_PORT_SEND_ONCE) return -1;
     const obj = xpc_dictionary_create(null, null, 0);
     xpc_dictionary_set_uint64(obj, "value", value);
-    const kr = op757_pipe_reply(obj, w.port.name, w.id);
+    const kr = op922_pipe_reply(obj, w.port.name, local, w.id);
     xpc_release(obj);
     if (kr == 0) w.port.name = 0;
     return kr;
 }
-fn receive(p: u32, ms: u32, respond: bool) bool {
+fn receive(p: u32, ms: u32, reply_port: ?u32) bool {
     var bytes: [8192]u8 align(8) = @splat(0);
     const h: *c.mach_msg_header_t = @ptrCast(&bytes);
     if (c.mach_msg(h, c.MACH_RCV_MSG | c.MACH_RCV_TIMEOUT, 0, bytes.len, p, ms, 0) != 0) return false;
-    if (respond) {
-        const kr = replyOnce(&bytes, 42);
+    if (reply_port) |local| {
+        const kr = replyFrom(&bytes, 42, local);
         c.mach_msg_destroy(h);
         return kr == 0;
     }
@@ -223,7 +229,7 @@ fn queueCase(mode: u32) void {
     } else if (mode == 3) dispatch_async_f(target, null, &retry);
     const completed = wait(&done, 500);
     const before_lookups = get(&lookups);
-    const arrived = receive(replacement, 0, false);
+    const arrived = receive(replacement, 0, null);
     if (mode == 1) {
         // Rescue occurs only after the observation, on both images.
         xpc_connection_resume(conn);
@@ -252,26 +258,67 @@ pub fn handler() void {
 pub fn targetQueue() void {
     queueCase(3);
 }
-const Child = struct { pid: c.pid_t, commands: [2]c_int };
-fn childServer(p: u32) Child {
-    var fds: [2]c_int = undefined;
-    need(c.pipe(&fds) == 0, "child command pipe");
-    const pid = c.rfork(c.RFPROC);
-    need(pid >= 0, "shared-fd child server");
+const Transfer = extern struct {
+    header: c.mach_msg_header_t,
+    count: u32,
+    descriptor: PortDescriptor,
+    trailer: c.mach_msg_trailer_t,
+};
+fn returnService(p: u32, back_name: [*:0]const u8) void {
+    var back: u32 = 0;
+    if (bootstrap_look_up(bootstrap_port, back_name, &back) != 0) c._exit(5);
+    var m = std.mem.zeroes(Transfer);
+    m.header.msgh_bits = c.MACH_MSGH_BITS_COMPLEX | c.MACH_MSG_TYPE_COPY_SEND;
+    m.header.msgh_remote_port = back;
+    m.header.msgh_size = @offsetOf(Transfer, "trailer");
+    m.count = 1;
+    m.descriptor = .{ .name = p, .pad1 = 0, .pad2 = 0, .disposition = c.MACH_MSG_TYPE_MOVE_RECEIVE, .kind = c.MACH_MSG_PORT_DESCRIPTOR };
+    if (c.mach_msg(&m.header, c.MACH_SEND_MSG | c.MACH_SEND_TIMEOUT, m.header.msgh_size, 0, 0, 1000, 0) != 0) c._exit(6);
+}
+fn readCommand(fd: c_int, ms: c_int) ?u8 {
+    var ready = c.struct_pollfd{ .fd = fd, .events = c.POLLIN, .revents = 0 };
+    var cmd: u8 = 0;
+    if (c.poll(&ready, 1, ms) != 1 or c.read(fd, &cmd, 1) != 1) return null;
+    return cmd;
+}
+const Child = struct { pid: c.pid_t, commands: c_int, service: u32 };
+fn childServer(name: [*:0]const u8, back_name: [*:0]const u8) Child {
+    var commands: [2]c_int = undefined;
+    var ready: [2]c_int = undefined;
+    need(c.pipe(&commands) == 0 and c.pipe(&ready) == 0, "child pipes");
+    const pid = c.fork();
+    need(pid >= 0, "private Mach space for child server");
     if (pid == 0) {
+        _ = c.close(commands[1]);
+        _ = c.close(ready[0]);
+        var p: u32 = 0;
+        if (bootstrap_check_in(bootstrap_port, name, &p) != 0) c._exit(1);
+        const local = port();
+        if (c.write(ready[1], "r", 1) != 1) c._exit(2);
+        _ = c.close(ready[1]);
         while (true) {
-            var ready = c.struct_pollfd{ .fd = fds[0], .events = c.POLLIN, .revents = 0 };
-            if (c.poll(&ready, 1, 10000) <= 0) c._exit(2);
-            var cmd: u8 = 0;
-            if (c.read(fds[0], &cmd, 1) != 1) c._exit(3);
-            if (cmd == 0) c._exit(0);
-            if (!receive(p, 2000, true)) c._exit(4);
+            switch (readCommand(commands[0], 10000) orelse c._exit(3)) {
+                'r' => if (!receive(p, 2000, local)) c._exit(4),
+                'd' => if (c.mach_port_mod_refs(c.mach_task_self(), p, c.MACH_PORT_RIGHT_RECEIVE, -1) != 0) c._exit(7),
+                'x' => c._exit(0),
+                'b' => {
+                    returnService(p, back_name);
+                    c._exit(0);
+                },
+                else => c._exit(8),
+            }
         }
     }
-    return .{ .pid = pid, .commands = fds };
+    _ = c.close(commands[0]);
+    _ = c.close(ready[1]);
+    need(readCommand(ready[0], 3000) == @as(?u8, 'r'), "child ready");
+    _ = c.close(ready[0]);
+    var service: u32 = 0;
+    need(bootstrap_look_up(bootstrap_port, name, &service) == 0, "look up child service");
+    return .{ .pid = pid, .commands = commands[1], .service = service };
 }
 fn command(child: Child, cmd: u8) void {
-    need(c.write(child.commands[1], &cmd, 1) == 1, "child command");
+    need(c.write(child.commands, &cmd, 1) == 1, "child command");
 }
 fn reap(child: Child) void {
     var status: c_int = 0;
@@ -297,34 +344,47 @@ fn request(ctx: O) void {
     fence(op500_send_queue(conn));
 }
 pub fn processWatcher() void {
-    // RFPROC shares the native descriptor group, an existing rmxOS contract.
-    // Parent holds the receive rights across exits: only PROC_EXIT can signal B.
-    remote = port();
-    replacement = port();
-    const a = childServer(remote);
-    const b = childServer(replacement);
+    var a_name: [96]u8 = undefined;
+    var b_name: [96]u8 = undefined;
+    var back_name: [96]u8 = undefined;
+    _ = c.snprintf(&a_name, a_name.len, "org.rmxos.op922.a.%d", c.getpid());
+    _ = c.snprintf(&b_name, b_name.len, "org.rmxos.op922.b.%d", c.getpid());
+    _ = c.snprintf(&back_name, back_name.len, "org.rmxos.op922.back.%d", c.getpid());
+    var back: u32 = 0;
+    need(bootstrap_check_in(bootstrap_port, @ptrCast(&back_name), &back) == 0, "service return channel");
+    const a = childServer(@ptrCast(&a_name), @ptrCast(&back_name));
+    const b = childServer(@ptrCast(&b_name), @ptrCast(&back_name));
+    remote = a.service;
+    replacement = b.service;
     setup(4);
     request(null);
-    command(a, 1);
+    command(a, 'r');
     need(wait(&reply_done, 3000), "A native reply");
-    const saw_a = @intFromBool(op507_remote_pid(conn) == a.pid and op507_proc_pid(conn) == a.pid);
-    need(c.mach_port_mod_refs(c.mach_task_self(), remote, c.MACH_PORT_RIGHT_RECEIVE, -1) == 0, "A relinquishes receive right while alive");
+    fence(op500_recv_queue(conn));
+    const a_port = op922_peer_port(conn);
+    const saw_a = @intFromBool(op507_remote_pid(conn) == a.pid and a_port != 0 and a_port != remote);
+    command(a, 'd');
     need(wait(&events, 3000), "A send-right death");
     request(null);
-    command(b, 1);
+    command(b, 'r');
     need(wait(&reply_done, 3000), "B native reply");
+    fence(op500_recv_queue(conn));
     const saw_b = @intFromBool(op507_remote_pid(conn) == b.pid);
-    const watched_b = @intFromBool(op507_proc_pid(conn) == b.pid);
+    const b_port = op922_peer_port(conn);
+    const watched_b = @intFromBool(b_port != 0 and b_port != replacement and b_port != a_port);
     request(@ptrFromInt(1));
-    command(a, 0);
+    command(a, 'x');
     reap(a);
-    // On base the observed watcher still names A; wait for its wrong event.
-    _ = wait(&events, if (watched_b == 0) 2000 else 500);
+    _ = wait(&events, 500);
     const a_events = get(&interruptions) - 1;
     const a_pending = get(&pending_calls);
-    command(b, 0);
+    command(b, 'b');
+    var m = std.mem.zeroes(Transfer);
+    need(c.mach_msg(&m.header, c.MACH_RCV_MSG | c.MACH_RCV_TIMEOUT, 0, @sizeOf(Transfer), back, 2000, 0) == 0 and
+        m.count == 1 and m.descriptor.disposition == c.MACH_MSG_TYPE_PORT_RECEIVE and m.descriptor.name == replacement, "B returned live service port");
     reap(b);
-    if (watched_b == 1) need(wait(&events, 3000), "B process exit interruption");
+    need(wait(&events, 2000), "B peer port death interruption");
+    need(!wait(&events, 1000), "exactly one B interruption");
     fence(op500_recv_queue(conn));
     fence(replies);
     const b_events = get(&interruptions) - 1 - a_events;
@@ -332,10 +392,9 @@ pub fn processWatcher() void {
     const error_pending = get(&pending_interrupted);
     const bad = get(&invalids);
     finish();
-    _ = c.mach_port_destroy(c.mach_task_self(), remote);
+    _ = c.mach_port_deallocate(c.mach_task_self(), remote);
     _ = c.mach_port_destroy(c.mach_task_self(), replacement);
-    for ([_]Child{ a, b }) |child| for (child.commands) |fd| {
-        _ = c.close(fd);
-    };
+    _ = c.mach_port_mod_refs(c.mach_task_self(), back, c.MACH_PORT_RIGHT_RECEIVE, -1);
+    for ([_]Child{ a, b }) |child| _ = c.close(child.commands);
     report("process_watcher", &.{ 1, 1, 1, 0, 0, 1, 1, 1, 0, 2, 1, 1 }, &.{ saw_a, saw_b, watched_b, a_events, a_pending, b_events, total_pending, error_pending, bad, get(&valid_replies), get(&old_releases), get(&local_releases) });
 }

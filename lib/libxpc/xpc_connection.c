@@ -66,9 +66,9 @@ static xpc_object_t xpc_connection_drop_error(struct xpc_connection *conn);
 static void xpc_connection_set_credentials(struct xpc_connection *conn,
     audit_token_t *tok);
 static void xpc_connection_remote_dead(void *context);
-static void xpc_connection_remote_proc_dead(void *context);
-static void xpc_connection_arm_proc_source(struct xpc_connection *conn);
-static void xpc_connection_retire_proc_source(struct xpc_connection *conn);
+static void xpc_connection_arm_peer_source(struct xpc_connection *conn,
+    mach_port_t port);
+static void xpc_connection_retire_peer_source(struct xpc_connection *conn);
 static bool xpc_connection_cancel_sources(struct xpc_connection *conn);
 static void xpc_connection_dispatch_event(struct xpc_connection *conn,
     xpc_object_t event);
@@ -782,7 +782,8 @@ xpc_send(xpc_connection_t xconn, xpc_object_t message, uint64_t id,
 		sonce = atomic_readandclear_32(&xo->xo_reply_once);
 		if (sonce == MACH_PORT_NULL)
 			return (false);
-		if (xpc_pipe_send_reply(message, sonce, id, &kept) == 0)
+		if (xpc_pipe_send_reply(message, sonce, conn->xc_local_port, id,
+		    &kept) == 0)
 			return (true);
 		if (kept)
 			(void)mach_port_deallocate(mach_task_self(), sonce);
@@ -1001,8 +1002,16 @@ xpc_connection_reply_event(void *context)
 		error = xpc_connection_drop_error(conn);
 	}
 	if (xpc_connection_claim(conn, call)) {
+		/* Keep the message's right while the reply handler can run. */
+		if (result != NULL)
+			xpc_retain(result);
 		call->xp_response = error != NULL ? xpc_retain(error) : result;
 		xpc_connection_dispatch_pending(conn, call);
+		/* Queue the reply before reporting a dead header port. */
+		if (result != NULL) {
+			xpc_connection_arm_peer_source(conn, remote);
+			xpc_release(result);
+		}
 	} else if (result != NULL)
 		xpc_release(result);
 	dispatch_source_cancel(call->xp_reply_source);
@@ -1180,13 +1189,15 @@ static void
 xpc_connection_drop_rights(void *context)
 {
 	struct xpc_connection *conn;
-	mach_port_t local, remote;
+	mach_port_t local, remote, peer;
 	bool send;
 
 	conn = context;
 	local = remote = MACH_PORT_NULL;
 	send = false;
 	pthread_mutex_lock(&conn->xc_remote_lock);
+	peer = conn->xc_peer_port;
+	conn->xc_peer_port = MACH_PORT_NULL;
 	if (conn->xc_owns_remote_port) {
 		remote = conn->xc_remote_port;
 		conn->xc_remote_port = MACH_PORT_NULL;
@@ -1200,6 +1211,8 @@ xpc_connection_drop_rights(void *context)
 		conn->xc_owns_local_send = false;
 	}
 	pthread_mutex_unlock(&conn->xc_remote_lock);
+	if (MACH_PORT_VALID(peer))
+		(void)mach_port_deallocate(mach_task_self(), peer);
 	if (remote != MACH_PORT_NULL) {
 #ifdef XPC_CONSUMER_TESTING
 		op500_port_release(conn, remote, 1);
@@ -1289,9 +1302,9 @@ xpc_connection_cancel_sources(struct xpc_connection *conn)
 		sources[count++] = conn->xc_send_source;
 		conn->xc_send_source = NULL;
 	}
-	if (conn->xc_proc_source != NULL) {
-		sources[count++] = conn->xc_proc_source;
-		conn->xc_proc_source = NULL;
+	if (conn->xc_peer_source != NULL) {
+		sources[count++] = conn->xc_peer_source;
+		conn->xc_peer_source = NULL;
 	}
 	pthread_mutex_unlock(&conn->xc_remote_lock);
 	if (count == 0)
@@ -1345,6 +1358,8 @@ xpc_connection_destroy(struct xpc_connection *conn)
 		(void)mach_port_deallocate(mach_task_self(), conn->xc_remote_port);
 		conn->xc_remote_port = MACH_PORT_NULL;
 	}
+	if (MACH_PORT_VALID(conn->xc_peer_port))
+		(void)mach_port_deallocate(mach_task_self(), conn->xc_peer_port);
 	if (conn->xc_owns_local_port && conn->xc_local_port != MACH_PORT_NULL) {
 #ifdef XPC_CONSUMER_TESTING
 		op500_port_release(conn, conn->xc_local_port, 2);
@@ -1474,7 +1489,7 @@ xpc_connection_reconnect(struct xpc_connection *conn)
 	}
 	old_source = conn->xc_send_source;
 	old_port = conn->xc_remote_port;
-	xpc_connection_retire_proc_source(conn);
+	xpc_connection_retire_peer_source(conn);
 	conn->xc_remote_pid = 0;
 	conn->xc_remote_port = replacement;
 	conn->xc_send_source = replacement_source;
@@ -1503,58 +1518,74 @@ xpc_connection_reconnect(struct xpc_connection *conn)
 }
 
 static void
-xpc_connection_remote_proc_dead(void *context)
+xpc_connection_retire_peer_source(struct xpc_connection *conn)
 {
+	dispatch_source_t source;
+	mach_port_t port;
 
-	xpc_connection_interrupt(context);
-}
-
-static void
-xpc_connection_retire_proc_source(struct xpc_connection *conn)
-{
-	dispatch_source_t source = conn->xc_proc_source;
-
-	/* Caller holds xc_remote_lock; the cancel reference fences retirement. */
-	conn->xc_proc_source = NULL;
-	conn->xc_proc_pid = 0;
+	/* Caller holds xc_remote_lock. Keep the name until dispatch detaches. */
+	source = conn->xc_peer_source;
+	port = conn->xc_peer_port;
+	conn->xc_peer_source = NULL;
+	conn->xc_peer_port = MACH_PORT_NULL;
 	if (source == NULL)
 		return;
 	xpc_retain(conn);
-	dispatch_source_set_cancel_handler(source, ^{ xpc_release(conn); });
+	dispatch_source_set_cancel_handler(source, ^{
+		(void)mach_port_deallocate(mach_task_self(), port);
+		xpc_release(conn);
+	});
 	dispatch_source_cancel(source);
 	dispatch_release(source);
 }
 
 static void
-xpc_connection_arm_proc_source(struct xpc_connection *conn)
+xpc_connection_arm_peer_source(struct xpc_connection *conn, mach_port_t port)
 {
 	dispatch_source_t source;
-	pid_t pid = conn->xc_remote_pid;
+	mach_port_type_t type;
 
-	/* Credentials and source publication share xc_remote_lock. */
-	if (atomic_load_acq_int(&conn->xc_cancelled) || conn->xc_sources_cancelled)
+	if (port == MACH_PORT_NULL || conn->xc_listener || conn->xc_parent != NULL)
 		return;
-	if (conn->xc_proc_source != NULL && conn->xc_proc_pid == pid)
-		return;
-	xpc_connection_retire_proc_source(conn);
-	if (pid <= 0 || pid == getpid())
-		return;
-
-	source = dispatch_source_create(DISPATCH_SOURCE_TYPE_PROC, pid,
-	    DISPATCH_PROC_EXIT, conn->xc_recv_queue);
-	if (source == NULL)
-		return;
-	conn->xc_proc_source = source;
-	conn->xc_proc_pid = pid;
+	pthread_mutex_lock(&conn->xc_remote_lock);
+	if (conn->xc_peer_port != MACH_PORT_NULL ||
+	    atomic_load_acq_int(&conn->xc_cancelled) ||
+	    atomic_load_acq_int(&conn->xc_interrupted) ||
+	    conn->xc_sources_cancelled)
+		goto out;
+	if (port == MACH_PORT_DEAD) {
+		/* Copyout can report death without installing a name. */
+		if (conn->xc_remote_pid != getpid()) {
+			conn->xc_peer_port = port;
+			xpc_connection_interrupt(conn);
+		}
+		goto out;
+	}
+	if (mach_port_type(mach_task_self(), port, &type) != KERN_SUCCESS ||
+	    (type & MACH_PORT_TYPE_RECEIVE) != 0 ||
+	    (type & (MACH_PORT_TYPE_SEND | MACH_PORT_TYPE_DEAD_NAME)) == 0 ||
+	    !xpc_port_add_ref(port))
+		goto out;
+	/* A dead name at registration also produces DISPATCH_MACH_SEND_DEAD. */
+	source = dispatch_source_create(DISPATCH_SOURCE_TYPE_MACH_SEND, port,
+	    DISPATCH_MACH_SEND_DEAD, conn->xc_recv_queue);
+	if (source == NULL) {
+		(void)mach_port_deallocate(mach_task_self(), port);
+		goto out;
+	}
+	conn->xc_peer_source = source;
+	conn->xc_peer_port = port;
 	dispatch_set_context(source, conn);
 	dispatch_source_set_event_handler(source, ^{
 		pthread_mutex_lock(&conn->xc_remote_lock);
-		if (conn->xc_proc_source == source && conn->xc_proc_pid == pid &&
+		if (conn->xc_peer_source == source && conn->xc_peer_port == port &&
 		    !atomic_load_acq_int(&conn->xc_cancelled))
-			xpc_connection_remote_proc_dead(conn);
+			xpc_connection_interrupt(conn);
 		pthread_mutex_unlock(&conn->xc_remote_lock);
 	});
 	dispatch_resume(source);
+out:
+	pthread_mutex_unlock(&conn->xc_remote_lock);
 }
 
 static void
@@ -1576,7 +1607,6 @@ xpc_connection_set_credentials(struct xpc_connection *conn, audit_token_t *tok)
 	conn->xc_remote_guid = gid;
 	conn->xc_remote_pid = pid;
 	conn->xc_remote_asid = asid;
-	xpc_connection_arm_proc_source(conn);
 	pthread_mutex_unlock(&conn->xc_remote_lock);
 }
 
@@ -1686,6 +1716,7 @@ xpc_connection_receive_one(struct xpc_connection *conn)
 		 * event, whatever its ID.
 		 */
 		xpc_connection_dispatch_event(conn, result);
+		xpc_connection_arm_peer_source(conn, remote);
 		xpc_release(result);
 	}
 	return (true);

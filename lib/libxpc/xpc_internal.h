@@ -160,10 +160,11 @@ struct xpc_connection {
 	dispatch_queue_t	xc_recv_queue;
 	dispatch_queue_t	xc_target_queue;
 	dispatch_source_t	xc_send_source;
+	dispatch_source_t	xc_peer_source;
+	mach_port_t		xc_peer_port;	/* watch's uref, or MACH_PORT_DEAD */
 	pthread_mutex_t		xc_remote_lock;
 	pthread_mutex_t		xc_pending_lock;
 	pthread_mutex_t		xc_lock;	/* handler and peer list */
-	dispatch_source_t	xc_proc_source;
 	volatile u_int		xc_suspend_count;
 	int			xc_transaction_count;
 	int 			xc_flags;
@@ -186,7 +187,6 @@ struct xpc_connection {
 	uid_t			xc_remote_euid;
 	gid_t			xc_remote_guid;
 	pid_t			xc_remote_pid;
-	pid_t			xc_proc_pid;
 	au_asid_t		xc_remote_asid;
 	TAILQ_HEAD(, xpc_pending_call) xc_pending;
 	TAILQ_HEAD(, xpc_connection) xc_peers;
@@ -263,7 +263,7 @@ __private_extern__ int xpc_pipe_send(xpc_object_t obj, mach_port_t dst,
 __private_extern__ int xpc_pipe_send_request(xpc_object_t obj, mach_port_t dst,
     mach_port_t local, uint64_t id, mach_port_t reply);
 __private_extern__ int xpc_pipe_send_reply(xpc_object_t obj, mach_port_t sonce,
-    uint64_t id, bool *kept);
+    mach_port_t local, uint64_t id, bool *kept);
 __private_extern__ int xpc_pipe_receive(mach_port_t local, mach_port_t *remote,
     xpc_object_t *result, uint64_t *id);
 

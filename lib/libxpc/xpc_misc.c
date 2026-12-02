@@ -887,12 +887,12 @@ xpc_pipe_send_request(xpc_object_t xobj, mach_port_t dst, mach_port_t local,
  * destroyed the right and told the requester (xpc_send_kept).
  */
 __private_extern__ int
-xpc_pipe_send_reply(xpc_object_t xobj, mach_port_t sonce, uint64_t id,
-    bool *kept)
+xpc_pipe_send_reply(xpc_object_t xobj, mach_port_t sonce, mach_port_t local,
+    uint64_t id, bool *kept)
 {
 
 	return (xpc_pipe_send_msg(xobj, sonce, MACH_MSG_TYPE_MOVE_SEND_ONCE,
-	    MACH_PORT_NULL, id, MACH_PORT_NULL, kept));
+	    local, id, MACH_PORT_NULL, kept));
 }
 
 #define LOG(...)	\

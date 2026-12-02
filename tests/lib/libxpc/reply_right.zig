@@ -51,6 +51,8 @@ extern fn xpc_connection_resume(O) void;
 extern fn xpc_connection_cancel(O) void;
 extern fn xpc_connection_send_message(O, O) void;
 extern fn xpc_connection_send_message_with_reply(O, O, O, ?*anyopaque) void;
+extern fn xpc_connection_send_barrier(O, *const anyopaque) void;
+extern fn xpc_connection_get_pid(O) c.pid_t;
 extern fn xpc_dictionary_create(O, O, usize) O;
 extern fn xpc_dictionary_create_reply(O) O;
 extern fn xpc_dictionary_set_uint64(O, [*:0]const u8, u64) void;
@@ -59,6 +61,7 @@ extern fn xpc_get_type(O) ?*const anyopaque;
 extern fn xpc_retain(O) O;
 extern fn xpc_release(O) void;
 extern fn dispatch_queue_create([*:0]const u8, O) O;
+extern fn dispatch_release(O) void;
 extern const _xpc_error_connection_invalid: u8;
 extern const _xpc_error_connection_interrupted: u8;
 extern const _xpc_type_connection: u8;
@@ -1079,14 +1082,151 @@ fn replyAfterCancel(_: [*c]const c.atf_tc_t) callconv(.c) void {
     conclude(case);
 }
 
+// launchd keeps the declared service port across job exit. Use one serial
+// target for both callbacks so the order observed is the application order.
+const service_program = "/usr/tests/lib/libxpc/reply_right_test";
+var job_path = [_:0]u8{0} ** 96;
+var job_name: [96:0]u8 = undefined;
+var job_events: Events = undefined;
+
+fn launchctl(action: [*:0]const u8, system: bool) c_int {
+    const binary = "/bin/launchctl";
+    const pid = c.fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        const args = [_:null]?[*:0]const u8{ binary, action, if (system) "system" else &job_path, if (system) &job_path else null };
+        _ = c.execv(binary, @ptrCast(&args));
+        c._exit(127);
+    }
+    var status: c_int = 0;
+    if (c.waitpid(pid, &status, 0) != pid) return -1;
+    return status;
+}
+fn removeJob() callconv(.c) void {
+    if (job_path[0] == 0) return;
+    _ = launchctl("unload", false);
+    _ = c.unlink(&job_path);
+    job_path[0] = 0;
+}
+fn startJob() void {
+    _ = c.snprintf(&job_name, job_name.len, "org.rmxos.op922.declared.%d", c.getpid());
+    _ = c.snprintf(&job_path, job_path.len, "/tmp/%s.plist", &job_name);
+    need(c.atexit(&removeJob) == 0, "register job cleanup");
+    const file = c.fopen(&job_path, "wx") orelse c.atf_tc_fail("create job plist");
+    // The launchd child uses the same library selection as the test process.
+    const base = c.getenv("LD_LIBRARY_PATH");
+    need(c.fprintf(
+        file,
+        "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict>" ++
+            "<key>Label</key><string>%s</string>" ++
+            "<key>LimitLoadToSessionType</key><array><string>System</string></array>" ++
+            "<key>MachServices</key><dict><key>%s</key><true/></dict>" ++
+            "<key>ProgramArguments</key><array><string>%s</string><string>--declared-service</string><string>%s</string></array>" ++
+            "<key>EnvironmentVariables</key><dict><key>LD_LIBRARY_PATH</key><string>%s</string></dict>" ++
+            "</dict></plist>\n",
+        &job_name,
+        &job_name,
+        service_program,
+        &job_name,
+        if (base == null) @as([*:0]const u8, "/usr/lib") else base,
+    ) > 0 and c.fclose(file) == 0, "write job plist");
+    need(launchctl("bootstrap", true) == 0, "load declared Mach service");
+}
+const BarrierBlock = extern struct {
+    isa: *anyopaque,
+    flags: c_int = 0,
+    reserved: c_int = 0,
+    invoke: *const fn (*const BarrierBlock) callconv(.c) void,
+    descriptor: *const Descriptor,
+};
+const barrier_descriptor = Descriptor{ .reserved = 0, .size = @sizeOf(BarrierBlock) };
+fn sent(_: *const BarrierBlock) callconv(.c) void {}
+fn declaredRequest(_: ?*anyopaque, peer: O, request: O) callconv(.c) void {
+    if (xpc_get_type(request) != @as(?*const anyopaque, @ptrCast(&_xpc_type_dictionary))) return;
+    if (xpc_dictionary_get_uint64(request, "exit") == 1) c._exit(0);
+    const reply = xpc_dictionary_create_reply(request) orelse c._exit(91);
+    xpc_dictionary_set_uint64(reply, "value", 42);
+    xpc_connection_send_message(peer, reply);
+    xpc_release(reply);
+    if (xpc_dictionary_get_uint64(request, "replyThenExit") == 1) {
+        const barrier = BarrierBlock{ .isa = @ptrCast(&_NSConcreteStackBlock), .invoke = &sent, .descriptor = &barrier_descriptor };
+        xpc_connection_send_barrier(peer, &barrier);
+        c._exit(0);
+    }
+}
+fn declaredPeer(_: ?*anyopaque, _: O, peer: O) callconv(.c) void {
+    if (eventCode(peer) != PEER) return;
+    setHandler(peer, &declaredRequest, null, null);
+    xpc_connection_resume(peer);
+}
+fn declaredServer(name: [*:0]const u8) noreturn {
+    const queue = dispatch_queue_create("op922.declared.server", null);
+    const listener = xpc_connection_create_mach_service(name, queue, LISTENER) orelse c._exit(92);
+    setHandler(listener, &declaredPeer, null, null);
+    xpc_connection_resume(listener);
+    while (true) _ = c.pause();
+}
+fn declareCall(conn: O, key: [*:0]const u8, wants_reply: bool) void {
+    const request = xpc_dictionary_create(null, null, 0);
+    need(request != null, "create declared service request");
+    xpc_dictionary_set_uint64(request, key, 1);
+    if (wants_reply) {
+        const callback = block(&recordInto, &job_events, null, null);
+        xpc_connection_send_message_with_reply(conn, request, null, callback);
+        _Block_release(callback);
+    } else xpc_connection_send_message(conn, request);
+    xpc_release(request);
+}
+fn expectJobEvent(case: [*:0]const u8, label: [*:0]const u8, index: usize, expected: u64) void {
+    fact(case, label, expected, if (waitMs(&job_events.sem, LIMIT_MS)) job_events.log[index] else NONE);
+}
+fn declaredCase(case: [*:0]const u8, immediate_exit: bool) void {
+    library(case);
+    startJob();
+    job_events.init();
+    const queue = dispatch_queue_create("op922.declared.client", null);
+    const conn = xpc_connection_create_mach_service(&job_name, queue, 0);
+    need(conn != null, "declared service client");
+    const end = newEnd("declared_client");
+    setHandler(conn, &recordInto, &job_events, end);
+    xpc_connection_resume(conn);
+
+    declareCall(conn, if (immediate_exit) "replyThenExit" else "request", true);
+    expectJobEvent(case, "first_reply", 0, 42);
+    const first_pid = xpc_connection_get_pid(conn);
+    fact(case, "server_pid_distinct", 1, @intFromBool(first_pid > 0 and first_pid != c.getpid()));
+    if (!immediate_exit) declareCall(conn, "exit", false);
+    expectJobEvent(case, "interrupted", 1, INTERRUPTED);
+    if (!immediate_exit) {
+        declareCall(conn, "request", true);
+        expectJobEvent(case, "reconnected_reply", 2, 42);
+        const next_pid = xpc_connection_get_pid(conn);
+        fact(case, "pid_changed", 1, @intFromBool(next_pid > 0 and next_pid != first_pid and next_pid != c.getpid()));
+    }
+    fact(case, "quiet_for_one_second", 1, @intFromBool(!waitMs(&job_events.sem, 1000)));
+    fact(case, "event_count", if (immediate_exit) 2 else 3, job_events.count());
+    xpc_connection_cancel(conn);
+    xpc_release(conn);
+    dispatch_release(queue);
+    finalEvents(case);
+    removeJob();
+    conclude(case);
+}
+fn declaredServiceExit(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    declaredCase("declaredServiceExit", false);
+}
+fn replyThenExit(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    declaredCase("replyThenExit", true);
+}
+
 extern fn atf_tp_main(c_int, [*c][*c]u8, *const fn ([*c]c.atf_tp_t) callconv(.c) c.atf_error_t) c_int;
 fn head(t: [*c]c.atf_tc_t) callconv(.c) void {
     _ = c.atf_tc_set_md_var(t, "timeout", "%s", "25");
 }
-var cases: [5]c.atf_tc_t = undefined;
+var cases: [7]c.atf_tc_t = undefined;
 fn add(tp: [*c]c.atf_tp_t) callconv(.c) c.atf_error_t {
-    const ids = [_][*:0]const u8{ "unrepliedRequestInterrupted_released", "unrepliedRequestInterrupted_exit", "unexpectedDescriptorReleased", "replyPortsReleased", "replyAfterCancel" };
-    const bodies = [_]*const fn ([*c]const c.atf_tc_t) callconv(.c) void{ &unrepliedReleased, &unrepliedExit, &unexpectedDescriptorReleased, &replyPortsReleased, &replyAfterCancel };
+    const ids = [_][*:0]const u8{ "unrepliedRequestInterrupted_released", "unrepliedRequestInterrupted_exit", "unexpectedDescriptorReleased", "replyPortsReleased", "replyAfterCancel", "declaredServiceExit", "replyThenExit" };
+    const bodies = [_]*const fn ([*c]const c.atf_tc_t) callconv(.c) void{ &unrepliedReleased, &unrepliedExit, &unexpectedDescriptorReleased, &replyPortsReleased, &replyAfterCancel, &declaredServiceExit, &replyThenExit };
     for (&cases, ids, bodies) |*tc, id, body| {
         var err = c.atf_tc_init(tc, id, &head, body, null, c.atf_tp_get_config(tp));
         if (c.atf_is_error(err)) return err;
@@ -1096,5 +1236,7 @@ fn add(tp: [*c]c.atf_tp_t) callconv(.c) c.atf_error_t {
     return c.atf_no_error();
 }
 pub export fn main(argc: c_int, argv: [*c][*c]u8) c_int {
+    if (argc == 3 and std.mem.eql(u8, std.mem.span(@as([*:0]const u8, @ptrCast(argv[1]))), "--declared-service"))
+        declaredServer(@ptrCast(argv[2]));
     return atf_tp_main(argc, argv, &add);
 }

@@ -10,7 +10,7 @@ void *op500_recv_queue(struct xpc_connection *c) { return c->xc_recv_queue; }
 int op500_pipe_send(xpc_object_t o,unsigned dst,unsigned local,uint64_t id) { return xpc_pipe_send(o,dst,local,id); }
 unsigned op502_interrupted(struct xpc_connection *c) { return c->xc_interrupted; }
 void op502_peer(struct xpc_connection *c) { c->xc_parent=c; }
-int op507_proc_pid(struct xpc_connection *c) { int p; pthread_mutex_lock(&c->xc_remote_lock); p=c->xc_proc_pid; pthread_mutex_unlock(&c->xc_remote_lock); return p; }
+unsigned op922_peer_port(struct xpc_connection *c) { mach_port_t p; pthread_mutex_lock(&c->xc_remote_lock); p=c->xc_peer_port; pthread_mutex_unlock(&c->xc_remote_lock); return p; }
 int op507_remote_pid(struct xpc_connection *c) { int p; pthread_mutex_lock(&c->xc_remote_lock); p=c->xc_remote_pid; pthread_mutex_unlock(&c->xc_remote_lock); return p; }
 /* xpc_connection_create(NULL) makes a listener; xpc_receive.zig projects its own remote into an ordinary one. */
 void op751_ordinary(struct xpc_connection *c) { c->xc_listener=false; }
@@ -19,4 +19,5 @@ void op751_ordinary(struct xpc_connection *c) { c->xc_listener=false; }
  * Its replies carry no endpoint, so no descriptor can fail at the kernel's
  * body stage: nonzero leaves the right with the caller (op-813).
  */
-int op757_pipe_reply(xpc_object_t o,unsigned sonce,uint64_t id) { bool kept; return xpc_pipe_send_reply(o,sonce,id,&kept); }
+int op757_pipe_reply(xpc_object_t o,unsigned sonce,uint64_t id) { bool kept; return xpc_pipe_send_reply(o,sonce,MACH_PORT_NULL,id,&kept); }
+int op922_pipe_reply(xpc_object_t o,unsigned sonce,unsigned local,uint64_t id) { bool kept; return xpc_pipe_send_reply(o,sonce,local,id,&kept); }
