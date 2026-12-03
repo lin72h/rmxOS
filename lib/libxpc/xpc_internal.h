@@ -165,12 +165,13 @@ struct xpc_connection {
 	dispatch_queue_t	xc_send_queue;
 	dispatch_queue_t	xc_recv_queue;
 	dispatch_queue_t	xc_target_queue;
+	dispatch_group_t	xc_reply_group;	/* used on xc_recv_queue */
 	dispatch_source_t	xc_send_source;
 	dispatch_source_t	xc_peer_source;
 	mach_port_t		xc_peer_port;	/* watch's uref, or MACH_PORT_DEAD */
 	pthread_mutex_t		xc_remote_lock;
 	pthread_mutex_t		xc_pending_lock;
-	pthread_mutex_t		xc_lock;	/* handler and peer list */
+	pthread_mutex_t		xc_lock;	/* handler, target queue and peer list */
 	volatile u_int		xc_suspend_count;
 	int			xc_transaction_count;
 	int 			xc_flags;

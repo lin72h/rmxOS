@@ -71,12 +71,12 @@ static void xpc_connection_arm_peer_source(struct xpc_connection *conn,
 static void xpc_connection_retire_peer_source(struct xpc_connection *conn);
 static bool xpc_connection_cancel_sources(struct xpc_connection *conn);
 static void xpc_connection_dispatch_event(struct xpc_connection *conn,
-    xpc_object_t event);
+    xpc_object_t event, dispatch_group_t replies);
 static void xpc_connection_invoke_event(void *context);
 static void xpc_connection_invoke_pending(void *context);
 static void xpc_connection_dispatch_pending(struct xpc_connection *conn,
-    struct xpc_pending_call *call);
-static void xpc_connection_interrupt(struct xpc_connection *conn);
+    struct xpc_pending_call *call, dispatch_group_t replies);
+static void xpc_connection_interrupt(struct xpc_connection *conn, bool peer);
 static void xpc_connection_arm_send_source(struct xpc_connection *conn);
 static bool xpc_connection_can_reconnect(struct xpc_connection *conn);
 static bool xpc_connection_reconnect(struct xpc_connection *conn);
@@ -376,9 +376,11 @@ xpc_connection_set_target_queue(xpc_connection_t xconn,
 	/* NULL is DISPATCH_TARGET_QUEUE_DEFAULT. */
 	if (targetq != NULL)
 		dispatch_retain(targetq);
+	pthread_mutex_lock(&conn->xc_lock);
 	oldq = conn->xc_target_queue;
 	conn->xc_target_queue = targetq;
 	dispatch_set_target_queue(conn->xc_recv_queue, targetq);
+	pthread_mutex_unlock(&conn->xc_lock);
 	if (oldq != NULL)
 		dispatch_release(oldq);
 }
@@ -546,7 +548,8 @@ xpc_connection_send_message_with_reply(xpc_connection_t xconn,
 		/* Dispatch copies the handler; the completion owns its queue reference. */
 		dispatch_queue_t queue = targetq ? targetq :
 		    xpc_connection_reply_queue(conn);
-		dispatch_retain(queue);
+		if (targetq != NULL)
+			dispatch_retain(queue);
 		dispatch_async(queue, ^{
 			handler(XPC_ERROR_CONNECTION_INVALID);
 			dispatch_release(queue);
@@ -570,7 +573,7 @@ xpc_connection_send_message_with_reply(xpc_connection_t xconn,
 		free(send);
 		dispatch_source_cancel(call->xp_reply_source);
 		call->xp_response = xpc_retain(XPC_ERROR_CONNECTION_INVALID);
-		xpc_connection_dispatch_pending(conn, call);
+		xpc_connection_dispatch_pending(conn, call, NULL);
 		return;
 	}
 	/* The send's reference: the request names the reply port until sent. */
@@ -808,7 +811,7 @@ xpc_send(xpc_connection_t xconn, xpc_object_t message, uint64_t id,
 		if (kr == EPIPE && !xpc_connection_can_reconnect(conn))
 			xpc_connection_cancel(conn);
 		else
-			xpc_connection_interrupt(conn);
+			xpc_connection_interrupt(conn, false);
 		return (false);
 	}
 	return (true);
@@ -838,7 +841,7 @@ xpc_connection_send_work(void *context)
 		if (!sent && xpc_connection_claim(conn, call)) {
 			dispatch_source_cancel(call->xp_reply_source);
 			call->xp_response = xpc_retain(xpc_connection_drop_error(conn));
-			xpc_connection_dispatch_pending(conn, call);
+			xpc_connection_dispatch_pending(conn, call, NULL);
 		}
 		/* No send names the reply port after this. */
 		xpc_pending_release(call);
@@ -978,6 +981,7 @@ xpc_connection_reply_event(void *context)
 {
 	struct xpc_pending_call *call;
 	struct xpc_connection *conn;
+	dispatch_group_t replies;
 	xpc_object_t result, error;
 	mach_port_t remote;
 	uint64_t id;
@@ -1007,16 +1011,14 @@ xpc_connection_reply_event(void *context)
 		if (result != NULL)
 			xpc_retain(result);
 		call->xp_response = error != NULL ? xpc_retain(error) : result;
-		/*
-		 * A reply on the default queue must precede the interruption
-		 * queued below. The receive queue can drain its own work
-		 * before returning to its target queue.
-		 */
+		/* Include successful default-queue replies in the peer fence. */
+		replies = NULL;
 		if (result != NULL && call->xp_queue == NULL) {
-			call->xp_queue = conn->xc_recv_queue;
-			dispatch_retain(call->xp_queue);
+			if (conn->xc_reply_group == NULL)
+				conn->xc_reply_group = dispatch_group_create();
+			replies = conn->xc_reply_group;
 		}
-		xpc_connection_dispatch_pending(conn, call);
+		xpc_connection_dispatch_pending(conn, call, replies);
 		/* Queue the reply before reporting a dead header port. */
 		if (result != NULL) {
 			xpc_connection_arm_peer_source(conn, remote);
@@ -1043,13 +1045,16 @@ xpc_connection_reply_cancelled(void *context)
 /* Called only by the unique owner of a detached pending entry. */
 static void
 xpc_connection_dispatch_pending(struct xpc_connection *conn,
-    struct xpc_pending_call *call)
+    struct xpc_pending_call *call, dispatch_group_t replies)
 {
-	if (call->xp_queue == NULL) {
+	if (call->xp_queue == NULL)
 		call->xp_queue = xpc_connection_reply_queue(conn);
-		dispatch_retain(call->xp_queue);
-	}
-	dispatch_async_f(call->xp_queue, call, xpc_connection_invoke_pending);
+	if (replies != NULL)
+		dispatch_group_async_f(replies, call->xp_queue, call,
+		    xpc_connection_invoke_pending);
+	else
+		dispatch_async_f(call->xp_queue, call,
+		    xpc_connection_invoke_pending);
 }
 
 static void
@@ -1069,7 +1074,7 @@ xpc_connection_complete_pending(struct xpc_connection *conn, xpc_object_t error)
 		/* A reply or notification that comes now finds the call taken. */
 		dispatch_source_cancel(call->xp_reply_source);
 		call->xp_response = xpc_retain(error);
-		xpc_connection_dispatch_pending(conn, call);
+		xpc_connection_dispatch_pending(conn, call, NULL);
 	}
 }
 
@@ -1113,7 +1118,8 @@ xpc_connection_invoke_event(void *context)
 }
 
 static void
-xpc_connection_dispatch_event(struct xpc_connection *conn, xpc_object_t event)
+xpc_connection_dispatch_event(struct xpc_connection *conn, xpc_object_t event,
+    dispatch_group_t replies)
 {
 	struct xpc_event_context *delivery;
 
@@ -1123,15 +1129,12 @@ xpc_connection_dispatch_event(struct xpc_connection *conn, xpc_object_t event)
 		return;
 	delivery->xec_connection = xpc_retain(conn);
 	delivery->xec_event = xpc_retain(event);
-	dispatch_async_f(conn->xc_recv_queue, delivery,
-	    xpc_connection_invoke_event);
-}
-
-static void
-xpc_connection_deliver_event(struct xpc_connection *conn, xpc_object_t error)
-{
-
-	xpc_connection_dispatch_event(conn, error);
+	if (replies != NULL)
+		dispatch_group_notify_f(replies, conn->xc_recv_queue, delivery,
+		    xpc_connection_invoke_event);
+	else
+		dispatch_async_f(conn->xc_recv_queue, delivery,
+		    xpc_connection_invoke_event);
 }
 
 static void
@@ -1139,19 +1142,33 @@ xpc_connection_invalidate(struct xpc_connection *conn, xpc_object_t error)
 {
 
 	xpc_connection_complete_pending(conn, error);
-	xpc_connection_deliver_event(conn, error);
+	xpc_connection_dispatch_event(conn, error, NULL);
 }
 
 static void
-xpc_connection_interrupt(struct xpc_connection *conn)
+xpc_connection_interrupt(struct xpc_connection *conn, bool peer)
 {
+	dispatch_group_t replies;
 
 	if (atomic_load_acq_int(&conn->xc_cancelled))
 		return;
 	if (!atomic_cmpset_int(&conn->xc_interrupted, 0, 1))
 		return;
 
-	xpc_connection_invalidate(conn, XPC_ERROR_CONNECTION_INTERRUPTED);
+	/*
+	 * The peer watch runs on the receive queue, like reply claims.
+	 * Detach the group so a later reply cannot extend this wait.
+	 */
+	replies = NULL;
+	if (peer) {
+		replies = conn->xc_reply_group;
+		conn->xc_reply_group = NULL;
+	}
+	xpc_connection_complete_pending(conn, XPC_ERROR_CONNECTION_INTERRUPTED);
+	xpc_connection_dispatch_event(conn, XPC_ERROR_CONNECTION_INTERRUPTED,
+	    replies);
+	if (replies != NULL)
+		dispatch_release(replies);
 }
 
 static void
@@ -1271,10 +1288,16 @@ xpc_connection_unlist(struct xpc_connection *conn)
 static dispatch_queue_t
 xpc_connection_reply_queue(struct xpc_connection *conn)
 {
+	dispatch_queue_t queue;
 
 	/* DISPATCH_TARGET_QUEUE_DEFAULT when no target queue was set. */
-	return (conn->xc_target_queue != NULL ? conn->xc_target_queue :
-	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0));
+	pthread_mutex_lock(&conn->xc_lock);
+	queue = conn->xc_target_queue;
+	if (queue == NULL)
+		queue = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0);
+	dispatch_retain(queue);
+	pthread_mutex_unlock(&conn->xc_lock);
+	return (queue);
 }
 
 static void
@@ -1387,6 +1410,8 @@ xpc_connection_destroy(struct xpc_connection *conn)
 		dispatch_release(conn->xc_recv_queue);
 		conn->xc_recv_queue = NULL;
 	}
+	if (conn->xc_reply_group != NULL)
+		dispatch_release(conn->xc_reply_group);
 	if (conn->xc_target_queue != NULL) {
 		dispatch_release(conn->xc_target_queue);
 		conn->xc_target_queue = NULL;
@@ -1412,7 +1437,7 @@ xpc_connection_remote_dead(void *context)
 	struct xpc_connection *conn = context;
 
 	if (xpc_connection_can_reconnect(conn))
-		xpc_connection_interrupt(conn);
+		xpc_connection_interrupt(conn, false);
 	else
 		xpc_connection_cancel(conn);
 }
@@ -1443,7 +1468,7 @@ xpc_connection_send_source(struct xpc_connection *conn, mach_port_t port)
 		    conn->xc_remote_port == port && !atomic_load_acq_int(&conn->xc_cancelled);
 		reconnectable = xpc_connection_can_reconnect(conn);
 		if (current && reconnectable)
-			xpc_connection_interrupt(conn);
+			xpc_connection_interrupt(conn, false);
 		pthread_mutex_unlock(&conn->xc_remote_lock);
 		/* Cancellation takes this lock itself. Peers are never replaced. */
 		if (current && !reconnectable)
@@ -1567,7 +1592,7 @@ xpc_connection_arm_peer_source(struct xpc_connection *conn, mach_port_t port)
 		/* Copyout can report death without installing a name. */
 		if (conn->xc_remote_pid != getpid()) {
 			conn->xc_peer_port = port;
-			xpc_connection_interrupt(conn);
+			xpc_connection_interrupt(conn, true);
 		}
 		goto out;
 	}
@@ -1590,7 +1615,7 @@ xpc_connection_arm_peer_source(struct xpc_connection *conn, mach_port_t port)
 		pthread_mutex_lock(&conn->xc_remote_lock);
 		if (conn->xc_peer_source == source && conn->xc_peer_port == port &&
 		    !atomic_load_acq_int(&conn->xc_cancelled))
-			xpc_connection_interrupt(conn);
+			xpc_connection_interrupt(conn, true);
 		pthread_mutex_unlock(&conn->xc_remote_lock);
 	});
 	dispatch_resume(source);
@@ -1662,7 +1687,8 @@ xpc_connection_receive_one(struct xpc_connection *conn)
 		TAILQ_FOREACH(peer, &conn->xc_peers, xc_link) {
 			if (remote == peer->xc_remote_port) {
 				if (!atomic_load_acq_int(&peer->xc_cancelled))
-					xpc_connection_dispatch_event(peer, result);
+					xpc_connection_dispatch_event(peer, result,
+					    NULL);
 				pthread_mutex_unlock(&conn->xc_lock);
 				xpc_release(result);
 				return (true);
@@ -1712,7 +1738,7 @@ xpc_connection_receive_one(struct xpc_connection *conn)
 
 		/* The peer's receive queue holds the message until it is activated. */
 		if (!atomic_load_acq_int(&peer->xc_cancelled))
-			xpc_connection_dispatch_event(peer, result);
+			xpc_connection_dispatch_event(peer, result, NULL);
 		xpc_release(result);
 		/* The listener's reference. */
 		xpc_release(peer);
@@ -1725,7 +1751,7 @@ xpc_connection_receive_one(struct xpc_connection *conn)
 		 * Replies come to their calls' reply ports; a message here is an
 		 * event, whatever its ID.
 		 */
-		xpc_connection_dispatch_event(conn, result);
+		xpc_connection_dispatch_event(conn, result, NULL);
 		xpc_connection_arm_peer_source(conn, remote);
 		xpc_release(result);
 	}
