@@ -61,6 +61,7 @@ extern fn xpc_get_type(O) ?*const anyopaque;
 extern fn xpc_retain(O) O;
 extern fn xpc_release(O) void;
 extern fn dispatch_queue_create([*:0]const u8, O) O;
+extern fn dispatch_get_current_queue() O;
 extern fn dispatch_release(O) void;
 extern const _xpc_error_connection_invalid: u8;
 extern const _xpc_error_connection_interrupted: u8;
@@ -1145,6 +1146,10 @@ fn sent(_: *const BarrierBlock) callconv(.c) void {}
 fn declaredRequest(_: ?*anyopaque, peer: O, request: O) callconv(.c) void {
     if (xpc_get_type(request) != @as(?*const anyopaque, @ptrCast(&_xpc_type_dictionary))) return;
     if (xpc_dictionary_get_uint64(request, "exit") == 1) c._exit(0);
+    if (xpc_dictionary_get_uint64(request, "eventReady") == 1) {
+        sendValue(peer, 43);
+        return;
+    }
     const reply = xpc_dictionary_create_reply(request) orelse c._exit(91);
     xpc_dictionary_set_uint64(reply, "value", 42);
     xpc_connection_send_message(peer, reply);
@@ -1220,6 +1225,76 @@ fn replyThenExit(_: [*c]const c.atf_tc_t) callconv(.c) void {
     declaredCase("replyThenExit", true);
 }
 
+const QueueReply = struct {
+    queue: O,
+    done: c.sem_t = undefined,
+    event: c.sem_t = undefined,
+    code: u64 = NONE,
+    current: bool = false,
+    received_event: bool = false,
+};
+var queue_reply: QueueReply = undefined;
+
+fn queueReplyEvent(ctx: ?*anyopaque, _: O, event: O) callconv(.c) void {
+    const reply: *QueueReply = @ptrCast(@alignCast(ctx.?));
+    if (eventCode(event) == 43) _ = c.sem_post(&reply.event);
+}
+
+fn queueReplyHandler(ctx: ?*anyopaque, conn: O, event: O) callconv(.c) void {
+    const reply: *QueueReply = @ptrCast(@alignCast(ctx.?));
+    reply.code = eventCode(event);
+    reply.current = dispatch_get_current_queue() == reply.queue;
+    if (reply.queue == null and reply.code == 42) {
+        // Let the server send its next event now that the reply handler is
+        // running. An event received before the reply could mask the defect.
+        declareCall(conn, "eventReady", false);
+        reply.received_event = waitMs(&reply.event, LIMIT_MS);
+    }
+    xpc_release(conn);
+    _ = c.sem_post(&reply.done);
+}
+
+fn replyQueueCase(case: [*:0]const u8, queue: O) void {
+    library(case);
+    startJob();
+    const reply = &queue_reply;
+    reply.* = .{ .queue = queue };
+    need(c.sem_init(&reply.done, 0, 0) == 0, "reply completion semaphore");
+    need(c.sem_init(&reply.event, 0, 0) == 0, "connection event semaphore");
+    const conn = xpc_connection_create_mach_service(&job_name, queue, 0);
+    need(conn != null, "declared service client");
+    setHandler(conn, &queueReplyEvent, reply, newEnd("declared_client"));
+    xpc_connection_resume(conn);
+
+    const request = message(1);
+    const callback = block(&queueReplyHandler, reply, xpc_retain(conn), null);
+    xpc_connection_send_message_with_reply(conn, request, null, callback);
+    _Block_release(callback);
+    xpc_release(request);
+    const done = waitMs(&reply.done, 2 * LIMIT_MS);
+    fact(case, "reply", 42, if (done) reply.code else NONE);
+    if (queue != null)
+        fact(case, "current_queue_is_target", 1, @intFromBool(done and reply.current))
+    else
+        fact(case, "event_during_reply", 1, @intFromBool(done and reply.received_event));
+    xpc_connection_cancel(conn);
+    xpc_release(conn);
+    finalEvents(case);
+    removeJob();
+    conclude(case);
+}
+
+fn replyQueueIsCurrent(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    const queue = dispatch_queue_create("op931.reply.client", null);
+    need(queue != null, "serial reply target");
+    defer dispatch_release(queue);
+    replyQueueCase("replyQueueIsCurrent", queue);
+}
+
+fn defaultReplyDoesNotHoldTheConnection(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    replyQueueCase("defaultReplyDoesNotHoldTheConnection", null);
+}
+
 extern fn atf_tp_main(c_int, [*c][*c]u8, *const fn ([*c]c.atf_tp_t) callconv(.c) c.atf_error_t) c_int;
 fn head(t: [*c]c.atf_tc_t) callconv(.c) void {
     _ = c.atf_tc_set_md_var(t, "timeout", "%s", "25");
@@ -1228,12 +1303,12 @@ fn declaredHead(t: [*c]c.atf_tc_t) callconv(.c) void {
     head(t);
     _ = c.atf_tc_set_md_var(t, "require.user", "%s", "root");
 }
-var cases: [7]c.atf_tc_t = undefined;
+var cases: [9]c.atf_tc_t = undefined;
 fn add(tp: [*c]c.atf_tp_t) callconv(.c) c.atf_error_t {
-    const ids = [_][*:0]const u8{ "unrepliedRequestInterrupted_released", "unrepliedRequestInterrupted_exit", "unexpectedDescriptorReleased", "replyPortsReleased", "replyAfterCancel", "declaredServiceExit", "replyThenExit" };
-    const bodies = [_]*const fn ([*c]const c.atf_tc_t) callconv(.c) void{ &unrepliedReleased, &unrepliedExit, &unexpectedDescriptorReleased, &replyPortsReleased, &replyAfterCancel, &declaredServiceExit, &replyThenExit };
-    for (&cases, ids, bodies) |*tc, id, body| {
-        const metadata = if (body == &declaredServiceExit or body == &replyThenExit) &declaredHead else &head;
+    const ids = [_][*:0]const u8{ "unrepliedRequestInterrupted_released", "unrepliedRequestInterrupted_exit", "unexpectedDescriptorReleased", "replyPortsReleased", "replyAfterCancel", "declaredServiceExit", "replyThenExit", "replyQueueIsCurrent", "defaultReplyDoesNotHoldTheConnection" };
+    const bodies = [_]*const fn ([*c]const c.atf_tc_t) callconv(.c) void{ &unrepliedReleased, &unrepliedExit, &unexpectedDescriptorReleased, &replyPortsReleased, &replyAfterCancel, &declaredServiceExit, &replyThenExit, &replyQueueIsCurrent, &defaultReplyDoesNotHoldTheConnection };
+    for (&cases, ids, bodies, 0..) |*tc, id, body, i| {
+        const metadata = if (i < 5) &head else &declaredHead;
         var err = c.atf_tc_init(tc, id, metadata, body, null, c.atf_tp_get_config(tp));
         if (c.atf_is_error(err)) return err;
         err = c.atf_tp_add_tc(tp, tc);
