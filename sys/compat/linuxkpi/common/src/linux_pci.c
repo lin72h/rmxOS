@@ -439,7 +439,8 @@ lkpi_pci_dev_release(struct device *dev)
 	lkpi_pci_dev_release_common_bus(pdev);
 
 	LKPI_PCI_LOCK();
-	list_del(&pdev->links);
+	if (!list_empty(&pdev->links))
+		list_del_init(&pdev->links);
 	LKPI_PCI_UNLOCK();
 
 	linux_pdev_dma_uninit(pdev);
@@ -456,6 +457,31 @@ lkpi_pci_dev_release(struct device *dev)
 	 * See comment in linux_pci_detach_device().
 	 */
 	pdev->dev.release = NULL;
+}
+
+/*
+ * Release of the pci_dev of a newbus device attached by lkpi_pci_attach().
+ * That pci_dev is the softc of the newbus device. A driver may hand out
+ * references to its struct device that outlive the driver itself: a
+ * drm_device keeps one on its parent until its last file is closed, and a
+ * file may be closed after the device was detached (devctl detach). The
+ * struct device must then stay valid until the last put_device(), as it
+ * would on Linux, where unbinding a driver does not free the device. The
+ * softc is therefore claimed at attach (device_claim_softc()), taken away
+ * from the newbus device at detach (device_set_softc(dev, NULL)), and
+ * freed here, once nobody references the struct device any more.
+ * The pci_dev keeps its DMA state until then too: closing such a file may
+ * still unmap buffers of the device (dma_unmap_sg() from the release of a
+ * GEM object), as Linux allows until the device is released.
+ */
+static void
+lkpi_pci_dev_release_softc(struct device *dev)
+{
+	struct pci_dev *pdev;
+
+	pdev = to_pci_dev(dev);
+	lkpi_pci_dev_release(dev);
+	device_free_softc(pdev);
 }
 
 /*
@@ -847,6 +873,7 @@ out_err:
 int
 linux_pci_detach_device(struct pci_dev *pdev)
 {
+	bool claimed;
 
 	linux_set_current(curthread);
 
@@ -897,7 +924,24 @@ linux_pci_detach_device(struct pci_dev *pdev)
 	if (pdev->pdrv != NULL)
 		__pm_runtime_disable(&pdev->dev, false);
 
+	/*
+	 * A claimed softc may be freed inside pci_dev_put(), or outlive the
+	 * detach if references remain (see lkpi_pci_dev_release_softc()).
+	 * Unlink it from lkpi_pci_devices now so a rebind will not collide
+	 * with it, and do not touch pdev after pci_dev_put().
+	 */
+	claimed = pdev->dev.release == lkpi_pci_dev_release_softc;
+	if (claimed) {
+		LKPI_PCI_LOCK();
+		if (!list_empty(&pdev->links))
+			list_del_init(&pdev->links);
+		LKPI_PCI_UNLOCK();
+	}
+
 	pci_dev_put(pdev);
+
+	if (claimed)
+		return (0);
 
 	/*
 	 * We (ab)use the release function as a guard to
@@ -1702,6 +1746,7 @@ lkpi_pci_attach(device_t dev)
 	const struct pci_device_id *id;
 	struct pci_driver *pdrv;
 	struct pci_dev *pdev;
+	int error;
 
 	pdrv = linux_pci_find(dev, &id);
 	pdev = device_get_softc(dev);
@@ -1709,21 +1754,41 @@ lkpi_pci_attach(device_t dev)
 	MPASS(pdrv != NULL);
 	MPASS(pdev != NULL);
 
-	return (linux_pci_attach_device(dev, pdrv, id, pdev));
+	error = linux_pci_attach_device(dev, pdrv, id, pdev);
+	if (error == 0) {
+		/* See lkpi_pci_dev_release_softc(). */
+		device_claim_softc(dev);
+		pdev->dev.release = lkpi_pci_dev_release_softc;
+	}
+	return (error);
 }
 
 static int
 lkpi_pci_detach(device_t dev)
 {
 	struct pci_dev *pdev;
+	bool claimed;
 	int error;
 
 	pdev = device_get_softc(dev);
 	MPASS(pdev != NULL);
 
+	/*
+	 * The last reference to the pci_dev may go away in
+	 * linux_pci_detach_device(): look at it before.
+	 */
+	claimed = pdev->dev.release == lkpi_pci_dev_release_softc;
 	error = linux_pci_detach_device(pdev);
-	if (error == 0)
+	if (error == 0) {
 		device_set_desc(dev, NULL);
+		/*
+		 * The softc now belongs to the pci_dev (see
+		 * lkpi_pci_dev_release_softc()): newbus must neither free it
+		 * nor hand it to the next attach of this device.
+		 */
+		if (claimed)
+			device_set_softc(dev, NULL);
+	}
 
 	return (error);
 }
