@@ -57,6 +57,8 @@ extern unsigned long jiffies;	/* defined in sys/kern/subr_ticks.S */
 
 #define	HZ	hz
 
+#define	secs_to_jiffies(_secs)	((unsigned long)(_secs) * HZ)
+
 extern uint64_t lkpi_nsec2hz_rem;
 extern uint64_t lkpi_nsec2hz_div;
 extern uint64_t lkpi_nsec2hz_max;
