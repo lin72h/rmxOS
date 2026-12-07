@@ -1818,8 +1818,9 @@ lkpi_pci_suspend(device_t dev)
 
 	if (pdev->pdrv->suspend != NULL)
 		error = -pdev->pdrv->suspend(pdev, pm);
-	else if (pmops != NULL && pmops->suspend != NULL) {
-		error = -pmops->suspend(&pdev->dev);
+	else if (pmops != NULL) {
+		if (pmops->suspend != NULL)
+			error = -pmops->suspend(&pdev->dev);
 		if (error == 0 && pmops->suspend_late != NULL)
 			error = -pmops->suspend_late(&pdev->dev);
 		if (error == 0 && pmops->suspend_noirq != NULL)
@@ -1844,7 +1845,7 @@ lkpi_pci_resume(device_t dev)
 
 	if (pdev->pdrv->resume != NULL)
 		error = -pdev->pdrv->resume(pdev);
-	else if (pmops != NULL && pmops->resume != NULL) {
+	else if (pmops != NULL) {
 		if (pmops->resume_early != NULL)
 			error = -pmops->resume_early(&pdev->dev);
 		if (error == 0 && pmops->resume != NULL)
