@@ -38,9 +38,15 @@
 	qsort(base, num, size, cmp);			\
 } while (0)
 
+/*
+ * Linux comparators take a const void *priv; qsort_r(3) passes void *.
+ * The types differ only by this qualifier.
+ */
 #define	sort_r(base, num, size, cmp, swap, priv) do {	\
 	BUILD_BUG_ON(swap);				\
-	qsort_r(base, num, size, cmp, priv);		\
+	qsort_r(base, num, size,			\
+	    (int (*)(const void *, const void *, void *))(cmp),	\
+	    __DECONST(void *, (priv)));			\
 } while (0)
 
 #endif	/* _LINUXKPI_LINUX_SORT_H_ */
