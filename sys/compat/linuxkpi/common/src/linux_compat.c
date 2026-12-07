@@ -1422,23 +1422,26 @@ linux_file_kqfilter(struct file *file, struct knote *kn)
 	return (error);
 }
 
+/*
+ * Set up a VM area with the mmap method of a driver object (mmap(vmap_arg,
+ * vmap)) and return the VM object to map: the device pager object of the
+ * handle (vm_private_data) when the method set vm_ops, an SG object
+ * otherwise. The VM area covers [0, size), starting *offset bytes into the
+ * driver object (vm_pgoff); on return *offset is the offset into the VM
+ * object (0). filp is the Linux file that the VM area references (vm_file),
+ * or NULL.
+ */
 static int
-linux_file_mmap_single(struct file *fp, const struct file_operations *fop,
+linux_mmap_object(struct file *fp, struct linux_file *filp,
+    int (*mmap)(void *, struct vm_area_struct *), void *mmap_arg,
     vm_ooffset_t *offset, vm_size_t size, struct vm_object **object,
     int nprot, bool is_shared, struct thread *td)
 {
 	struct task_struct *task;
 	struct vm_area_struct *vmap;
 	struct mm_struct *mm;
-	struct linux_file *filp;
 	vm_memattr_t attr;
 	int error;
-
-	filp = (struct linux_file *)fp->f_data;
-	filp->f_flags = fp->f_flag;
-
-	if (fop->mmap == NULL)
-		return (EOPNOTSUPP);
 
 	linux_set_current(td);
 
@@ -1463,13 +1466,13 @@ linux_file_mmap_single(struct file *fp, const struct file_operations *fop,
 	if (is_shared)
 		vmap->vm_flags |= VM_SHARED;
 	vmap->vm_ops = NULL;
-	vmap->vm_file = get_file(filp);
+	vmap->vm_file = filp != NULL ? get_file(filp) : NULL;
 	vmap->vm_mm = mm;
 
 	if (unlikely(down_write_killable(&vmap->vm_mm->mmap_sem))) {
 		error = linux_get_error(task, EINTR);
 	} else {
-		error = -OPW(fp, td, fop->mmap(filp, vmap));
+		error = -OPW(fp, td, mmap(mmap_arg, vmap));
 		error = linux_get_error(task, error);
 		up_write(&vmap->vm_mm->mmap_sem);
 	}
@@ -1594,6 +1597,57 @@ linux_file_mmap_single(struct file *fp, const struct file_operations *fop,
 	}
 	*offset = 0;
 	return (0);
+}
+
+struct linux_file_mmap_arg {
+	const struct file_operations *fop;
+	struct linux_file *filp;
+};
+
+static int
+linux_file_mmap_cb(void *arg, struct vm_area_struct *vmap)
+{
+	struct linux_file_mmap_arg *a = arg;
+
+	return (a->fop->mmap(a->filp, vmap));
+}
+
+static int
+linux_file_mmap_single(struct file *fp, const struct file_operations *fop,
+    vm_ooffset_t *offset, vm_size_t size, struct vm_object **object,
+    int nprot, bool is_shared, struct thread *td)
+{
+	struct linux_file_mmap_arg a;
+	struct linux_file *filp;
+
+	filp = (struct linux_file *)fp->f_data;
+	filp->f_flags = fp->f_flag;
+
+	if (fop->mmap == NULL)
+		return (EOPNOTSUPP);
+
+	a.fop = fop;
+	a.filp = filp;
+	return (linux_mmap_object(fp, filp, linux_file_mmap_cb, &a, offset,
+	    size, object, nprot, is_shared, td));
+}
+
+/*
+ * Map a driver object that is not a Linux file, with its Linux mmap method
+ * (for example a dma-buf: dma_buf_ops.mmap). The caller checks the protection
+ * and maps the returned VM object (vm_mmap_object()), as linux_file_mmap()
+ * does: see linux_mmap_object(). The VM area references no Linux file: the
+ * driver keeps its object alive until vm_ops->close().
+ */
+int
+lkpi_mmap_object(int (*mmap)(void *, struct vm_area_struct *), void *mmap_arg,
+    vm_ooffset_t *offset, vm_size_t size, struct vm_object **object,
+    int nprot, bool is_shared, struct thread *td)
+{
+
+	/* No Linux file: td_fpop stays as the caller set it. */
+	return (linux_mmap_object(td->td_fpop, NULL, mmap, mmap_arg, offset,
+	    size, object, nprot, is_shared, td));
 }
 
 struct cdevsw linuxcdevsw = {

@@ -252,6 +252,15 @@ int lkpi_remap_pfn_range(struct vm_area_struct *vma,
     unsigned long start_addr, unsigned long start_pfn, unsigned long size,
     pgprot_t prot);
 
+/*
+ * FreeBSD: VM object for a driver object that is not a Linux file, set up by
+ * its Linux mmap method (dma-buf), for the fo_mmap method of its file.
+ */
+struct vm_object;
+int lkpi_mmap_object(int (*mmap)(void *, struct vm_area_struct *),
+    void *mmap_arg, vm_ooffset_t *offset, vm_size_t size,
+    struct vm_object **object, int nprot, bool is_shared, struct thread *td);
+
 static inline int
 remap_pfn_range(struct vm_area_struct *vma, unsigned long addr,
     unsigned long pfn, unsigned long size, pgprot_t prot)
