@@ -62,13 +62,17 @@
 #define SZ_256M	(1024 * 1024 * 256)
 #define SZ_512M	(1024 * 1024 * 512)
 
-#define SZ_1G	(1024 * 1024 * 1024 * 1)
-#define SZ_2G	(1024 * 1024 * 1024 * 2)
-#define SZ_4G	(1024 * 1024 * 1024 * 4)
-#define SZ_8G	(1024 * 1024 * 1024 * 8)
-#define SZ_16G	(1024 * 1024 * 1024 * 16)
-#define SZ_32G	(1024 * 1024 * 1024 * 32)
+/*
+ * As Linux <linux/sizes.h>: from 1G, products of int constants overflow
+ * (SZ_2G) or wrap to 0 (SZ_4G and above); use the Linux literals.
+ */
+#define SZ_1G	0x40000000
+#define SZ_2G	0x80000000
+#define SZ_4G	0x100000000ULL
+#define SZ_8G	0x200000000ULL
+#define SZ_16G	0x400000000ULL
+#define SZ_32G	0x800000000ULL
 
-#define SZ_64T	(1024 * 1024 * 1024 * 1024 * 64)
+#define SZ_64T	0x400000000000ULL
 
 #endif
