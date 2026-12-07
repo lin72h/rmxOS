@@ -2546,16 +2546,38 @@ lkpi_backlight_get_info(device_t dev, struct backlight_info *info)
 static int
 lkpi_backlight_update_status(device_t dev, struct backlight_props *props)
 {
+	struct backlight_device *bd;
 	struct pci_dev *pdev;
+	int error, old_brightness, old_power;
 
 	linux_set_current(curthread);
 	pdev = device_get_softc(dev);
+	bd = pdev->dev.bd;
 
-	pdev->dev.bd->props.brightness = pdev->dev.bd->props.max_brightness *
-		props->brightness / 100;
-	pdev->dev.bd->props.power = props->brightness == 0 ?
-		4/* FB_BLANK_POWERDOWN */ : 0/* FB_BLANK_UNBLANK */;
-	return (pdev->dev.bd->ops->update_status(pdev->dev.bd));
+	/*
+	 * A percentage: as Linux refuses a level above max_brightness
+	 * (backlight_device_set_brightness()), refuse more than 100 %
+	 * before the driver sees it. Scale in 64 bits: an int
+	 * max_brightness times 100 may not fit in 32.
+	 */
+	if (props->brightness > 100)
+		return (EINVAL);
+	if (bd->ops == NULL || bd->ops->update_status == NULL)
+		return (ENODEV);
+
+	old_brightness = bd->props.brightness;
+	old_power = bd->props.power;
+	bd->props.brightness =
+	    (uint64_t)bd->props.max_brightness * props->brightness / 100;
+	bd->props.power = props->brightness == 0 ?
+	    4 /* FB_BLANK_POWERDOWN */ : 0 /* FB_BLANK_UNBLANK */;
+
+	error = -bd->ops->update_status(bd);
+	if (error != 0) {
+		bd->props.brightness = old_brightness;
+		bd->props.power = old_power;
+	}
+	return (error);
 }
 
 struct backlight_device *
