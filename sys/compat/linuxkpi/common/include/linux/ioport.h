@@ -31,6 +31,10 @@
 #include <linux/compiler.h>
 #include <linux/types.h>
 
+#ifndef IORESOURCE_UNSET
+#define	IORESOURCE_UNSET	0x20000000
+#endif
+
 #define DEFINE_RES_MEM(_start, _size)		\
 	(struct resource) {			\
 		.start = (_start),		\

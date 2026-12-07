@@ -190,6 +190,9 @@ MODULE_PNP_INFO("U32:vendor;U32:device;V32:subvendor;V32:subdevice",	\
 #define	IORESOURCE_MEM	(1 << SYS_RES_MEMORY)
 #define	IORESOURCE_IO	(1 << SYS_RES_IOPORT)
 #define	IORESOURCE_IRQ	(1 << SYS_RES_IRQ)
+#ifndef IORESOURCE_UNSET
+#define	IORESOURCE_UNSET	0x20000000
+#endif
 
 enum pci_bus_speed {
 	PCI_SPEED_UNKNOWN = -1,
