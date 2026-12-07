@@ -395,6 +395,33 @@ bitmap_xor(unsigned long *dst, const unsigned long *src1,
 }
 
 static inline void
+bitmap_shift_left(unsigned long *dst, const unsigned long *src,
+    unsigned int shift, unsigned int size)
+{
+	const unsigned int end = BITS_TO_LONGS(size);
+	const unsigned int tail = size & (BITS_PER_LONG - 1);
+	const unsigned int off = BIT_WORD(shift);
+	const unsigned int rem = shift & (BITS_PER_LONG - 1);
+	unsigned long word;
+	unsigned int i;
+
+	/* From the top word down, so that dst may be src. */
+	for (i = end; i-- > 0;) {
+		if (i < off) {
+			dst[i] = 0;
+			continue;
+		}
+		word = src[i - off] << rem;
+		if (rem != 0 && i - off > 0)
+			word |= src[i - off - 1] >> (BITS_PER_LONG - rem);
+		dst[i] = word;
+	}
+	/* Bits shifted beyond size are cleared. */
+	if (end != 0 && tail != 0)
+		dst[end - 1] &= BITMAP_LAST_WORD_MASK(tail);
+}
+
+static inline void
 bitmap_shift_right(unsigned long *dst, const unsigned long *src,
     unsigned int shift, unsigned int size)
 {
@@ -446,5 +473,50 @@ bitmap_free(const unsigned long *bitmap)
 {
 	kfree(bitmap);
 }
+
+/*
+ * Read or write nbits bits (1 to BITS_PER_LONG) starting at bit offset
+ * start, spanning two words when required.  For out-of-range nbits (0 or
+ * greater than BITS_PER_LONG), bitmap_read() returns 0 and bitmap_write()
+ * performs no modification.
+ */
+static inline unsigned long
+bitmap_read(const unsigned long *map, unsigned long start, unsigned long nbits)
+{
+	const unsigned long *word = map + BIT_WORD(start);
+	const unsigned int off = start & (BITS_PER_LONG - 1);
+	unsigned long value;
+
+	if (nbits == 0 || nbits > BITS_PER_LONG)
+		return (0);
+	value = word[0] >> off;
+	if (off + nbits > BITS_PER_LONG)	/* off != 0 here */
+		value |= word[1] << (BITS_PER_LONG - off);
+	return (value & BITMAP_LAST_WORD_MASK(nbits));
+}
+
+static inline void
+bitmap_write(unsigned long *map, unsigned long value, unsigned long start,
+    unsigned long nbits)
+{
+	unsigned long *word = map + BIT_WORD(start);
+	const unsigned int off = start & (BITS_PER_LONG - 1);
+	unsigned long mask;
+
+	if (nbits == 0 || nbits > BITS_PER_LONG)
+		return;
+	mask = BITMAP_LAST_WORD_MASK(nbits);
+	value &= mask;
+	word[0] = (word[0] & ~(mask << off)) | (value << off);
+	if (off + nbits > BITS_PER_LONG) {	/* off != 0 here */
+		word[1] = (word[1] & ~(mask >> (BITS_PER_LONG - off))) |
+		    (value >> (BITS_PER_LONG - off));
+	}
+}
+
+#define	bitmap_get_value8(map, start)					\
+	bitmap_read(map, start, BITS_PER_BYTE)
+#define	bitmap_set_value8(map, value, start)				\
+	bitmap_write(map, value, start, BITS_PER_BYTE)
 
 #endif					/* _LINUXKPI_LINUX_BITMAP_H_ */

@@ -411,6 +411,25 @@ done:
         return ret;
 }
 
+static inline unsigned long
+find_next_or_bit(const unsigned long *addr1, const unsigned long *addr2,
+    unsigned long size, unsigned long offset)
+{
+	unsigned long idx, tmp;
+
+	if (offset >= size)
+		return (size);
+	idx = BIT_WORD(offset);
+	tmp = (addr1[idx] | addr2[idx]) & BITMAP_FIRST_WORD_MASK(offset);
+	while (tmp == 0) {
+		idx++;
+		if (idx * BITS_PER_LONG >= size)
+			return (size);
+		tmp = addr1[idx] | addr2[idx];
+	}
+	return (MIN(idx * BITS_PER_LONG + __ffsl(tmp), size));
+}
+
 #define for_each_set_bit(bit, addr, size) \
 	for ((bit) = find_first_bit((addr), (size));		\
 	     (bit) < (size);					\
@@ -420,6 +439,63 @@ done:
 	for ((bit) = find_first_zero_bit((addr), (size));		\
 	     (bit) < (size);						\
 	     (bit) = find_next_zero_bit((addr), (size), (bit) + 1))
+
+static inline unsigned long
+lkpi_or_bit_step(const unsigned long *map1, const unsigned long *map2,
+    unsigned long limit, unsigned long pos)
+{
+
+	return (find_next_or_bit(map1, map2, limit, pos));
+}
+
+static inline unsigned long
+lkpi_bitrange_begin(const unsigned long *map, unsigned long limit,
+    unsigned long cursor, bool want_set)
+{
+
+	if (cursor >= limit)
+		return (limit);
+	if (want_set)
+		return (find_next_bit(map, limit, cursor));
+	return (find_next_zero_bit(map, limit, cursor));
+}
+
+static inline unsigned long
+lkpi_bitrange_end(const unsigned long *map, unsigned long limit,
+    unsigned long begin, bool want_set)
+{
+
+	if (begin >= limit)
+		return (limit);
+	if (want_set)
+		return (find_next_zero_bit(map, limit, begin + 1));
+	return (find_next_bit(map, limit, begin + 1));
+}
+
+/*
+ * Walk every bit index set in at least one of addr1 or addr2, in ascending
+ * order below size.
+ */
+#define	for_each_or_bit(bit, addr1, addr2, size)			\
+	for ((bit) = lkpi_or_bit_step((addr1), (addr2), (size), 0);	\
+	    (bit) < (size);						\
+	    (bit) = lkpi_or_bit_step((addr1), (addr2), (size), (bit) + 1))
+
+/*
+ * Walk maximal contiguous ranges [b, e) of set or clear bits below size,
+ * where e is exclusive and bounded by size.
+ */
+#define	for_each_set_bitrange(b, e, addr, size)				\
+	for ((b) = lkpi_bitrange_begin((addr), (size), 0, true);	\
+	    (b) < (size) &&						\
+	    ((e) = lkpi_bitrange_end((addr), (size), (b), true)) > (b);	\
+	    (b) = lkpi_bitrange_begin((addr), (size), (e) + 1, true))
+
+#define	for_each_clear_bitrange(b, e, addr, size)			\
+	for ((b) = lkpi_bitrange_begin((addr), (size), 0, false);	\
+	    (b) < (size) &&						\
+	    ((e) = lkpi_bitrange_end((addr), (size), (b), false)) > (b); \
+	    (b) = lkpi_bitrange_begin((addr), (size), (e) + 1, false))
 
 static inline uint64_t
 sign_extend64(uint64_t value, int index)
