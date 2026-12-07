@@ -40,6 +40,8 @@
 #include <linux/stringify.h>
 #include <linux/kmod.h>
 #include <linux/kobject.h>
+#include <linux/export.h>
+#include <linux/error-injection.h>
 #include <linux/sysfs.h>
 #include <linux/moduleparam.h>
 #include <linux/slab.h>
