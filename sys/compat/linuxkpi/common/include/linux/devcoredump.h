@@ -53,14 +53,22 @@ _lkpi_dev_coredumpsg_free(struct scatterlist *table)
 	kfree(table);
 }
 
-static inline void
-dev_coredumpv(struct device *dev __unused, void *data, size_t datalen __unused,
-    gfp_t gfp __unused)
-{
+/* Provides the <linux/devcoredump.h> API; implemented in linux_devcoredump.c. */
+#define	DEVCD_TIMEOUT	(HZ * 60 * 5)
 
-	/* UNIMPLEMENTED */
-	vfree(data);
-}
+struct module;
+
+void dev_coredumpv(struct device *dev, void *data, size_t datalen,
+    gfp_t gfp);
+void dev_coredumpm(struct device *dev, struct module *owner, void *data,
+    size_t datalen, gfp_t gfp,
+    ssize_t (*read)(char *buffer, loff_t offset, size_t count, void *data,
+    size_t datalen), void (*free)(void *data));
+void dev_coredumpm_timeout(struct device *dev, struct module *owner,
+    void *data, size_t datalen, gfp_t gfp,
+    ssize_t (*read)(char *buffer, loff_t offset, size_t count, void *data,
+    size_t datalen), void (*free)(void *data), unsigned long timeout);
+void dev_coredump_put(struct device *dev);
 
 static inline void
 dev_coredumpsg(struct device *dev __unused, struct scatterlist *table,
