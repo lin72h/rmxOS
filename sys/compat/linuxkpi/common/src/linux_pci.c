@@ -2495,13 +2495,36 @@ linux_dma_pool_free(struct dma_pool *pool, void *vaddr, dma_addr_t dma_addr)
 static int
 lkpi_backlight_get_status(device_t dev, struct backlight_props *props)
 {
+	struct backlight_device *bd;
 	struct pci_dev *pdev;
+	int level;
 
 	linux_set_current(curthread);
 	pdev = device_get_softc(dev);
+	bd = pdev->dev.bd;
 
-	props->brightness = pdev->dev.bd->props.brightness;
-	props->brightness = props->brightness * 100 / pdev->dev.bd->props.max_brightness;
+	/*
+	 * Read the software-tracked level instead of calling
+	 * bd->ops->get_brightness(): backlight_register() calls
+	 * BACKLIGHT_GET_STATUS() synchronously before
+	 * backlight_device_register() returns (before drivers such as
+	 * amdgpu/radeon finish initializing private data), and hardware
+	 * readback while the panel is blanked can return 0 and clobber
+	 * backlight(9)'s cached brightness.
+	 *
+	 * backlight(9) speaks percent, the Linux driver levels in
+	 * 0..max_brightness.  lkpi_backlight_update_status() truncates the
+	 * percentage to a level: round to the nearest percentage here in 64
+	 * bits (an int level times 100 may not fit in 32) and clamp to 0..100.
+	 */
+	level = bd->props.brightness;
+	if (bd->props.max_brightness <= 0 || level <= 0)
+		props->brightness = 0;
+	else if (level >= bd->props.max_brightness)
+		props->brightness = 100;
+	else
+		props->brightness = ((uint64_t)level * 100 +
+		    bd->props.max_brightness / 2) / bd->props.max_brightness;
 	props->nlevels = 0;
 
 	return (0);
