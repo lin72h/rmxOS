@@ -85,7 +85,139 @@ struct dentry_meta {
 	void *dm_data;
 	umode_t dm_mode;
 	int dm_type;
+	struct cdev *dm_cdev;	/* open-only file: its character device */
+	char *dm_target;	/* open-only file: link target, /dev/... */
 };
+
+/*
+ * An open-only file (->open() and ->release(), neither ->read() nor
+ * ->write(), such as forcewake_all of drm/xe) does all its work between
+ * open(2) and the close(2) of that open file. pseudofs has no open hook
+ * and calls its close hook at the last close of the vnode only, and
+ * debugfs_fill() runs ->open() and ->release() around each read or write.
+ * Such a file is therefore a symbolic link to a character device,
+ * /dev/lindebugfs/<path>, whose open runs ->open() with a Linux file of
+ * its own, kept as the private data of the open file (cdevpriv), and
+ * whose destructor runs ->release() with it when that open file is
+ * closed, or when the debugfs file is removed while still open.
+ */
+#define	DEBUGFS_DEV_DIR	"lindebugfs"
+
+struct debugfs_open {
+	struct dentry_meta *dfo_dm;
+	struct vnode dfo_vn;		/* inode: i_private is dm_data */
+	struct linux_file dfo_lf;
+};
+
+static d_open_t debugfs_dev_open;
+
+static struct cdevsw debugfs_cdevsw = {
+	.d_version =	D_VERSION,
+	.d_open =	debugfs_dev_open,
+	.d_name =	DEBUGFS_DEV_DIR,
+};
+
+static void
+debugfs_dev_release(void *arg)
+{
+	struct debugfs_open *dfo;
+	const struct file_operations *fops;
+
+	dfo = arg;
+	fops = dfo->dfo_dm->dm_fops;
+	linux_set_current(curthread);
+	if (fops->release != NULL)
+		fops->release(&dfo->dfo_vn, &dfo->dfo_lf);
+	free(dfo, M_DFSINT);
+}
+
+static int
+debugfs_dev_open(struct cdev *dev, int oflags, int devtype, struct thread *td)
+{
+	struct dentry_meta *dm;
+	struct debugfs_open *dfo;
+	int error;
+
+	dm = dev->si_drv1;
+	if (dm == NULL)
+		return (ENXIO);
+	error = linux_set_current_flags(td, M_WAITOK);
+	if (error != 0)
+		return (error);
+	dfo = malloc(sizeof(*dfo), M_DFSINT, M_WAITOK | M_ZERO);
+	dfo->dfo_dm = dm;
+	dfo->dfo_vn.v_data = dm->dm_data;
+	dfo->dfo_lf.f_vnode = &dfo->dfo_vn;
+
+	error = -dm->dm_fops->open(&dfo->dfo_vn, &dfo->dfo_lf);
+	if (error != 0) {
+		free(dfo, M_DFSINT);
+		return (error);
+	}
+	error = devfs_set_cdevpriv(dfo, debugfs_dev_release);
+	if (error != 0)
+		debugfs_dev_release(dfo);
+	return (error);
+}
+
+/* Path of a new node in debugfs: parent directories, then its name. */
+static void
+debugfs_node_path(struct sbuf *sb, struct pfs_node *pn)
+{
+	if (pn == NULL || pn == debugfs_root)
+		return;
+	debugfs_node_path(sb, pn->pn_parent);
+	sbuf_printf(sb, "%s/", pn->pn_name);
+}
+
+/*
+ * Character device and link target of an open-only file; false if the
+ * file is not open-only, or on failure (it is then an ordinary file).
+ */
+static bool
+debugfs_dev_create(struct dentry_meta *dm, struct pfs_node *parent,
+    const char *name)
+{
+	struct make_dev_args args;
+	struct sbuf sbs, *sb;
+	char path[SPECNAMELEN + 1];
+	bool done;
+
+	if (dm->dm_fops->open == NULL || dm->dm_fops->read != NULL ||
+	    dm->dm_fops->write != NULL)
+		return (false);
+
+	sb = sbuf_new(&sbs, path, sizeof(path), SBUF_FIXEDLEN);
+	sbuf_printf(sb, "%s/", DEBUGFS_DEV_DIR);
+	debugfs_node_path(sb, parent);
+	sbuf_printf(sb, "%s", name);
+	if (sbuf_finish(sb) != 0) {	/* too long for a device name */
+		sbuf_delete(sb);
+		return (false);
+	}
+
+	make_dev_args_init(&args);
+	args.mda_flags = MAKEDEV_NOWAIT | MAKEDEV_CHECKNAME;
+	args.mda_devsw = &debugfs_cdevsw;
+	args.mda_uid = UID_ROOT;
+	args.mda_gid = GID_WHEEL;
+	args.mda_mode = dm->dm_mode & 0777;
+	args.mda_si_drv1 = dm;
+	done = false;
+	if (make_dev_s(&args, &dm->dm_cdev, "%s", sbuf_data(sb)) == 0) {
+		dm->dm_target = malloc(strlen("/dev/") + sbuf_len(sb) + 1,
+		    M_DFSINT, M_NOWAIT);
+		if (dm->dm_target != NULL) {
+			sprintf(dm->dm_target, "/dev/%s", sbuf_data(sb));
+			done = true;
+		} else {
+			destroy_dev(dm->dm_cdev);
+			dm->dm_cdev = NULL;
+		}
+	}
+	sbuf_delete(sb);
+	return (done);
+}
 
 /*
  * pseudofs makes a node visible to lookups as soon as pfs_create_*() has added
@@ -127,6 +259,11 @@ debugfs_destroy(PFS_DESTROY_ARGS)
 	dm = pn->pn_data;
 	if (dm != NULL && dm->dm_type == DM_SYMLINK)
 		free(dm->dm_data, M_DFSINT);
+	if (dm != NULL && dm->dm_cdev != NULL) {
+		/* Releases the files still open, and waits for their release. */
+		destroy_dev(dm->dm_cdev);
+		free(dm->dm_target, M_DFSINT);
+	}
 
 	free(dm, M_DFSINT);
 	return (0);
@@ -227,6 +364,16 @@ debugfs_fill(PFS_FILL_ARGS)
 }
 
 static int
+debugfs_fill_target(PFS_FILL_ARGS)
+{
+	struct dentry_meta *dm;
+
+	dm = pn->pn_data;
+	sbuf_printf(sb, "%s", dm->dm_target);
+	return (0);
+}
+
+static int
 debugfs_fill_data(PFS_FILL_ARGS)
 {
 	struct dentry_meta *dm;
@@ -259,11 +406,21 @@ debugfs_create_file(const char *name, umode_t mode,
 	else
 		pnode = debugfs_root;
 
-	flags = fops->write ? PFS_RDWR : PFS_RD;
-	pfs_create_file(pnode, &dnode->d_pfs_node, name, debugfs_fill,
-	    debugfs_attr, debugfs_vis, debugfs_destroy,
-	    flags | PFS_RAW | PFS_NOWAIT);
+	if (debugfs_dev_create(dm, pnode, name)) {
+		pfs_create_link(pnode, &dnode->d_pfs_node, name,
+		    debugfs_fill_target, NULL, debugfs_vis, debugfs_destroy,
+		    PFS_NOWAIT);
+	} else {
+		flags = fops->write ? PFS_RDWR : PFS_RD;
+		pfs_create_file(pnode, &dnode->d_pfs_node, name, debugfs_fill,
+		    debugfs_attr, debugfs_vis, debugfs_destroy,
+		    flags | PFS_RAW | PFS_NOWAIT);
+	}
 	if (dnode->d_pfs_node == NULL) {
+		if (dm->dm_cdev != NULL) {
+			destroy_dev(dm->dm_cdev);
+			free(dm->dm_target, M_DFSINT);
+		}
 		free(dm, M_DFSINT);
 		return (NULL);
 	}
