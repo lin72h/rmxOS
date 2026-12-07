@@ -58,6 +58,7 @@
 
 #include <vm/vm.h>
 #include <vm/pmap.h>
+#include <vm/vm_map.h>
 #include <vm/vm_object.h>
 #include <vm/vm_page.h>
 #include <vm/vm_pager.h>
@@ -1448,13 +1449,14 @@ linux_file_kqfilter(struct file *file, struct knote *kn)
  * otherwise. The VM area covers [0, size), starting *offset bytes into the
  * driver object (vm_pgoff); on return *offset is the offset into the VM
  * object (0). filp is the Linux file that the VM area references (vm_file),
- * or NULL.
+ * or NULL. *dontcopy, when not NULL, tells whether the method set
+ * VM_DONTCOPY: the caller then keeps the mapping out of child processes.
  */
 static int
 linux_mmap_object(struct file *fp, struct linux_file *filp,
     int (*mmap)(void *, struct vm_area_struct *), void *mmap_arg,
     vm_ooffset_t *offset, vm_size_t size, struct vm_object **object,
-    int nprot, bool is_shared, struct thread *td)
+    int nprot, bool is_shared, bool *dontcopy, struct thread *td)
 {
 	struct task_struct *task;
 	struct vm_area_struct *vmap;
@@ -1508,6 +1510,8 @@ linux_mmap_object(struct file *fp, struct linux_file *filp,
 		linux_cdev_handle_close_free(vmap);
 		return (error);
 	}
+	if (dontcopy != NULL)
+		*dontcopy = (vmap->vm_flags & VM_DONTCOPY) != 0;
 
 	attr = pgprot2cachemode(vmap->vm_page_prot);
 
@@ -1642,7 +1646,7 @@ linux_file_mmap_cb(void *arg, struct vm_area_struct *vmap)
 static int
 linux_file_mmap_single(struct file *fp, const struct file_operations *fop,
     vm_ooffset_t *offset, vm_size_t size, struct vm_object **object,
-    int nprot, bool is_shared, struct thread *td)
+    int nprot, bool is_shared, bool *dontcopy, struct thread *td)
 {
 	struct linux_file_mmap_arg a;
 	struct linux_file *filp;
@@ -1656,7 +1660,7 @@ linux_file_mmap_single(struct file *fp, const struct file_operations *fop,
 	a.fop = fop;
 	a.filp = filp;
 	return (linux_mmap_object(fp, filp, linux_file_mmap_cb, &a, offset,
-	    size, object, nprot, is_shared, td));
+	    size, object, nprot, is_shared, dontcopy, td));
 }
 
 /*
@@ -1674,7 +1678,7 @@ lkpi_mmap_object(int (*mmap)(void *, struct vm_area_struct *), void *mmap_arg,
 
 	/* No Linux file: td_fpop stays as the caller set it. */
 	return (linux_mmap_object(td->td_fpop, NULL, mmap, mmap_arg, offset,
-	    size, object, nprot, is_shared, td));
+	    size, object, nprot, is_shared, NULL, td));
 }
 
 struct cdevsw linuxcdevsw = {
@@ -1898,7 +1902,8 @@ linux_file_ioctl(struct file *fp, u_long cmd, void *data, struct ucred *cred,
 static int
 linux_file_mmap_sub(struct thread *td, vm_size_t objsize, vm_prot_t prot,
     vm_prot_t maxprot, int flags, struct file *fp,
-    vm_ooffset_t *foff, const struct file_operations *fop, vm_object_t *objp)
+    vm_ooffset_t *foff, const struct file_operations *fop, vm_object_t *objp,
+    bool *dontcopy)
 {
 	if ((maxprot & VM_PROT_WRITE) == 0 &&
 	    (prot & VM_PROT_WRITE) != 0)
@@ -1916,7 +1921,7 @@ linux_file_mmap_sub(struct thread *td, vm_size_t objsize, vm_prot_t prot,
 		return (EINVAL);
 
 	return (linux_file_mmap_single(fp, fop, foff, objsize, objp,
-	    (int)prot, (flags & MAP_SHARED) ? true : false, td));
+	    (int)prot, (flags & MAP_SHARED) ? true : false, dontcopy, td));
 }
 
 static int
@@ -1931,6 +1936,7 @@ linux_file_mmap(struct file *fp, vm_map_t map, vm_offset_t *addr, vm_size_t size
 	struct vnode *vp;
 	vm_object_t object;
 	vm_prot_t maxprot;
+	bool dontcopy;
 	int error;
 
 	filp = (struct linux_file *)fp->f_data;
@@ -1978,15 +1984,27 @@ linux_file_mmap(struct file *fp, vm_map_t map, vm_offset_t *addr, vm_size_t size
 	maxprot &= cap_maxprot;
 
 	linux_get_fop(filp, &fop, &ldev);
+	dontcopy = false;
 	error = linux_file_mmap_sub(td, size, prot, maxprot, flags, fp,
-	    &foff, fop, &object);
+	    &foff, fop, &object, &dontcopy);
 	if (error != 0)
 		goto out;
 
 	error = vm_mmap_object(map, addr, size, prot, maxprot, flags, object,
 	    foff, FALSE, td);
-	if (error != 0)
+	if (error != 0) {
 		vm_object_deallocate(object);
+		goto out;
+	}
+	/*
+	 * VM_DONTCOPY: a child process does not get the mapping (Linux
+	 * dup_mmap() skips the VM area).  drm/xe sets it on its OA buffer
+	 * (IGT xe_oa: privileged-forked-access-vaddr).  The mapping is in
+	 * place: if the change fails, the mapping is only inherited.
+	 */
+	if (dontcopy)
+		(void)vm_map_inherit(map, *addr, *addr + size,
+		    VM_INHERIT_NONE);
 out:
 	linux_drop_fop(ldev);
 	return (error);
