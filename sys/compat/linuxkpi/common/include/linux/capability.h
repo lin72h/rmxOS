@@ -48,4 +48,22 @@ capable(const int tryme)
 	return (priv_check(curthread, tryme) == 0);
 }
 
+/*
+ * CAP_PERFMON allows performance monitoring and observability. FreeBSD has
+ * no capabilities: use the privilege that hwpmc(4) requires to allocate a
+ * system-wide performance-monitoring counter.
+ */
+#define	CAP_PERFMON		PRIV_PMC_SYSTEM
+
+/*
+ * May the current thread observe system-wide performance data?  As on Linux,
+ * either the performance-monitoring or the administration privilege grants
+ * it.
+ */
+static inline bool
+perfmon_capable(void)
+{
+	return (capable(CAP_PERFMON) || capable(CAP_SYS_ADMIN));
+}
+
 #endif /* _LINUXKPI_LINUX_CAPABILITY_H */

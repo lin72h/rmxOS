@@ -129,6 +129,10 @@ _uX_replace_bits(8)
 #define	FIELD_FIT(_mask, _value)					\
 	(!(((typeof(_mask))(_value) << __bf_shf(_mask)) & ~(_mask)))
 
+/* Largest value the field described by _mask can hold, as in Linux. */
+#define	FIELD_MAX(_mask)						\
+	((typeof(_mask))((_mask) >> __bf_shf(_mask)))
+
 #define	FIELD_PREP(_mask, _value)					\
 	(((typeof(_mask))(_value) << __bf_shf(_mask)) & (_mask))
 
