@@ -634,6 +634,21 @@ linux_cdev_handle_free(struct vm_area_struct *vmap)
 	kfree(vmap);
 }
 
+/*
+ * Drop a VM area that the driver mmap() method set up but that is not used:
+ * the references it took for it (drm_gem_mmap_obj(): the GEM object) are
+ * dropped by the close operation, as linux_cdev_pager_dtor() does for a VM
+ * area in use.
+ */
+static void
+linux_cdev_handle_close_free(struct vm_area_struct *vmap)
+{
+	down_write(&vmap->vm_mm->mmap_sem);
+	vmap->vm_ops->close(vmap);
+	up_write(&vmap->vm_mm->mmap_sem);
+	linux_cdev_handle_free(vmap);
+}
+
 static void
 linux_cdev_handle_remove(struct vm_area_struct *vmap)
 {
@@ -1482,8 +1497,14 @@ linux_file_mmap_single(struct file *fp, const struct file_operations *fop,
 		rw_wunlock(&linux_vma_lock);
 
 		if (error != 0) {
-			/* free allocated VM area struct */
-			linux_cdev_handle_free(vmap);
+			/*
+			 * The VM area of the existing mapping (and its VM
+			 * object) is used: drop the new one, closing it, or
+			 * the references the driver took for it leak (a GEM
+			 * object mapped twice at the same time was never
+			 * freed).
+			 */
+			linux_cdev_handle_close_free(vmap);
 			/* check for stale VM area struct */
 			if (error != EEXIST)
 				return (error);
@@ -1505,8 +1526,8 @@ linux_file_mmap_single(struct file *fp, const struct file_operations *fop,
 			if (error == 0) {
 				/* remove VM area struct from list */
 				linux_cdev_handle_remove(vmap);
-				/* free allocated VM area struct */
-				linux_cdev_handle_free(vmap);
+				/* close and free allocated VM area struct */
+				linux_cdev_handle_close_free(vmap);
 			}
 			return (EINVAL);
 		}
