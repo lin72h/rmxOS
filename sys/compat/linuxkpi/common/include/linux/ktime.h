@@ -191,11 +191,16 @@ timespec64_to_ns(struct timespec64 *ts)
 #define	ktime_to_timespec64(kt)		ns_to_timespec(kt)
 #define	ktime_to_timeval(kt)		ns_to_timeval(kt)
 #define	ktime_to_ns(kt)			(kt)
-#define	ktime_get_ts(ts)		getnanouptime(ts)
-#define	ktime_get_ts64(ts)		getnanouptime(ts)
-#define	ktime_get_raw_ts64(ts)		getnanouptime(ts)
-#define	ktime_get_real_ts64(ts)		getnanotime(ts)
-#define	getrawmonotonic64(ts)		getnanouptime(ts)
+/*
+ * As in Linux, these read the timecounter (nanouptime(9), nanotime(9)):
+ * the get*() forms are only updated once per tick, which is what Linux
+ * calls ktime_get_coarse*().
+ */
+#define	ktime_get_ts(ts)		nanouptime(ts)
+#define	ktime_get_ts64(ts)		nanouptime(ts)
+#define	ktime_get_raw_ts64(ts)		nanouptime(ts)
+#define	ktime_get_real_ts64(ts)		nanotime(ts)
+#define	getrawmonotonic64(ts)		nanouptime(ts)
 
 static inline u64
 ktime_get_ns(void)
@@ -297,7 +302,7 @@ ktime_get_raw_fast_ns(void)
 {
 	struct timespec ts;
 
-	getnanouptime(&ts);
+	nanouptime(&ts);
 	return (ktime_to_ns(timespec_to_ktime(ts)));
 }
 
