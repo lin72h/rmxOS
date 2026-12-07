@@ -71,6 +71,16 @@ CTASSERT((VM_PROT_ALL & -(1 << 8)) == 0);
 #define	VM_DONTEXPAND		(1 << 15)
 #define	VM_DONTDUMP		(1 << 16)
 #define	VM_SHARED		(1 << 17)
+/*
+ * The "may" flags: permissions the mapping may later acquire.  Only
+ * VM_MAYSHARE is set by LinuxKPI (for MAP_SHARED mappings, as Linux does
+ * even when the file is not writable); drivers may test and clear the
+ * others.  VM_MAYWRITE is not set automatically: is_cow_mapping() is
+ * false here and private mappings stay accepted.
+ */
+#define	VM_MAYREAD		(1 << 18)
+#define	VM_MAYEXEC		(1 << 19)
+#define	VM_MAYSHARE		(1 << 20)
 
 #define	VMA_MAX_PREFAULT_RECORD	1
 
@@ -411,6 +421,14 @@ static inline void
 vm_flags_clear(struct vm_area_struct *vma, unsigned long flags)
 {
 	vma->vm_flags &= ~flags;
+}
+
+/* Set the flags in set and clear those in clear, as one update. */
+static inline void
+vm_flags_mod(struct vm_area_struct *vma, unsigned long set,
+    unsigned long clear)
+{
+	vma->vm_flags = (vma->vm_flags | set) & ~clear;
 }
 
 static inline struct page *

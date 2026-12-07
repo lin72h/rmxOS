@@ -1467,7 +1467,7 @@ linux_mmap_object(struct file *fp, struct linux_file *filp,
 	vmap->vm_pfn = 0;
 	vmap->vm_flags = vmap->vm_page_prot = (nprot & VM_PROT_ALL);
 	if (is_shared)
-		vmap->vm_flags |= VM_SHARED;
+		vmap->vm_flags |= VM_SHARED | VM_MAYSHARE;
 	vmap->vm_ops = NULL;
 	vmap->vm_file = filp != NULL ? get_file(filp) : NULL;
 	vmap->vm_mm = mm;
