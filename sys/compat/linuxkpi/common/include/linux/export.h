@@ -28,4 +28,8 @@
 #define	EXPORT_SYMBOL(name)
 #define	EXPORT_SYMBOL_GPL(name)
 
+/* Symbol namespaces (Linux v5.4): no symbol export control here either. */
+#define	EXPORT_SYMBOL_NS(name, ns)
+#define	EXPORT_SYMBOL_NS_GPL(name, ns)
+
 #endif
