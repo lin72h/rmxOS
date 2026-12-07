@@ -45,6 +45,8 @@
 #include <linux/page-flags.h>
 #include <linux/fs.h>
 
+#include <uapi/linux/sysinfo.h>
+
 #include <asm/pgtable.h>
 
 #define	PAGE_ALIGN(x)	ALIGN(x, PAGE_SIZE)
@@ -156,14 +158,6 @@ struct vm_operations_struct {
 	void    (*close) (struct vm_area_struct *);
 	int     (*fault) (struct vm_fault *);
 	int	(*access) (struct vm_area_struct *, unsigned long, void *, int, int);
-};
-
-struct sysinfo {
-	uint64_t totalram;	/* Total usable main memory size */
-	uint64_t freeram;	/* Available memory size */
-	uint64_t totalhigh;	/* Total high memory size */
-	uint64_t freehigh;	/* Available high memory size */
-	uint32_t mem_unit;	/* Memory unit size in bytes */
 };
 
 static inline struct page *
