@@ -152,6 +152,12 @@ debugfs_fill(PFS_FILL_ARGS)
 
 	d = pn->pn_data;
 	vn.v_data = d->dm_data;
+	/*
+	 * Linux file operations find the inode, and through it i_private,
+	 * from the file as well (file_inode(), filp->f_inode): DRM's
+	 * crtc-N/crc/data read handler does.
+	 */
+	lf.f_vnode = &vn;
 
 	rc = d->dm_fops->open(&vn, &lf);
 	if (rc < 0) {
