@@ -43,6 +43,16 @@ iosys_map_memcpy_to(struct iosys_map *ism, size_t off, const void *src,
 		memcpy(ism->vaddr + off, src, len);
 }
 
+static inline void
+iosys_map_memcpy_from(void *dst, const struct iosys_map *ism, size_t off,
+    size_t len)
+{
+	if (ism->is_iomem)
+		memcpy_fromio(dst, ism->vaddr_iomem + off, len);
+	else
+		memcpy(dst, ism->vaddr + off, len);
+}
+
 static inline bool
 iosys_map_is_null(const struct iosys_map *ism)
 {
