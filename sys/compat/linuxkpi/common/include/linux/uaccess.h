@@ -66,6 +66,9 @@ extern int linux_copyin(const void *uaddr, void *kaddr, size_t len);
 extern int linux_copyout(const void *kaddr, void *uaddr, size_t len);
 extern size_t linux_clear_user(void *uaddr, size_t len);
 extern int linux_access_ok(const void *uaddr, size_t len);
+extern int lkpi_kthread_copyin(const void *uaddr, void *kaddr, size_t len);
+extern int lkpi_kthread_copyout(const void *kaddr, void *uaddr, size_t len);
+extern size_t lkpi_kthread_clear_user(void *uaddr, size_t len);
 
 /*
  * NOTE: Each pagefault_disable() call must have a corresponding

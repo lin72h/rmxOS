@@ -28,16 +28,19 @@
 
 struct mm_struct;
 
+void linux_kthread_use_mm(struct mm_struct *);
+void linux_kthread_unuse_mm(struct mm_struct *);
+
 static inline void
 use_mm(struct mm_struct *mm)
 {
-	/* NOP is deliberate */
+	linux_kthread_use_mm(mm);
 }
 
 static inline void
 unuse_mm(struct mm_struct *mm)
 {
-	/* NOP is deliberate */
+	linux_kthread_unuse_mm(mm);
 }
 
 #endif	/* _LINUXKPI_LINUX_MMU_CONTEXT_H_ */

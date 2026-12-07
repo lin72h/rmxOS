@@ -872,6 +872,8 @@ linux_copyin(const void *uaddr, void *kaddr, size_t len)
 		memcpy(kaddr, uaddr, len);
 		return (0);
 	}
+	if (__predict_false((curproc->p_flag & P_KPROC) != 0))
+		return (lkpi_kthread_copyin(uaddr, kaddr, len));
 	return (-copyin(uaddr, kaddr, len));
 }
 
@@ -884,6 +886,8 @@ linux_copyout(const void *kaddr, void *uaddr, size_t len)
 		memcpy(uaddr, kaddr, len);
 		return (0);
 	}
+	if (__predict_false((curproc->p_flag & P_KPROC) != 0))
+		return (lkpi_kthread_copyout(kaddr, uaddr, len));
 	return (-copyout(kaddr, uaddr, len));
 }
 
@@ -892,6 +896,9 @@ linux_clear_user(void *_uaddr, size_t _len)
 {
 	uint8_t *uaddr = _uaddr;
 	size_t len = _len;
+
+	if (__predict_false((curproc->p_flag & P_KPROC) != 0))
+		return (lkpi_kthread_clear_user(_uaddr, _len));
 
 	/* make sure uaddr is aligned before going into the fast loop */
 	while (((uintptr_t)uaddr & 7) != 0 && len > 7) {
