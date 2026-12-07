@@ -71,6 +71,16 @@ struct pin_cookie {
 
 #define	lockdep_assert_none_held_once() do { } while (0)
 
+#define	lockdep_assert_held_read(m) do {				\
+	struct lock_object *__lock = (struct lock_object *)(m);		\
+	LOCK_CLASS(__lock)->lc_assert(__lock, LA_SLOCKED);		\
+} while (0)
+
+#define	lockdep_assert_held_write(m) do {				\
+	struct lock_object *__lock = (struct lock_object *)(m);		\
+	LOCK_CLASS(__lock)->lc_assert(__lock, LA_XLOCKED);		\
+} while (0)
+
 #else
 #define	lockdep_assert(cond) do { } while (0)
 #define	lockdep_assert_once(cond) do { } while (0)
@@ -80,6 +90,8 @@ struct pin_cookie {
 #define	lockdep_assert_none_held_once() do { } while (0)
 
 #define	lockdep_assert_held_once(m) do { (void)(m); } while (0)
+#define	lockdep_assert_held_read(m) do { (void)(m); } while (0)
+#define	lockdep_assert_held_write(m) do { (void)(m); } while (0)
 
 #endif
 
