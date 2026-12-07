@@ -274,6 +274,13 @@ set_page_dirty(struct page *page)
 	vm_page_dirty(page);
 }
 
+/* Linux locks the page around set_page_dirty(); vm_page_dirty() needs none. */
+static inline void
+set_page_dirty_lock(struct page *page)
+{
+	set_page_dirty(page);
+}
+
 static inline void
 mark_page_accessed(struct page *page)
 {

@@ -27,6 +27,7 @@
 #ifndef _LINUXKPI_LINUX_MMAP_LOCK_H_
 #define	_LINUXKPI_LINUX_MMAP_LOCK_H_
 
+#include <linux/lockdep.h>
 #include <linux/mm_types.h>
 #include <linux/rwsem.h>
 
@@ -42,6 +43,20 @@ mmap_read_unlock(struct mm_struct *mm)
 {
 
 	up_read(&mm->mmap_sem);
+}
+
+static inline void
+mmap_assert_locked(struct mm_struct *mm)
+{
+
+	lockdep_assert_held(&mm->mmap_sem.sx);
+}
+
+static inline void
+mmap_assert_write_locked(struct mm_struct *mm)
+{
+
+	lockdep_assert_held_write(&mm->mmap_sem.sx);
 }
 
 static inline void
