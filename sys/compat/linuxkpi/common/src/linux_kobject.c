@@ -125,14 +125,25 @@ kobject_add_complete(struct kobject *kobj)
 			if (error != 0)
 				break;
 		}
-		if (error != 0)
+		if (error != 0) {
 			sysfs_remove_dir(kobj);
+			kobj->oidp = NULL;
+		}
 	}
 
-	if (error != 0)
+	if (error != 0) {
 		kset_leave(kobj);
+		return (error);
+	}
 
-	return (error);
+	/*
+	 * As in Linux, the kobject holds a reference on its parent until it
+	 * is released: the parent's sysctl node, removed recursively with
+	 * the parent, must outlive the nodes of its children.
+	 */
+	kobject_get(kobj->parent);
+
+	return (0);
 }
 
 int
@@ -175,16 +186,24 @@ kobject_init_and_add(struct kobject *kobj, const struct kobj_type *ktype,
 void
 linux_kobject_release(struct kref *kref)
 {
-	struct kobject *kobj;
+	struct kobject *kobj, *parent;
 	char *name;
 
 	kobj = container_of(kref, struct kobject, kref);
+	/*
+	 * Only kobject_add() and kobject_init_and_add() took a reference on
+	 * the parent, when they created the sysctl node; a linux_cdev sets
+	 * its parent itself and drops it in its own release function.
+	 */
+	parent = kobj->oidp != NULL ? kobj->parent : NULL;
 	sysfs_remove_dir(kobj);
 	kset_leave(kobj);
 	name = kobj->name;
 	if (kobj->ktype && kobj->ktype->release)
 		kobj->ktype->release(kobj);
 	kfree(name);
+	if (parent != NULL)
+		kobject_put(parent);
 }
 
 static void
