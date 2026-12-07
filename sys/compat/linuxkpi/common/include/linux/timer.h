@@ -59,6 +59,19 @@ extern unsigned long linux_timer_hz_mask;
 	callout_init(&(timer)->callout, 1);				\
 } while (0)
 
+/*
+ * Timers on the stack (Linux include/linux/timer.h): without
+ * CONFIG_DEBUG_OBJECTS_TIMERS, timer_setup_on_stack() initializes the timer as
+ * timer_setup() does and destroy_timer_on_stack() does nothing.
+ */
+#define	timer_setup_on_stack(timer, func, flags)				\
+	timer_setup(timer, func, flags)
+
+static inline void
+destroy_timer_on_stack(struct timer_list *timer __unused)
+{
+}
+
 extern int mod_timer(struct timer_list *, unsigned long);
 extern void add_timer(struct timer_list *);
 extern void add_timer_on(struct timer_list *, int cpu);
