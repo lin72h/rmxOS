@@ -131,4 +131,39 @@ export_uuid(uint8_t *dst, const linux_uuid_t *src)
 	memcpy(dst, src, sizeof(linux_uuid_t));
 }
 
+static inline bool
+lkpi_uuid_is_xdigit(unsigned char ch)
+{
+
+	if (ch >= '0' && ch <= '9')
+		return (true);
+	if (ch >= 'a' && ch <= 'f')
+		return (true);
+	if (ch >= 'A' && ch <= 'F')
+		return (true);
+	return (false);
+}
+
+/*
+ * Check that the first UUID_STRING_LEN (36) bytes of uuid match the canonical
+ * 8-4-4-4-12 hyphenated hexadecimal layout.  Bytes past index 35 are ignored.
+ */
+static inline bool
+uuid_is_valid(const char *uuid)
+{
+	static const char tmpl[UUID_STRING_LEN + 1] =
+	    "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx";
+	size_t pos;
+
+	for (pos = 0; pos < UUID_STRING_LEN; pos++) {
+		if (tmpl[pos] == '-') {
+			if (uuid[pos] != '-')
+				return (false);
+		} else if (!lkpi_uuid_is_xdigit((unsigned char)uuid[pos])) {
+			return (false);
+		}
+	}
+	return (true);
+}
+
 #endif	/* _LINUXKPI_LINUX_UUID_H */
