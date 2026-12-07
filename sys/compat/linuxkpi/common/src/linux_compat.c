@@ -553,6 +553,24 @@ linux_cdev_pager_populate(vm_object_t vm_obj, vm_pindex_t pidx, int fault_type,
 		 */
 		start = ticks;
 		while (vmap->vm_pfn_count == 0 && err == VM_FAULT_NOPAGE) {
+			/*
+			 * VM_FAULT_NOPAGE without a page: Linux returns to
+			 * user mode, delivers pending signals and faults
+			 * again. Handlers return it when an interruptible
+			 * wait was interrupted (TTM waiting for a fence,
+			 * ttm_bo_vm_fault_idle()): retrying here never
+			 * returns to user mode, and with a fence that does
+			 * not signal the thread spins in the kernel and even
+			 * SIGKILL is never delivered until the timeout.
+			 * Give up immediately on a fatal signal: the process
+			 * is dying, the fault fails (VM_FAULT_SIGSEGV:
+			 * VM_PAGER_ERROR below, not VM_PAGER_BAD, which asks
+			 * for normal fault handling).
+			 */
+			if (fatal_signal_pending(current)) {
+				err = VM_FAULT_SIGSEGV;
+				break;
+			}
 			timeout = lkpi_fault_retry_timeout;
 			if (timeout >= 0 && (ticks - start) / hz >= timeout) {
 				if (ppsratecheck(&lkpi_fault_lastlog,
