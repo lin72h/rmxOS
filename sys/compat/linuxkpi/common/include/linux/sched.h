@@ -129,6 +129,17 @@ put_task_struct(struct task_struct *task)
 #define	yield()		kern_yield(PRI_UNCHANGED)
 #define	sched_yield()	sched_relinquish(curthread)
 
+/*
+ * Directed yield is a hint in Linux (0: nothing done). FreeBSD has none:
+ * give up the CPU and report that the target was not boosted.
+ */
+static inline int
+yield_to(struct task_struct *p __unused, bool preempt __unused)
+{
+	yield();
+	return (0);
+}
+
 #define	need_resched()	(curthread->td_owepreempt || \
     td_ast_pending(curthread, TDA_SCHED))
 

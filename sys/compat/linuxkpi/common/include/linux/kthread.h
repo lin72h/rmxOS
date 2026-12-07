@@ -87,6 +87,16 @@ int linux_in_atomic(void);
 #define	kthread_should_park()		linux_kthread_should_park()
 #define	kthread_unpark(task)		linux_kthread_unpark(task)
 
+/* Linux 6.6: kthread_stop() and drop the caller's task reference. */
+static inline int
+kthread_stop_put(struct task_struct *task)
+{
+	int ret = kthread_stop(task);
+
+	put_task_struct(task);
+	return (ret);
+}
+
 #define	in_atomic()			linux_in_atomic()
 
 /* Only kthread_(create|destroy)_worker interface is allowed */
