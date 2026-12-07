@@ -359,6 +359,16 @@ put_device(struct device *dev)
 		kobject_put(&dev->kobj);
 }
 
+struct device *lkpi_driver_find_next_device(const struct device_driver *drv,
+    struct device *start);
+
+static inline struct device *
+driver_find_next_device(const struct device_driver *drv, struct device *start)
+{
+
+	return (lkpi_driver_find_next_device(drv, start));
+}
+
 struct class *lkpi_class_create(const char *name);
 #if defined(LINUXKPI_VERSION) && LINUXKPI_VERSION >= 60400
 #define	class_create(name)		lkpi_class_create(name)

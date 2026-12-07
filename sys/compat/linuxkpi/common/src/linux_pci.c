@@ -349,6 +349,37 @@ lkpi_pci_get_device(uint32_t vendor, uint32_t device, struct pci_dev *odev)
 	return (found);
 }
 
+struct device *
+lkpi_driver_find_next_device(const struct device_driver *drv,
+    struct device *start)
+{
+	struct pci_dev *pdev;
+	struct device *found;
+	bool seen;
+
+	if (drv == NULL)
+		return (NULL);
+
+	found = NULL;
+	seen = (start == NULL);
+	LKPI_PCI_LOCK();
+	list_for_each_entry(pdev, &lkpi_pci_devices, links) {
+		if (!seen) {
+			if (&pdev->dev == start)
+				seen = true;
+			continue;
+		}
+		if (pdev->dev.driver == drv ||
+		    (pdev->pdrv != NULL && &pdev->pdrv->driver == drv)) {
+			found = get_device(&pdev->dev);
+			break;
+		}
+	}
+	LKPI_PCI_UNLOCK();
+
+	return (found);
+}
+
 /*
  * Shared helper function releasing the bus resources which can be built
  * independent of the way we allocate/initialization the pdev
