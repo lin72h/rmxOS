@@ -1935,15 +1935,19 @@ linux_file_mmap(struct file *fp, vm_map_t map, vm_offset_t *addr, vm_size_t size
 
 	filp = (struct linux_file *)fp->f_data;
 
+	/*
+	 * Anonymous files (anon_inode_getfile(), anon_inode_getfd()) have no
+	 * vnode, hence no mount and no "noexec" restriction; Linux maps them
+	 * like any other file (drm/xe maps its OA buffer through the file
+	 * descriptor of the OA stream).
+	 */
 	vp = filp->f_vnode;
-	if (vp == NULL)
-		return (EOPNOTSUPP);
+	mp = vp != NULL ? vp->v_mount : NULL;
 
 	/*
 	 * Ensure that file and memory protections are
 	 * compatible.
 	 */
-	mp = vp->v_mount;
 	if (mp != NULL && (mp->mnt_flag & MNT_NOEXEC) != 0) {
 		maxprot = VM_PROT_NONE;
 		if ((prot & VM_PROT_EXECUTE) != 0)
