@@ -63,6 +63,14 @@ str_read_write(bool value)
 }
 
 static inline const char *
+str_up_down(bool value)
+{
+	return (value ? "up" : "down");
+}
+
+#define	str_down_up(_v)			str_up_down(!(_v))
+
+static inline const char *
 str_plural(size_t num)
 {
 	return (num == 1 ? "" : "s");
