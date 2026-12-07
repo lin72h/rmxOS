@@ -18,6 +18,7 @@ SRCS=	linux_compat.c \
 	linux_kmod.c \
 	linux_kobject.c \
 	linux_kthread.c \
+	linux_ktime.c \
 	linux_lock.c \
 	linux_math.c \
 	linux_mempool.c \
