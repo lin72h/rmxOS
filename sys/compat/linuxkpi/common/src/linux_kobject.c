@@ -212,8 +212,15 @@ linux_kobject_kfree(struct kobject *kobj)
 	kfree(kobj);
 }
 
+/*
+ * Type of the kobjects of kobject_create() (kobject_create_and_add()):
+ * dynamic_kobj_ktype in Linux (lib/kobject.c), whose attributes are
+ * kobj_attributes. Without sysfs_ops, sysctl_handle_attr() fails with
+ * ENODEV for every attribute of such a kobject.
+ */
 const struct kobj_type linux_kfree_type = {
-	.release = linux_kobject_kfree
+	.release = linux_kobject_kfree,
+	.sysfs_ops = &kobj_sysfs_ops,
 };
 
 void
