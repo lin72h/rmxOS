@@ -314,9 +314,25 @@ linux_work_fn(void *context, int pending)
 			WQ_EXEC_LOCK(wq);
 			/* check if unblocked */
 			if (exec.target != work) {
-				/* reapply block */
-				exec.target = work;
-				break;
+				/*
+				 * The work was queued again while it ran
+				 * (queue_work(), mod_delayed_work(..., 0),
+				 * possibly from its own callback). Linux puts it
+				 * at the tail of the workqueue: it runs after
+				 * the work items queued before, which matters on
+				 * an ordered workqueue (one thread). Running it
+				 * again here at once starved them: a work that
+				 * requeues itself until another one has run
+				 * looped forever (drm/xe: TDR requeued with no
+				 * delay, GT reset worker never run).
+				 * Enqueue the task while this executor is still
+				 * listed, so that another thread of the
+				 * taskqueue cannot run the callback before this
+				 * one has returned; the work state (TASK or
+				 * TIMER) makes the next run call it.
+				 */
+				taskqueue_enqueue(wq->taskqueue,
+				    &work->work_task);
 			}
 			/* FALLTHROUGH */
 		default:
