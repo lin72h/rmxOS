@@ -740,6 +740,14 @@ linux_destroy_workqueue(struct workqueue_struct *wq)
 {
 	atomic_inc(&wq->draining);
 	drain_workqueue(wq);
+	/*
+	 * Code in an RCU read-side section may still try to queue work on
+	 * this workqueue: linux_queue_work_on() then sees it draining and
+	 * gives up, but reads it to find out. Free it only after a grace
+	 * period, as Linux does (it frees a destroyed workqueue with
+	 * call_rcu()), so that such a reader never touches freed memory.
+	 */
+	synchronize_rcu();
 	taskqueue_free(wq->taskqueue);
 	mtx_destroy(&wq->exec_mtx);
 	kfree(wq);
