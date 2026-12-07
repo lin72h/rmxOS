@@ -34,7 +34,9 @@
 #include <sys/sysctl.h>
 #include <sys/lock.h>
 #include <sys/mutex.h>
+#include <sys/queue.h>
 #include <sys/stdarg.h>
+#include <machine/atomic.h>
 
 #include <linux/bitmap.h>
 #include <linux/kobject.h>
@@ -61,6 +63,110 @@ DPCPU_DEFINE_STATIC(struct linux_idr_cache, linux_idr_cache);
  * a builtin bitmap for allocation.
  */
 static MALLOC_DEFINE(M_IDR, "idr", "Linux IDR compat");
+
+/*
+ * Out-of-band tracking of non-zero idr_init_base() bases to avoid growing
+ * struct idr (ABI shared with base modules). Fast-pathed via atomic counter
+ * so callers with base == 0 pay no lock overhead. lkpi_idr_base_mtx is a
+ * strict leaf lock never nested with idr->lock.
+ */
+#define	LKPI_IDR_BASE_BUCKETS	64
+
+struct lkpi_idr_base_entry {
+	TAILQ_ENTRY(lkpi_idr_base_entry)	link;
+	const struct idr			*idr;
+	int					base;
+};
+
+static struct mtx lkpi_idr_base_mtx;
+static TAILQ_HEAD(, lkpi_idr_base_entry) lkpi_idr_base_hash[LKPI_IDR_BASE_BUCKETS];
+static volatile int lkpi_idr_base_active;
+
+static inline u_int
+lkpi_idr_base_bucket(const struct idr *idr)
+{
+	uintptr_t v = (uintptr_t)idr;
+
+	return (((v >> 4) ^ (v >> 12)) & (LKPI_IDR_BASE_BUCKETS - 1));
+}
+
+static void
+lkpi_idr_clear_base(const struct idr *idr)
+{
+	struct lkpi_idr_base_entry *e, *found = NULL;
+	u_int b;
+
+	if (__predict_true(atomic_load_acq_int(&lkpi_idr_base_active) == 0))
+		return;
+
+	b = lkpi_idr_base_bucket(idr);
+	mtx_lock(&lkpi_idr_base_mtx);
+	TAILQ_FOREACH(e, &lkpi_idr_base_hash[b], link) {
+		if (e->idr == idr) {
+			TAILQ_REMOVE(&lkpi_idr_base_hash[b], e, link);
+			atomic_subtract_int(&lkpi_idr_base_active, 1);
+			found = e;
+			break;
+		}
+	}
+	mtx_unlock(&lkpi_idr_base_mtx);
+	if (found != NULL)
+		free(found, M_IDR);
+}
+
+static void
+lkpi_idr_set_base(const struct idr *idr, int base)
+{
+	struct lkpi_idr_base_entry *e, *newe;
+	u_int b;
+
+	if (base <= 0) {
+		lkpi_idr_clear_base(idr);
+		return;
+	}
+
+	newe = malloc(sizeof(*newe), M_IDR, M_NOWAIT | M_ZERO);
+	if (newe == NULL)
+		newe = malloc(sizeof(*newe), M_IDR, M_WAITOK | M_ZERO);
+
+	b = lkpi_idr_base_bucket(idr);
+	mtx_lock(&lkpi_idr_base_mtx);
+	TAILQ_FOREACH(e, &lkpi_idr_base_hash[b], link) {
+		if (e->idr == idr) {
+			e->base = base;
+			mtx_unlock(&lkpi_idr_base_mtx);
+			free(newe, M_IDR);
+			return;
+		}
+	}
+	newe->idr = idr;
+	newe->base = base;
+	TAILQ_INSERT_HEAD(&lkpi_idr_base_hash[b], newe, link);
+	atomic_add_int(&lkpi_idr_base_active, 1);
+	mtx_unlock(&lkpi_idr_base_mtx);
+}
+
+static int
+lkpi_idr_get_base(const struct idr *idr)
+{
+	struct lkpi_idr_base_entry *e;
+	int base = 0;
+	u_int b;
+
+	if (__predict_true(atomic_load_acq_int(&lkpi_idr_base_active) == 0))
+		return (0);
+
+	b = lkpi_idr_base_bucket(idr);
+	mtx_lock(&lkpi_idr_base_mtx);
+	TAILQ_FOREACH(e, &lkpi_idr_base_hash[b], link) {
+		if (e->idr == idr) {
+			base = e->base;
+			break;
+		}
+	}
+	mtx_unlock(&lkpi_idr_base_mtx);
+	return (base);
+}
 
 #define	IDR_LOCK_INIT(_idr)	mtx_init(&(_idr)->lock, "idr", NULL, MTX_DEF);
 #define	IDR_LOCK_DESTROY(_idr)	mtx_destroy(&(_idr)->lock);
@@ -90,7 +196,11 @@ idr_preload_dequeue_locked(struct linux_idr_cache *lic)
 static void
 idr_preload_init(void *arg)
 {
-	int cpu;
+	int cpu, i;
+
+	mtx_init(&lkpi_idr_base_mtx, "lkpi_idr_base", NULL, MTX_DEF);
+	for (i = 0; i < LKPI_IDR_BASE_BUCKETS; i++)
+		TAILQ_INIT(&lkpi_idr_base_hash[i]);
 
 	CPU_FOREACH(cpu) {
 		struct linux_idr_cache *lic =
@@ -104,7 +214,8 @@ SYSINIT(idr_preload_init, SI_SUB_CPU, SI_ORDER_ANY, idr_preload_init, NULL);
 static void
 idr_preload_uninit(void *arg)
 {
-	int cpu;
+	struct lkpi_idr_base_entry *e, *tmp;
+	int cpu, i;
 
 	CPU_FOREACH(cpu) {
 		struct idr_layer *cacheval;
@@ -122,6 +233,17 @@ idr_preload_uninit(void *arg)
 		}
 		spin_lock_destroy(&lic->lock);
 	}
+
+	mtx_lock(&lkpi_idr_base_mtx);
+	for (i = 0; i < LKPI_IDR_BASE_BUCKETS; i++) {
+		TAILQ_FOREACH_SAFE(e, &lkpi_idr_base_hash[i], link, tmp) {
+			TAILQ_REMOVE(&lkpi_idr_base_hash[i], e, link);
+			atomic_subtract_int(&lkpi_idr_base_active, 1);
+			free(e, M_IDR);
+		}
+	}
+	mtx_unlock(&lkpi_idr_base_mtx);
+	mtx_destroy(&lkpi_idr_base_mtx);
 }
 SYSUNINIT(idr_preload_uninit, SI_SUB_LOCK, SI_ORDER_FIRST, idr_preload_uninit, NULL);
 
@@ -172,10 +294,17 @@ idr_pos(int id, int layer)
 }
 
 void
-idr_init(struct idr *idr)
+idr_init_base(struct idr *idr, int base)
 {
 	bzero(idr, sizeof(*idr));
 	IDR_LOCK_INIT(idr);
+	lkpi_idr_set_base(idr, base);
+}
+
+void
+idr_init(struct idr *idr)
+{
+	idr_init_base(idr, 0);
 }
 
 /* Only frees cached pages. */
@@ -192,6 +321,7 @@ idr_destroy(struct idr *idr)
 	if (IDR_LOCK_INITALIZED(idr) == 0)
 		return;
 
+	lkpi_idr_clear_base(idr);
 	idr_remove_all(idr);
 	IDR_LOCK(idr);
 	for (il = idr->free; il != NULL; il = iln) {
@@ -508,13 +638,20 @@ out:
 	return (error);
 }
 
+static int idr_get_new_above_locked(struct idr *idr, void *ptr,
+    int starting_id, int *idp);
+
 int
 idr_get_new(struct idr *idr, void *ptr, int *idp)
 {
-	int retval;
+	int base, retval;
 
+	base = lkpi_idr_get_base(idr);
 	IDR_LOCK(idr);
-	retval = idr_get_new_locked(idr, ptr, idp);
+	if (base > 0)
+		retval = idr_get_new_above_locked(idr, ptr, base, idp);
+	else
+		retval = idr_get_new_locked(idr, ptr, idp);
 	IDR_UNLOCK(idr);
 	return (retval);
 }
@@ -629,8 +766,11 @@ out:
 int
 idr_get_new_above(struct idr *idr, void *ptr, int starting_id, int *idp)
 {
-	int retval;
+	int base, retval;
 
+	base = lkpi_idr_get_base(idr);
+	if (starting_id < base)
+		starting_id = base;
 	IDR_LOCK(idr);
 	retval = idr_get_new_above_locked(idr, ptr, starting_id, idp);
 	IDR_UNLOCK(idr);
@@ -644,7 +784,7 @@ ida_get_new_above(struct ida *ida, int starting_id, int *p_id)
 }
 
 static int
-idr_alloc_locked(struct idr *idr, void *ptr, int start, int end)
+idr_alloc_locked(struct idr *idr, void *ptr, int start, int end, int base)
 {
 	int max = end > 0 ? end - 1 : INT_MAX;
 	int error;
@@ -654,6 +794,8 @@ idr_alloc_locked(struct idr *idr, void *ptr, int start, int end)
 
 	if (unlikely(start < 0))
 		return (-EINVAL);
+	if (start < base)
+		start = base;
 	if (unlikely(max < start))
 		return (-ENOSPC);
 
@@ -674,10 +816,11 @@ idr_alloc_locked(struct idr *idr, void *ptr, int start, int end)
 int
 idr_alloc(struct idr *idr, void *ptr, int start, int end, gfp_t gfp_mask)
 {
-	int retval;
+	int base, retval;
 
+	base = lkpi_idr_get_base(idr);
 	IDR_LOCK(idr);
-	retval = idr_alloc_locked(idr, ptr, start, end);
+	retval = idr_alloc_locked(idr, ptr, start, end, base);
 	IDR_UNLOCK(idr);
 	return (retval);
 }
@@ -685,12 +828,14 @@ idr_alloc(struct idr *idr, void *ptr, int start, int end, gfp_t gfp_mask)
 int
 idr_alloc_cyclic(struct idr *idr, void *ptr, int start, int end, gfp_t gfp_mask)
 {
-	int retval;
+	int base, retval;
 
+	base = lkpi_idr_get_base(idr);
 	IDR_LOCK(idr);
-	retval = idr_alloc_locked(idr, ptr, max(start, idr->next_cyclic_id), end);
+	retval = idr_alloc_locked(idr, ptr, max(start, idr->next_cyclic_id),
+	    end, base);
 	if (unlikely(retval == -ENOSPC))
-		retval = idr_alloc_locked(idr, ptr, start, end);
+		retval = idr_alloc_locked(idr, ptr, start, end, base);
 	if (likely(retval >= 0))
 		idr->next_cyclic_id = retval + 1;
 	IDR_UNLOCK(idr);
