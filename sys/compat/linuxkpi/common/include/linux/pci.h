@@ -1339,12 +1339,20 @@ pcie_aspm_enabled(struct pci_dev *pdev)
 static inline struct pci_dev *
 pcie_find_root_port(struct pci_dev *pdev)
 {
-	device_t root;
+	device_t dev, root;
 
 	if (pdev->root != NULL)
 		return (pdev->root);
 
-	root = pci_find_pcie_root_port(pdev->dev.bsddev);
+	/*
+	 * In the case of DRM drivers, the device is a child of `vgapci`
+	 * (see pci_upstream_bridge() and linux_pci_attach_device()): start
+	 * the lookup from `vgapci`, the only one that is a PCI device.
+	 */
+	dev = pdev->dev.bsddev;
+	if (pdev->pdrv != NULL && pdev->pdrv->isdrm)
+		dev = device_get_parent(dev);
+	root = pci_find_pcie_root_port(dev);
 	if (root == NULL)
 		return (NULL);
 
