@@ -62,4 +62,10 @@ str_read_write(bool value)
 	return (value ? "read" : "write");
 }
 
+static inline const char *
+str_plural(size_t num)
+{
+	return (num == 1 ? "" : "s");
+}
+
 #endif
