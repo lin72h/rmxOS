@@ -31,13 +31,57 @@
 
 #include <linux/page.h>
 
+/*
+ * Linux writes back and invalidates the CPU caches when memory becomes
+ * uncached or write-combining (arch/x86/mm/pat/set_memory.c, cpa_flush()):
+ * a device that does not snoop the CPU caches (a GPU using an uncached or
+ * non-coherent mapping) must not find dirty lines written back over its own
+ * writes later. pmap_change_attr() and pmap_page_set_memattr() do not
+ * flush on CPUs with self-snoop (pmap_invalidate_cache_range()), which only
+ * keeps the CPU coherent with itself; pmap_invalidate_cache_pages() and
+ * pmap_force_invalidate_cache_range() are meant for pages moving to another
+ * cache domain (amd64/pmap.c).
+ */
+static inline void
+lkpi_set_memory_flush_pages(struct page **pages, int count)
+{
+#if defined(__amd64__) || defined(__i386__)
+	pmap_invalidate_cache_pages(pages, count);
+#endif
+}
+
+static inline void
+lkpi_set_memory_flush_range(unsigned long addr, vm_size_t len)
+{
+#if defined(__amd64__) || defined(__i386__)
+	pmap_force_invalidate_cache_range(addr, addr + len);
+#endif
+}
+
+/* Flush the numpages contiguous pages starting at page. */
+static inline void
+lkpi_set_memory_flush_block(struct page *page, int numpages)
+{
+	struct page *p;
+	int i;
+
+	for (i = 0; i < numpages; i++) {
+		p = page + i;
+		lkpi_set_memory_flush_pages(&p, 1);
+	}
+}
+
 static inline int
 set_memory_uc(unsigned long addr, int numpages)
 {
 	vm_size_t len;
+	int error;
 
 	len = (vm_size_t)numpages << PAGE_SHIFT;
-	return (-pmap_change_attr(addr, len, VM_MEMATTR_UNCACHEABLE));
+	error = pmap_change_attr(addr, len, VM_MEMATTR_UNCACHEABLE);
+	if (error == 0)
+		lkpi_set_memory_flush_range(addr, len);
+	return (-error);
 }
 
 static inline int
@@ -45,9 +89,13 @@ set_memory_wc(unsigned long addr, int numpages)
 {
 #ifdef VM_MEMATTR_WRITE_COMBINING
 	vm_size_t len;
+	int error;
 
 	len = (vm_size_t)numpages << PAGE_SHIFT;
-	return (-pmap_change_attr(addr, len, VM_MEMATTR_WRITE_COMBINING));
+	error = pmap_change_attr(addr, len, VM_MEMATTR_WRITE_COMBINING);
+	if (error == 0)
+		lkpi_set_memory_flush_range(addr, len);
+	return (-error);
 #else
 	return (set_memory_uc(addr, numpages));
 #endif
@@ -65,14 +113,24 @@ set_memory_wb(unsigned long addr, int numpages)
 static inline int
 set_pages_uc(struct page *page, int numpages)
 {
-	return (lkpi_set_pages_attr(page, numpages, VM_MEMATTR_UNCACHEABLE));
+	int error;
+
+	error = lkpi_set_pages_attr(page, numpages, VM_MEMATTR_UNCACHEABLE);
+	if (error == 0)
+		lkpi_set_memory_flush_block(page, numpages);
+	return (error);
 }
 
 static inline int
 set_pages_wc(struct page *page, int numpages)
 {
 #ifdef VM_MEMATTR_WRITE_COMBINING
-	return (lkpi_set_pages_attr(page, numpages, VM_MEMATTR_WRITE_COMBINING));
+	int error;
+
+	error = lkpi_set_pages_attr(page, numpages, VM_MEMATTR_WRITE_COMBINING);
+	if (error == 0)
+		lkpi_set_memory_flush_block(page, numpages);
+	return (error);
 #else
 	return (set_pages_uc(page, numpages));
 #endif
@@ -100,7 +158,12 @@ set_pages_array_wc(struct page **pages, int addrinarray)
 	int i;
 
 	for (i = 0; i < addrinarray; i++)
-		set_pages_wc(pages[i], 1);
+#ifdef VM_MEMATTR_WRITE_COMBINING
+		pmap_page_set_memattr(pages[i], VM_MEMATTR_WRITE_COMBINING);
+#else
+		pmap_page_set_memattr(pages[i], VM_MEMATTR_UNCACHEABLE);
+#endif
+	lkpi_set_memory_flush_pages(pages, addrinarray);
 	return (0);
 }
 
@@ -110,7 +173,8 @@ set_pages_array_uc(struct page **pages, int addrinarray)
 	int i;
 
 	for (i = 0; i < addrinarray; i++)
-		set_pages_uc(pages[i], 1);
+		pmap_page_set_memattr(pages[i], VM_MEMATTR_UNCACHEABLE);
+	lkpi_set_memory_flush_pages(pages, addrinarray);
 	return (0);
 }
 

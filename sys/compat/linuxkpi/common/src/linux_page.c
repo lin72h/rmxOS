@@ -598,7 +598,19 @@ retry:
 		}
 		vm_page_valid(page);
 	}
-	pmap_page_set_memattr(page, pgprot2cachemode(prot));
+	/*
+	 * Memory that becomes uncached or write-combining for a device that
+	 * does not snoop the CPU caches: write back and invalidate them, as
+	 * set_pages_wc() does (asm/set_memory.h); pmap_page_set_memattr()
+	 * does not on CPUs with self-snoop.
+	 */
+	if (pmap_page_get_memattr(page) != pgprot2cachemode(prot)) {
+		pmap_page_set_memattr(page, pgprot2cachemode(prot));
+#if defined(__amd64__) || defined(__i386__)
+		if (pgprot2cachemode(prot) != VM_MEMATTR_WRITE_BACK)
+			pmap_invalidate_cache_pages(&page, 1);
+#endif
+	}
 	vma->vm_pfn_count++;
 
 	return (VM_FAULT_NOPAGE);
