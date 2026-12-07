@@ -616,6 +616,165 @@ retry:
 	return (VM_FAULT_NOPAGE);
 }
 
+/*
+ * Page frames given to remap_pfn_range() by an mmap method.  On Linux, the
+ * method fills the page tables of the new mapping at once.  Here the mapping
+ * has no VM object yet while the method runs: the frames are recorded, per
+ * page of the VM area, and served on fault by lkpi_remap_vm_ops, which
+ * linux_mmap_object() installs once the method returns.  The VM area, and
+ * its reference on the file, then live as long as the mapping, as on Linux
+ * (the driver typically frees the pages in the file's release method).
+ */
+#define	LKPI_REMAP_NONE	(~0UL)
+
+struct lkpi_remap {
+	TAILQ_ENTRY(lkpi_remap)	link;
+	struct vm_area_struct	*vma;
+	pgprot_t		prot;
+	unsigned long		npages;
+	unsigned long		pfn[];
+};
+
+static MALLOC_DEFINE(M_LKPI_REMAP, "lkpiremap", "LinuxKPI remap_pfn_range");
+static struct mtx lkpi_remap_mtx;
+MTX_SYSINIT(lkpi_remap, &lkpi_remap_mtx, "lkpi remap", MTX_DEF);
+static TAILQ_HEAD(, lkpi_remap) lkpi_remap_head =
+    TAILQ_HEAD_INITIALIZER(lkpi_remap_head);
+
+static struct lkpi_remap *
+lkpi_remap_find_locked(struct vm_area_struct *vma)
+{
+	struct lkpi_remap *r;
+
+	mtx_assert(&lkpi_remap_mtx, MA_OWNED);
+	TAILQ_FOREACH(r, &lkpi_remap_head, link) {
+		if (r->vma == vma)
+			return (r);
+	}
+	return (NULL);
+}
+
+static struct lkpi_remap *
+lkpi_remap_take(struct vm_area_struct *vma)
+{
+	struct lkpi_remap *r;
+
+	mtx_lock(&lkpi_remap_mtx);
+	r = lkpi_remap_find_locked(vma);
+	if (r != NULL)
+		TAILQ_REMOVE(&lkpi_remap_head, r, link);
+	mtx_unlock(&lkpi_remap_mtx);
+	return (r);
+}
+
+static int
+lkpi_remap_record(struct vm_area_struct *vma, unsigned long start_addr,
+    unsigned long start_pfn, unsigned long size, pgprot_t prot)
+{
+	struct lkpi_remap *r, *new;
+	unsigned long first, i, n, npages;
+
+	npages = vma_pages(vma);
+	/* PAGE_MASK is ~(PAGE_SIZE - 1) here, as on Linux. */
+	if ((start_addr & (PAGE_SIZE - 1)) != 0 ||
+	    (size & (PAGE_SIZE - 1)) != 0 ||
+	    start_addr < vma->vm_start || start_addr > vma->vm_end ||
+	    size > vma->vm_end - start_addr)
+		return (-EINVAL);
+	first = (start_addr - vma->vm_start) >> PAGE_SHIFT;
+	n = size >> PAGE_SHIFT;
+
+	new = malloc(sizeof(*new) + npages * sizeof(new->pfn[0]), M_LKPI_REMAP,
+	    M_WAITOK);
+	new->vma = vma;
+	new->prot = prot;
+	new->npages = npages;
+	for (i = 0; i < npages; i++)
+		new->pfn[i] = LKPI_REMAP_NONE;
+
+	mtx_lock(&lkpi_remap_mtx);
+	r = lkpi_remap_find_locked(vma);
+	if (r == NULL) {
+		r = new;
+		new = NULL;
+		TAILQ_INSERT_TAIL(&lkpi_remap_head, r, link);
+	} else if (r->prot != prot) {
+		/* One cache attribute per mapping: see linux_mmap_object(). */
+		mtx_unlock(&lkpi_remap_mtx);
+		free(new, M_LKPI_REMAP);
+		return (-EINVAL);
+	}
+	for (i = 0; i < n; i++)
+		r->pfn[first + i] = start_pfn + i;
+	mtx_unlock(&lkpi_remap_mtx);
+	free(new, M_LKPI_REMAP);
+	return (0);
+}
+
+static void
+lkpi_remap_vm_open(struct vm_area_struct *vma __unused)
+{
+}
+
+static void
+lkpi_remap_vm_close(struct vm_area_struct *vma)
+{
+	free(vma->vm_private_data, M_LKPI_REMAP);
+	vma->vm_private_data = NULL;
+}
+
+static int
+lkpi_remap_vm_fault(struct vm_fault *vmf)
+{
+	struct vm_area_struct *vma = vmf->vma;
+	struct lkpi_remap *r = vma->vm_private_data;
+	unsigned long addr, idx;
+	vm_fault_t ret;
+
+	addr = (uintptr_t)vmf->virtual_address;
+	idx = (addr - vma->vm_start) >> PAGE_SHIFT;
+	/* Pages the method did not remap: SIGBUS, as on Linux. */
+	if (addr < vma->vm_start || idx >= r->npages ||
+	    r->pfn[idx] == LKPI_REMAP_NONE)
+		return (VM_FAULT_SIGBUS);
+	VM_OBJECT_WLOCK(vma->vm_obj);
+	ret = lkpi_vmf_insert_pfn_prot_locked(vma, vma->vm_start +
+	    (idx << PAGE_SHIFT), r->pfn[idx], r->prot);
+	VM_OBJECT_WUNLOCK(vma->vm_obj);
+	return (ret);
+}
+
+static const struct vm_operations_struct lkpi_remap_vm_ops = {
+	.open	= lkpi_remap_vm_open,
+	.close	= lkpi_remap_vm_close,
+	.fault	= lkpi_remap_vm_fault,
+};
+
+int
+lkpi_remap_attach(struct vm_area_struct *vma)
+{
+	struct lkpi_remap *r;
+
+	r = lkpi_remap_take(vma);
+	if (r == NULL)
+		return (0);
+	if (vma->vm_ops != NULL) {
+		/* Remapped frames and the driver's own fault handler. */
+		free(r, M_LKPI_REMAP);
+		return (EINVAL);
+	}
+	vma->vm_ops = &lkpi_remap_vm_ops;
+	vma->vm_private_data = r;
+	vma->vm_page_prot = r->prot;
+	return (0);
+}
+
+void
+lkpi_remap_discard(struct vm_area_struct *vma)
+{
+	free(lkpi_remap_take(vma), M_LKPI_REMAP);
+}
+
 int
 lkpi_remap_pfn_range(struct vm_area_struct *vma, unsigned long start_addr,
     unsigned long start_pfn, unsigned long size, pgprot_t prot)
@@ -625,6 +784,10 @@ lkpi_remap_pfn_range(struct vm_area_struct *vma, unsigned long start_addr,
 	int err = 0;
 
 	vm_obj = vma->vm_obj;
+	/* Called by an mmap method: no VM object yet. */
+	if (vm_obj == NULL)
+		return (lkpi_remap_record(vma, start_addr, start_pfn, size,
+		    prot));
 
 	VM_OBJECT_WLOCK(vm_obj);
 	for (addr = start_addr, pfn = start_pfn;

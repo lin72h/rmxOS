@@ -1481,7 +1481,15 @@ linux_mmap_object(struct file *fp, struct linux_file *filp,
 	}
 
 	if (error != 0) {
+		lkpi_remap_discard(vmap);
 		linux_cdev_handle_free(vmap);
+		return (error);
+	}
+
+	/* Frames the method gave to remap_pfn_range(): served on fault. */
+	error = lkpi_remap_attach(vmap);
+	if (error != 0) {
+		linux_cdev_handle_close_free(vmap);
 		return (error);
 	}
 

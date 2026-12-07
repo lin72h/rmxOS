@@ -263,6 +263,16 @@ int lkpi_remap_pfn_range(struct vm_area_struct *vma,
     pgprot_t prot);
 
 /*
+ * FreeBSD: remap_pfn_range() called by an mmap method, before the mapping
+ * has a VM object, records the page frames; after the method returns,
+ * lkpi_remap_attach() makes the VM area serve them on fault (returns an
+ * error number if the method also set vm_ops), lkpi_remap_discard() drops
+ * them when the mmap fails.
+ */
+int lkpi_remap_attach(struct vm_area_struct *vma);
+void lkpi_remap_discard(struct vm_area_struct *vma);
+
+/*
  * FreeBSD: VM object for a driver object that is not a Linux file, set up by
  * its Linux mmap method (dma-buf), for the fo_mmap method of its file.
  */
