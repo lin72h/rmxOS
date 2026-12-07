@@ -13,169 +13,235 @@
 #include <linux/kernel.h>	/* pr_debug */
 #include <linux/device.h>
 #include <linux/pm.h>
+#include <asm/atomic.h>
 
 /*
- * Return values, where needed, are based on the !CONFIG_PM/!CONFIG_PM_SLEEP
- * assumption given we currently do not support anything in here.
- * Several values used to be hard coded in the previous implementation
- * with the assumption that CONFIG_PM was set for the driver to compile
- * and returned appropriate values as needed for drm-kmod.  They were restored
- * inline leaving the TODO logging available as the implementation itself is
- * still missing as are any non-trivial dev->power bits in LinuxKPI.
+ * Runtime PM (linux_pm_runtime.c). The state of a device lives in a side
+ * table of linuxkpi; only the usage count is in struct device
+ * (dev->power.usage_count), so that taking and dropping references
+ * without a transition needs no lookup.
  */
 
+#define	RPM_ASYNC	0x01	/* request is asynchronous */
+#define	RPM_NOWAIT	0x02	/* do not wait for a concurrent transition */
+#define	RPM_GET_PUT	0x04	/* increment or decrement the usage count */
+#define	RPM_AUTO	0x08	/* use the autosuspend delay */
+
+int __pm_runtime_idle(struct device *dev, int rpmflags);
+int __pm_runtime_suspend(struct device *dev, int rpmflags);
+int __pm_runtime_resume(struct device *dev, int rpmflags);
+int lkpi_pm_runtime_get_conditional(struct device *dev, bool ign_usage_count);
+int pm_schedule_suspend(struct device *dev, unsigned int delay);
+int __pm_runtime_set_status(struct device *dev, unsigned int status);
+int pm_runtime_barrier(struct device *dev);
+void pm_runtime_enable(struct device *dev);
+void __pm_runtime_disable(struct device *dev, bool check_resume);
+int devm_pm_runtime_enable(struct device *dev);
+void pm_runtime_allow(struct device *dev);
+void pm_runtime_forbid(struct device *dev);
+void pm_runtime_no_callbacks(struct device *dev);
+void pm_runtime_irq_safe(struct device *dev);
+void pm_suspend_ignore_children(struct device *dev, bool enable);
+void __pm_runtime_use_autosuspend(struct device *dev, bool use);
+void pm_runtime_set_autosuspend_delay(struct device *dev, int delay);
+u64 pm_runtime_autosuspend_expiration(struct device *dev);
+void pm_runtime_mark_last_busy(struct device *dev);
+bool pm_runtime_enabled(struct device *dev);
+bool pm_runtime_suspended(struct device *dev);
+bool pm_runtime_active(struct device *dev);
+bool pm_runtime_status_suspended(struct device *dev);
+bool pm_runtime_has_no_callbacks(struct device *dev);
+u64 pm_runtime_active_time(struct device *dev);
+u64 pm_runtime_suspended_time(struct device *dev);
+
+/* FreeBSD: returns the device's runtime PM status from the side table. */
+enum rpm_status lkpi_pm_runtime_status(struct device *dev);
+/* FreeBSD: for the bus code of linuxkpi (PCI). */
+void lkpi_pm_runtime_set_bus_ops(struct device *dev,
+    const struct dev_pm_ops *ops);
+int lkpi_pm_runtime_add_sysfs(struct device *dev);
+void lkpi_pm_runtime_release(struct device *dev);
+
 static inline void
-pm_runtime_enable(struct device *dev __unused)
+pm_runtime_get_noresume(struct device *dev)
 {
-	pr_debug("%s TODO\n", __func__);
+	atomic_inc(&dev->power.usage_count);
 }
 
 static inline void
-pm_runtime_disable(struct device *dev __unused)
+pm_runtime_put_noidle(struct device *dev)
 {
-	pr_debug("%s TODO\n", __func__);
-}
-
-static inline void
-pm_runtime_allow(struct device *dev __unused)
-{
-	pr_debug("%s TODO\n", __func__);
-}
-
-static inline void
-pm_runtime_forbid(struct device *dev __unused)
-{
-	pr_debug("%s TODO\n", __func__);
-}
-
-
-static inline void
-pm_runtime_mark_last_busy(struct device *dev __unused)
-{
-	pr_debug("%s TODO\n", __func__);
-}
-
-static inline void
-pm_runtime_get_noresume(struct device *dev __unused)
-{
-	pr_debug("%s TODO\n", __func__);
-}
-
-static inline void
-pm_runtime_put_noidle(struct device *dev __unused)
-{
-	pr_debug("%s TODO\n", __func__);
+	atomic_add_unless(&dev->power.usage_count, -1, 0);
 }
 
 static inline bool
-pm_runtime_suspended(struct device *dev __unused)
+pm_runtime_is_irq_safe(struct device *dev)
 {
-	pr_debug("%s TODO\n", __func__);
 	return (false);
+}
+
+static inline int
+pm_runtime_idle(struct device *dev)
+{
+	return (__pm_runtime_idle(dev, 0));
+}
+
+static inline int
+pm_runtime_suspend(struct device *dev)
+{
+	return (__pm_runtime_suspend(dev, 0));
 }
 
 static inline int
 pm_runtime_autosuspend(struct device *dev)
 {
-	pm_runtime_mark_last_busy(dev);
-	pr_debug("%s TODO\n", __func__);
-	return (-ENOSYS);
+	return (__pm_runtime_suspend(dev, RPM_AUTO));
 }
 
-static inline void
-pm_runtime_use_autosuspend(struct device *dev __unused)
+static inline int
+pm_runtime_resume(struct device *dev)
 {
-	pr_debug("%s TODO\n", __func__);
+	return (__pm_runtime_resume(dev, 0));
 }
 
-static inline void
-pm_runtime_dont_use_autosuspend(struct device *dev __unused)
+static inline int
+pm_request_idle(struct device *dev)
 {
-	pr_debug("%s TODO\n", __func__);
+	return (__pm_runtime_idle(dev, RPM_ASYNC));
 }
 
-static inline void
-pm_runtime_set_autosuspend_delay(struct device *dev __unused, int delay __unused)
+static inline int
+pm_request_resume(struct device *dev)
 {
-	pr_debug("%s TODO\n", __func__);
+	return (__pm_runtime_resume(dev, RPM_ASYNC));
+}
+
+static inline int
+pm_request_autosuspend(struct device *dev)
+{
+	return (__pm_runtime_suspend(dev, RPM_ASYNC | RPM_AUTO));
+}
+
+static inline int
+pm_runtime_get(struct device *dev)
+{
+	return (__pm_runtime_resume(dev, RPM_GET_PUT | RPM_ASYNC));
+}
+
+static inline int
+pm_runtime_get_sync(struct device *dev)
+{
+	return (__pm_runtime_resume(dev, RPM_GET_PUT));
+}
+
+static inline int
+pm_runtime_resume_and_get(struct device *dev)
+{
+	int ret;
+
+	ret = __pm_runtime_resume(dev, RPM_GET_PUT);
+	if (ret < 0) {
+		pm_runtime_put_noidle(dev);
+		return (ret);
+	}
+	return (0);
+}
+
+static inline int
+pm_runtime_put(struct device *dev)
+{
+	return (__pm_runtime_idle(dev, RPM_GET_PUT | RPM_ASYNC));
+}
+
+static inline int
+__pm_runtime_put_autosuspend(struct device *dev)
+{
+	return (__pm_runtime_suspend(dev, RPM_GET_PUT | RPM_ASYNC | RPM_AUTO));
 }
 
 static inline int
 pm_runtime_put_autosuspend(struct device *dev)
 {
-	pm_runtime_mark_last_busy(dev);
-	pr_debug("%s TODO\n", __func__);
-	return (-ENOSYS);
+	return (__pm_runtime_suspend(dev, RPM_GET_PUT | RPM_ASYNC | RPM_AUTO));
 }
 
 static inline int
-pm_runtime_set_active(struct device *dev __unused)
+pm_runtime_put_sync(struct device *dev)
 {
-	pr_debug("%s TODO\n", __func__);
-	return (0);
+	return (__pm_runtime_idle(dev, RPM_GET_PUT));
+}
+
+static inline int
+pm_runtime_put_sync_suspend(struct device *dev)
+{
+	return (__pm_runtime_suspend(dev, RPM_GET_PUT));
+}
+
+static inline int
+pm_runtime_put_sync_autosuspend(struct device *dev)
+{
+	return (__pm_runtime_suspend(dev, RPM_GET_PUT | RPM_AUTO));
 }
 
 static inline void
-pm_runtime_put(struct device *dev __unused)
+pm_runtime_dont_use_autosuspend(struct device *dev)
 {
-	pr_debug("%s TODO\n", __func__);
+
+	__pm_runtime_use_autosuspend(dev, false);
 }
 
 static inline int
-pm_runtime_resume(struct device *dev __unused)
+pm_runtime_set_active(struct device *dev)
 {
-	pr_debug("%s TODO\n", __func__);
-	return (1);
+
+	return (__pm_runtime_set_status(dev, RPM_ACTIVE));
+}
+
+static inline void
+pm_runtime_use_autosuspend(struct device *dev)
+{
+
+	__pm_runtime_use_autosuspend(dev, true);
 }
 
 static inline int
-pm_runtime_get_sync(struct device *dev __unused)
+pm_runtime_set_suspended(struct device *dev)
 {
-	pr_debug("%s TODO\n", __func__);
-#ifdef CONFIG_PM
-	return (0);
-#else
-	return (1);
-#endif
+
+	return (__pm_runtime_set_status(dev, RPM_SUSPENDED));
+}
+
+static inline void
+pm_runtime_disable(struct device *dev)
+{
+
+	__pm_runtime_disable(dev, true);
+}
+
+/* The device never takes part in system PM transitions of its own. */
+static inline void
+device_set_pm_not_required(struct device *dev)
+{
 }
 
 static inline int
-pm_runtime_get_if_in_use(struct device *dev __unused)
+pm_runtime_get_if_in_use(struct device *dev)
 {
-	pr_debug("%s TODO\n", __func__);
-#ifdef CONFIG_PM
-	return (1);
-#else
-	return (-EINVAL);
-#endif
+	return (lkpi_pm_runtime_get_conditional(dev, false));
 }
 
 #if defined(LINUXKPI_VERSION) && LINUXKPI_VERSION < 60900
 static inline int
-pm_runtime_get_if_active(struct device *dev __unused, bool x __unused)
+pm_runtime_get_if_active(struct device *dev, bool ign_usage_count)
+{
+	return (lkpi_pm_runtime_get_conditional(dev, ign_usage_count));
+}
 #else
 static inline int
-pm_runtime_get_if_active(struct device *dev __unused)
-#endif
+pm_runtime_get_if_active(struct device *dev)
 {
-	pr_debug("%s TODO\n", __func__);
-#ifdef CONFIG_PM
-	return (1);
-#else
-	return (-EINVAL);
-#endif
-
+	return (lkpi_pm_runtime_get_conditional(dev, true));
 }
-
-static inline int
-pm_runtime_resume_and_get(struct device *dev __unused)
-{
-	pr_debug("%s TODO\n", __func__);
-#ifdef CONFIG_PM
-	return (0);
-#else
-	return (1);
 #endif
-}
 
 #endif	/* _LINUXKPI_LINUX_PM_RUNTIME_H_ */

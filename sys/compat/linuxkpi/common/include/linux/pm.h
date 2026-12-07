@@ -52,6 +52,27 @@ struct dev_pm_info {
 	bool can_wakeup;
 };
 
+/* Runtime PM states of Linux (linux_pm_runtime.c, lkpi_pm_runtime_status()). */
+enum rpm_status {
+	RPM_INVALID = -1,
+	RPM_ACTIVE = 0,
+	RPM_RESUMING,
+	RPM_SUSPENDED,
+	RPM_SUSPENDING,
+};
+
+#define	RUNTIME_PM_OPS(_suspendfunc, _resumefunc, _idlefunc)		\
+	.runtime_suspend = _suspendfunc,				\
+	.runtime_resume = _resumefunc,					\
+	.runtime_idle = _idlefunc,
+
+#ifdef CONFIG_PM
+#define	SET_RUNTIME_PM_OPS(_suspendfunc, _resumefunc, _idlefunc)	\
+	RUNTIME_PM_OPS(_suspendfunc, _resumefunc, _idlefunc)
+#else
+#define	SET_RUNTIME_PM_OPS(_suspendfunc, _resumefunc, _idlefunc)
+#endif
+
 #define	PM_EVENT_FREEZE		0x0001
 #define	PM_EVENT_SUSPEND	0x0002
 

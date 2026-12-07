@@ -89,6 +89,7 @@
 #include <linux/list.h>
 #include <linux/kthread.h>
 #include <linux/kernel.h>
+#include <linux/pm_runtime.h>
 #include <linux/compat.h>
 #include <linux/io-mapping.h>
 #include <linux/poll.h>
@@ -264,6 +265,8 @@ linux_dev_release(struct kobject *kobj)
 	struct device *dev;
 
 	dev = container_of(kobj, struct device, kobj);
+	/* Runtime PM state of the device (side table), timer and requests. */
+	lkpi_pm_runtime_release(dev);
 	/* This is the precedence defined by linux. */
 	if (dev->release)
 		dev->release(dev);

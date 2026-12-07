@@ -78,6 +78,7 @@
 #include <linux/vmalloc.h>
 #define	WANT_NATIVE_PCI_GET_SLOT
 #include <linux/pci.h>
+#include <linux/pm_runtime.h>
 #include <linux/compat.h>
 
 #include <linux/backlight.h>
@@ -644,6 +645,103 @@ lkpi_pci_get_slot(struct pci_bus *pbus, unsigned int devfn)
 
 
 /*
+ * Runtime PM, bus layer (Linux drivers/pci/pci-driver.c,
+ * pci_pm_runtime_*()): the driver's callbacks, then the PCI power state.
+ * Power state and configuration space are those of the PCI device itself:
+ * for a DRM driver, the parent vgapci of drmnN (its methods would log each
+ * call, vga_pci_set_powerstate()); both share the same pci_devinfo.
+ */
+static device_t
+lkpi_pci_pm_bsddev(struct pci_dev *pdev)
+{
+	return (pdev->pdrv != NULL && pdev->pdrv->isdrm ?
+	    device_get_parent(pdev->dev.bsddev) : pdev->dev.bsddev);
+}
+
+static const struct dev_pm_ops *
+lkpi_pci_driver_pm(struct pci_dev *pdev)
+{
+	return (pdev->pdrv != NULL ? pdev->pdrv->driver.pm : NULL);
+}
+
+static int
+lkpi_pci_runtime_suspend(struct device *dev)
+{
+	struct pci_dev *pdev = to_pci_dev(dev);
+	const struct dev_pm_ops *pm = lkpi_pci_driver_pm(pdev);
+	device_t bsddev = lkpi_pci_pm_bsddev(pdev);
+	int error;
+
+	if (pm != NULL && pm->runtime_suspend != NULL) {
+		error = pm->runtime_suspend(dev);
+		if (error != 0)
+			return (error);
+	}
+	/* The driver may have chosen the low power state itself. */
+	if (pci_get_powerstate(bsddev) != PCI_POWERSTATE_D0)
+		return (0);
+	/* pci_save_state() of FreeBSD (shadowed by linux/pci.h). */
+	pci_cfg_save(bsddev, device_get_ivars(bsddev), 0);
+	/*
+	 * PCI_POWERSTATE_D3 is the only D3 that pci_set_powerstate() takes
+	 * (pci_set_powerstate_method() refuses PCI_POWERSTATE_D3_HOT with
+	 * EINVAL): PMCSR in D3, then ACPI _PS3 (acpi_pci).
+	 */
+	(void)pci_set_powerstate(bsddev, PCI_POWERSTATE_D3);
+	return (0);
+}
+
+static int
+lkpi_pci_runtime_resume(struct device *dev)
+{
+	struct pci_dev *pdev = to_pci_dev(dev);
+	const struct dev_pm_ops *pm = lkpi_pci_driver_pm(pdev);
+	device_t bsddev = lkpi_pci_pm_bsddev(pdev);
+
+	/* Back to D0 with the saved configuration (pci_cfg_restore()). */
+	if (pci_get_powerstate(bsddev) != PCI_POWERSTATE_D0)
+		pci_cfg_restore(bsddev, device_get_ivars(bsddev));
+	if (pm != NULL && pm->runtime_resume != NULL)
+		return (pm->runtime_resume(dev));
+	return (0);
+}
+
+static int
+lkpi_pci_runtime_idle(struct device *dev)
+{
+	const struct dev_pm_ops *pm = lkpi_pci_driver_pm(to_pci_dev(dev));
+
+	/* No dev_pm_ops: the driver does not do runtime PM. */
+	if (pm == NULL)
+		return (-ENOSYS);
+	if (pm->runtime_idle != NULL)
+		return (pm->runtime_idle(dev));
+	return (0);
+}
+
+static const struct dev_pm_ops lkpi_pci_rpm_ops = {
+	.runtime_suspend = lkpi_pci_runtime_suspend,
+	.runtime_resume = lkpi_pci_runtime_resume,
+	.runtime_idle = lkpi_pci_runtime_idle,
+};
+
+/*
+ * As Linux pci_pm_init(): runtime PM enabled, device active, control "on"
+ * (forbidden: a driver opts in with pm_runtime_allow()).
+ */
+static void
+lkpi_pci_rpm_init(struct pci_dev *pdev)
+{
+	struct device *dev = &pdev->dev;
+
+	lkpi_pm_runtime_set_bus_ops(dev, &lkpi_pci_rpm_ops);
+	(void)lkpi_pm_runtime_add_sysfs(dev);
+	pm_runtime_forbid(dev);
+	pm_runtime_set_active(dev);
+	pm_runtime_enable(dev);
+}
+
+/*
  * LinuxKPI PCI dev (pdev) initialization/free from the BUS functions.
  */
 /* Note well: this function is public and used by, e.g. nvidia-drm. */
@@ -717,9 +815,18 @@ linux_pci_attach_device(device_t dev, struct pci_driver *pdrv,
 	}
 
 	if (pdrv != NULL) {
+		/*
+		 * As Linux local_pci_probe(): the device is active during
+		 * probe, with a usage reference that remove gives back.
+		 */
+		lkpi_pci_rpm_init(pdev);
+		pm_runtime_get_sync(&pdev->dev);
 		error = pdrv->probe(pdev, id);
-		if (error)
+		if (error) {
+			__pm_runtime_disable(&pdev->dev, false);
+			pm_runtime_put_noidle(&pdev->dev);
 			goto out_err;
+		}
 	}
 	return (0);
 
@@ -759,8 +866,18 @@ linux_pci_detach_device(struct pci_dev *pdev)
 	 * until we return from here.
 	 */
 
-	if (pdev->pdrv != NULL)
+	if (pdev->pdrv != NULL) {
+		/*
+		 * As Linux pci_device_remove(): the device is active, with no
+		 * runtime PM activity left, while the driver goes away; then
+		 * the usage reference taken for the probe is dropped.
+		 */
+		pm_runtime_get_sync(&pdev->dev);
+		pm_runtime_barrier(&pdev->dev);
 		pdev->pdrv->remove(pdev);
+		pm_runtime_put_noidle(&pdev->dev);
+		pm_runtime_put_sync(&pdev->dev);
+	}
 
 	/*
 	 * As on Linux when a driver is unbound, release the devres actions now.
@@ -769,6 +886,16 @@ linux_pci_detach_device(struct pci_dev *pdev)
 	 * on this very device, which then never gets released.
 	 */
 	lkpi_devres_release_free_list(&pdev->dev);
+
+	/*
+	 * Runtime PM stops only now: its callbacks are those of the driver
+	 * going away, but the release actions of the driver's managed
+	 * resources may still use it, as on Linux, where device_unbind_cleanup()
+	 * releases them (devres_release_all()) with runtime PM still enabled
+	 * (pm_runtime_reinit() does not disable it).
+	 */
+	if (pdev->pdrv != NULL)
+		__pm_runtime_disable(&pdev->dev, false);
 
 	pci_dev_put(pdev);
 
@@ -1614,6 +1741,16 @@ lkpi_pci_suspend(device_t dev)
 	pdev = device_get_softc(dev);
 	pmops = pdev->pdrv->driver.pm;
 
+	/*
+	 * As Linux device_prepare(), __device_suspend() and pci_pm_suspend():
+	 * block new runtime suspends until the system resumes, drain any
+	 * in-flight async runtime PM work/idle callback, and resume the
+	 * device from runtime suspend before invoking system suspend callbacks.
+	 */
+	pm_runtime_get_noresume(&pdev->dev);
+	pm_runtime_barrier(&pdev->dev);
+	pm_runtime_resume(&pdev->dev);
+
 	if (pdev->pdrv->suspend != NULL)
 		error = -pdev->pdrv->suspend(pdev, pm);
 	else if (pmops != NULL && pmops->suspend != NULL) {
@@ -1623,6 +1760,8 @@ lkpi_pci_suspend(device_t dev)
 		if (error == 0 && pmops->suspend_noirq != NULL)
 			error = -pmops->suspend_noirq(&pdev->dev);
 	}
+	if (error != 0)
+		pm_runtime_put(&pdev->dev);
 	return (error);
 }
 
@@ -1646,6 +1785,9 @@ lkpi_pci_resume(device_t dev)
 		if (error == 0 && pmops->resume != NULL)
 			error = -pmops->resume(&pdev->dev);
 	}
+	/* As Linux device_complete(). */
+	pm_runtime_mark_last_busy(&pdev->dev);
+	pm_runtime_put(&pdev->dev);
 	return (error);
 }
 
