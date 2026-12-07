@@ -52,6 +52,25 @@ enum {
 static struct workqueue_struct *linux_system_short_wq;
 static struct workqueue_struct *linux_system_long_wq;
 
+/*
+ * Taskqueue of a work item that is not idle. The first
+ * linux_queue_work_on() or linux_queue_delayed_work_on() of a work item
+ * changes work->state before it stores work->work_queue: a flush or cancel
+ * on another CPU in between saw a queued work item without a workqueue and
+ * dereferenced NULL. The store follows within a few instructions: wait for
+ * it. work_queue is never reset to NULL afterwards.
+ */
+static struct taskqueue *
+linux_work_taskqueue(struct work_struct *work)
+{
+	struct workqueue_struct *wq;
+
+	while ((wq = (struct workqueue_struct *)atomic_load_acq_ptr(
+	    (volatile uintptr_t *)&work->work_queue)) == NULL)
+		cpu_spinwait();
+	return (wq->taskqueue);
+}
+
 struct workqueue_struct *system_wq;
 struct workqueue_struct *system_long_wq;
 struct workqueue_struct *system_unbound_wq;
@@ -150,7 +169,8 @@ linux_queue_work_on(int cpu __unused, struct workqueue_struct *wq,
 			return (true);
 		/* FALLTHROUGH */
 	case WORK_ST_IDLE:
-		work->work_queue = wq;
+		atomic_store_rel_ptr((volatile uintptr_t *)&work->work_queue,
+		    (uintptr_t)wq);
 		taskqueue_enqueue(wq->taskqueue, &work->work_task);
 		return (true);
 	default:
@@ -245,7 +265,8 @@ linux_queue_delayed_work_on(int cpu, struct workqueue_struct *wq,
 		}
 		/* FALLTHROUGH */
 	case WORK_ST_IDLE:
-		dwork->work.work_queue = wq;
+		atomic_store_rel_ptr(
+		    (volatile uintptr_t *)&dwork->work.work_queue, (uintptr_t)wq);
 		dwork->timer.expires = jiffies + delay;
 
 		if (delay == 0) {
@@ -407,7 +428,7 @@ linux_cancel_work(struct work_struct *work)
 
 	switch (linux_update_state(&work->state, states)) {
 	case WORK_ST_TASK:
-		tq = work->work_queue->taskqueue;
+		tq = linux_work_taskqueue(work);
 		if (taskqueue_cancel(tq, &work->work_task, NULL) == 0)
 			return (true);
 		/* FALLTHROUGH */
@@ -442,12 +463,12 @@ retry:
 	case WORK_ST_TIMER:
 		return (retval);
 	case WORK_ST_EXEC:
-		tq = work->work_queue->taskqueue;
+		tq = linux_work_taskqueue(work);
 		if (taskqueue_cancel(tq, &work->work_task, NULL) != 0)
 			taskqueue_drain(tq, &work->work_task);
 		goto retry;	/* work may have restarted itself */
 	default:
-		tq = work->work_queue->taskqueue;
+		tq = linux_work_taskqueue(work);
 		if (taskqueue_cancel(tq, &work->work_task, NULL) != 0)
 			taskqueue_drain(tq, &work->work_task);
 		retval = true;
@@ -508,7 +529,7 @@ linux_cancel_delayed_work(struct delayed_work *dwork)
 		}
 		/* FALLTHROUGH */
 	case WORK_ST_TASK:
-		tq = dwork->work.work_queue->taskqueue;
+		tq = linux_work_taskqueue(&dwork->work);
 		if (taskqueue_cancel(tq, &dwork->work.work_task, NULL) == 0) {
 			atomic_cmpxchg(&dwork->work.state,
 			    WORK_ST_CANCEL, WORK_ST_IDLE);
@@ -566,7 +587,7 @@ linux_cancel_delayed_work_sync_int(struct delayed_work *dwork, u_int *pending,
 	case WORK_ST_CANCEL:
 		stopped = (callout_stop(&dwork->timer.callout) == 1);
 
-		tq = dwork->work.work_queue->taskqueue;
+		tq = linux_work_taskqueue(&dwork->work);
 		ret = taskqueue_cancel(tq, &dwork->work.work_task, pending);
 		mtx_unlock(&dwork->timer.mtx);
 
@@ -574,7 +595,7 @@ linux_cancel_delayed_work_sync_int(struct delayed_work *dwork, u_int *pending,
 		taskqueue_drain(tq, &dwork->work.work_task);
 		return (stopped || (ret != 0));
 	default:
-		tq = dwork->work.work_queue->taskqueue;
+		tq = linux_work_taskqueue(&dwork->work);
 		ret = taskqueue_cancel(tq, &dwork->work.work_task, pending);
 		mtx_unlock(&dwork->timer.mtx);
 		if (ret != 0)
@@ -620,7 +641,7 @@ linux_flush_work(struct work_struct *work)
 	case WORK_ST_IDLE:
 		return (false);
 	default:
-		tq = work->work_queue->taskqueue;
+		tq = linux_work_taskqueue(work);
 		retval = taskqueue_poll_is_busy(tq, &work->work_task);
 		taskqueue_drain(tq, &work->work_task);
 		return (retval);
@@ -649,7 +670,7 @@ linux_flush_delayed_work(struct delayed_work *dwork)
 			linux_delayed_work_enqueue(dwork);
 		/* FALLTHROUGH */
 	default:
-		tq = dwork->work.work_queue->taskqueue;
+		tq = linux_work_taskqueue(&dwork->work);
 		retval = taskqueue_poll_is_busy(tq, &dwork->work.work_task);
 		taskqueue_drain(tq, &dwork->work.work_task);
 		return (retval);
@@ -685,7 +706,7 @@ linux_work_busy(struct work_struct *work)
 	case WORK_ST_IDLE:
 		return (false);
 	case WORK_ST_EXEC:
-		tq = work->work_queue->taskqueue;
+		tq = linux_work_taskqueue(work);
 		return (taskqueue_poll_is_busy(tq, &work->work_task));
 	default:
 		return (true);
