@@ -618,6 +618,13 @@ linux_cdev_pager_populate(vm_object_t vm_obj, vm_pindex_t pidx, int fault_type,
 }
 
 static struct rwlock linux_vma_lock;
+/*
+ * Serializes the creation of device pager VM objects for linux_file_mmap_single():
+ * linux_cdev_pager_ctor() inserts linux_cdev_pager_new_vmap, the VM area of the
+ * mapping being set up, when cdev_pager_allocate() creates a VM object.
+ */
+static struct sx linux_vma_sx;
+static struct vm_area_struct *linux_cdev_pager_new_vmap;
 static TAILQ_HEAD(, vm_area_struct) linux_vma_head =
     TAILQ_HEAD_INITIALIZER(linux_vma_head);
 
@@ -649,12 +656,32 @@ linux_cdev_handle_close_free(struct vm_area_struct *vmap)
 	linux_cdev_handle_free(vmap);
 }
 
-static void
-linux_cdev_handle_remove(struct vm_area_struct *vmap)
+/*
+ * Find and remove, in one critical section, the last VM area of a handle.
+ *
+ * A handle has one VM area per device pager VM object: two exist when a new
+ * object was created while the previous one was being destroyed
+ * (vm_pager_object_lookup() skips OBJ_DEAD objects). At most one of them is
+ * alive; faults happen only on it, and use the first VM area of the handle
+ * (linux_cdev_handle_find()). The destructor of a dead object takes the last
+ * one: two destructors never take the same area, and while an object is alive
+ * the area its faults use is not freed.
+ */
+static struct vm_area_struct *
+linux_cdev_handle_remove_last(void *handle)
 {
+	struct vm_area_struct *vmap, *last;
+
+	last = NULL;
 	rw_wlock(&linux_vma_lock);
-	TAILQ_REMOVE(&linux_vma_head, vmap, vm_entry);
+	TAILQ_FOREACH(vmap, &linux_vma_head, vm_entry) {
+		if (vmap->vm_private_data == handle)
+			last = vmap;
+	}
+	if (last != NULL)
+		TAILQ_REMOVE(&linux_vma_head, last, vm_entry);
 	rw_wunlock(&linux_vma_lock);
+	return (last);
 }
 
 static struct vm_area_struct *
@@ -675,8 +702,16 @@ static int
 linux_cdev_pager_ctor(void *handle, vm_ooffset_t size, vm_prot_t prot,
 		      vm_ooffset_t foff, struct ucred *cred, u_short *color)
 {
+	struct vm_area_struct *vmap;
 
-	MPASS(linux_cdev_handle_find(handle) != NULL);
+	sx_assert(&linux_vma_sx, SA_XLOCKED);
+	vmap = linux_cdev_pager_new_vmap;
+	MPASS(vmap != NULL && vmap->vm_private_data == handle);
+	/* A new VM object: the VM area of this mapping is its own. */
+	rw_wlock(&linux_vma_lock);
+	TAILQ_INSERT_TAIL(&linux_vma_head, vmap, vm_entry);
+	rw_wunlock(&linux_vma_lock);
+	linux_cdev_pager_new_vmap = NULL;
 	*color = 0;
 	return (0);
 }
@@ -687,14 +722,17 @@ linux_cdev_pager_dtor(void *handle)
 	const struct vm_operations_struct *vm_ops;
 	struct vm_area_struct *vmap;
 
-	vmap = linux_cdev_handle_find(handle);
-	MPASS(vmap != NULL);
-
 	/*
 	 * Remove handle before calling close operation to prevent
 	 * other threads from reusing the handle pointer.
 	 */
-	linux_cdev_handle_remove(vmap);
+	vmap = linux_cdev_handle_remove_last(handle);
+	MPASS(vmap != NULL);
+	if (unlikely(vmap == NULL)) {
+		printf("linuxkpi: no VM area for device pager handle %p\n",
+		    handle);
+		return;
+	}
 
 	down_write(&vmap->vm_mm->mmap_sem);
 	vm_ops = vmap->vm_ops;
@@ -1458,58 +1496,33 @@ linux_file_mmap_single(struct file *fp, const struct file_operations *fop,
 
 		vm_private_data = vmap->vm_private_data;
 
-		rw_wlock(&linux_vma_lock);
+		sx_xlock(&linux_vma_sx);
+		rw_rlock(&linux_vma_lock);
 		TAILQ_FOREACH(ptr, &linux_vma_head, vm_entry) {
 			if (ptr->vm_private_data == vm_private_data)
 				break;
 		}
-		/* check if there is an existing VM area struct */
-		if (ptr != NULL) {
-			/* check if the VM area structure is invalid */
-			if (ptr->vm_ops == NULL ||
-			    ptr->vm_ops->open == NULL ||
-			    ptr->vm_ops->close == NULL) {
-				error = ESTALE;
-				vm_no_fault = 1;
-			} else {
-				if (ptr->vm_start == vmap->vm_start &&
-				    ptr->vm_end <= vmap->vm_end) {
-					/*
-					 * Userspace wants to grow an existing
-					 * mapping. We already have a
-					 * `vm_object_t' for this mapping. We
-					 * just need to update the `struct
-					 * vm_area_struct` to have the correct
-					 * end address.
-					 */
-					ptr->vm_end = vmap->vm_end;
-				}
-
-				error = EEXIST;
-				vm_no_fault = (ptr->vm_ops->fault == NULL);
-			}
-		} else {
-			/* insert VM area structure into list */
-			TAILQ_INSERT_TAIL(&linux_vma_head, vmap, vm_entry);
-			error = 0;
-			vm_no_fault = (vmap->vm_ops->fault == NULL);
-		}
-		rw_wunlock(&linux_vma_lock);
-
-		if (error != 0) {
-			/*
-			 * The VM area of the existing mapping (and its VM
-			 * object) is used: drop the new one, closing it, or
-			 * the references the driver took for it leak (a GEM
-			 * object mapped twice at the same time was never
-			 * freed).
-			 */
+		/* check if the VM area structure is invalid */
+		if (ptr != NULL && (ptr->vm_ops == NULL ||
+		    ptr->vm_ops->open == NULL || ptr->vm_ops->close == NULL)) {
+			rw_runlock(&linux_vma_lock);
+			sx_xunlock(&linux_vma_sx);
 			linux_cdev_handle_close_free(vmap);
-			/* check for stale VM area struct */
-			if (error != EEXIST)
-				return (error);
+			return (ESTALE);
 		}
+		rw_runlock(&linux_vma_lock);
+		vm_no_fault = (vmap->vm_ops->fault == NULL);
 
+		/*
+		 * The VM area is inserted by linux_cdev_pager_ctor(), only if
+		 * cdev_pager_allocate() creates a VM object: an existing VM
+		 * object already has its VM area. Inserting it before (or reusing
+		 * the area found above) gave no VM area to an object created
+		 * while the previous object of the handle was being destroyed
+		 * (vm_pager_object_lookup() skips OBJ_DEAD objects): its fault or
+		 * destructor dereferenced NULL (deqp-vk, munmap).
+		 */
+		linux_cdev_pager_new_vmap = vmap;
 		/* check if there is no fault handler */
 		if (vm_no_fault) {
 			*object = cdev_pager_allocate(vm_private_data, OBJT_DEVICE,
@@ -1520,17 +1533,42 @@ linux_file_mmap_single(struct file *fp, const struct file_operations *fop,
 			    &linux_cdev_pager_ops[0], size, nprot, *offset,
 			    td->td_ucred);
 		}
+		if (linux_cdev_pager_new_vmap != NULL) {
+			/*
+			 * An existing VM object (with its VM area) is used, or
+			 * the allocation failed: drop the new area, closing it,
+			 * or the references the driver took for it leak (a GEM
+			 * object mapped twice at the same time was never freed).
+			 */
+			if (*object != NULL) {
+				rw_wlock(&linux_vma_lock);
+				TAILQ_FOREACH(ptr, &linux_vma_head, vm_entry) {
+					if (ptr->vm_private_data ==
+					    vm_private_data) {
+						/*
+						 * Userspace wants to grow an
+						 * existing mapping: update the
+						 * live VM area's end address.
+						 */
+						if (ptr->vm_start ==
+						    vmap->vm_start &&
+						    ptr->vm_end <= vmap->vm_end)
+							ptr->vm_end =
+							    vmap->vm_end;
+						break;
+					}
+				}
+				rw_wunlock(&linux_vma_lock);
+			}
+			linux_cdev_pager_new_vmap = NULL;
+			sx_xunlock(&linux_vma_sx);
+			linux_cdev_handle_close_free(vmap);
+		} else
+			sx_xunlock(&linux_vma_sx);
 
 		/* check if allocating the VM object failed */
-		if (*object == NULL) {
-			if (error == 0) {
-				/* remove VM area struct from list */
-				linux_cdev_handle_remove(vmap);
-				/* close and free allocated VM area struct */
-				linux_cdev_handle_close_free(vmap);
-			}
+		if (*object == NULL)
 			return (EINVAL);
-		}
 	} else {
 		struct sglist *sg;
 
@@ -3024,6 +3062,7 @@ linux_compat_init(void *arg)
 	}
 #endif
 	rw_init(&linux_vma_lock, "lkpi-vma-lock");
+	sx_init(&linux_vma_sx, "lkpi-vma-sx");
 
 	rootoid = SYSCTL_ADD_ROOT_NODE(NULL,
 	    OID_AUTO, "sys", CTLFLAG_RD|CTLFLAG_MPSAFE, NULL, "sys");
@@ -3150,6 +3189,7 @@ linux_compat_uninit(void *arg)
 #endif
 
 	rw_destroy(&linux_vma_lock);
+	sx_destroy(&linux_vma_sx);
 }
 SYSUNINIT(linux_compat, SI_SUB_DRIVERS, SI_ORDER_SECOND, linux_compat_uninit, NULL);
 
