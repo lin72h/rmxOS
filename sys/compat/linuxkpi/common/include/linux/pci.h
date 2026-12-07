@@ -842,6 +842,46 @@ static inline int pci_enable_sriov(struct pci_dev *dev, int nr_virtfn)
 	return -ENODEV;
 }
 
+/* No SR-IOV support: as Linux without CONFIG_PCI_IOV. */
+static inline int
+pci_sriov_get_totalvfs(struct pci_dev *dev)
+{
+	return (0);
+}
+
+static inline int
+pci_sriov_set_totalvfs(struct pci_dev *dev, u16 numvfs)
+{
+	return (0);
+}
+
+static inline bool
+pci_dev_msi_enabled(struct pci_dev *pdev)
+{
+	return (pdev->msi_enabled || pdev->msix_enabled);
+}
+
+/*
+ * D3cold is never entered on behalf of a Linux driver: allowing or
+ * forbidding it has no effect, and no device is reported to have the ACPI
+ * power resources (_PR3) needed for it, as Linux without CONFIG_ACPI.
+ */
+static inline void
+pci_d3cold_enable(struct pci_dev *pdev)
+{
+}
+
+static inline void
+pci_d3cold_disable(struct pci_dev *pdev)
+{
+}
+
+static inline bool
+pci_pr3_present(struct pci_dev *pdev)
+{
+	return (false);
+}
+
 static inline void pci_disable_sriov(struct pci_dev *dev)
 {
 }
