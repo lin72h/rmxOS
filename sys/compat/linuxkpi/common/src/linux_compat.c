@@ -1038,6 +1038,22 @@ linux_get_error(struct task_struct *task, int error)
 	return (error);
 }
 
+/*
+ * A Linux ioctl method returns a negative error number, or a non-negative
+ * value that becomes the result of ioctl(2) on Linux (a new file
+ * descriptor, for instance).  Pass that value to user space as the result
+ * of the system call instead of negating it into an error number.
+ */
+static int
+linux_ioctl_result(struct thread *td, long ret)
+{
+	if (ret > 0) {
+		td->td_retval[0] = ret;
+		return (0);
+	}
+	return (-ret);
+}
+
 static int
 linux_file_ioctl_sub(struct file *fp, struct linux_file *filp,
     const struct file_operations *fop, u_long cmd, caddr_t data,
@@ -1087,23 +1103,23 @@ linux_file_ioctl_sub(struct file *fp, struct linux_file *filp,
 	if (SV_PROC_FLAG(td->td_proc, SV_ILP32)) {
 		/* try the compat IOCTL handler first */
 		if (fop->compat_ioctl != NULL) {
-			error = -OPW(fp, td, fop->compat_ioctl(filp,
-			    cmd, (u_long)data));
+			error = linux_ioctl_result(td, OPW(fp, td,
+			    fop->compat_ioctl(filp, cmd, (u_long)data)));
 		} else {
 			error = ENOTTY;
 		}
 
 		/* fallback to the regular IOCTL handler, if any */
 		if (error == ENOTTY && fop->unlocked_ioctl != NULL) {
-			error = -OPW(fp, td, fop->unlocked_ioctl(filp,
-			    cmd, (u_long)data));
+			error = linux_ioctl_result(td, OPW(fp, td,
+			    fop->unlocked_ioctl(filp, cmd, (u_long)data)));
 		}
 	} else
 #endif
 	{
 		if (fop->unlocked_ioctl != NULL) {
-			error = -OPW(fp, td, fop->unlocked_ioctl(filp,
-			    cmd, (u_long)data));
+			error = linux_ioctl_result(td, OPW(fp, td,
+			    fop->unlocked_ioctl(filp, cmd, (u_long)data)));
 		} else {
 			error = ENOTTY;
 		}
