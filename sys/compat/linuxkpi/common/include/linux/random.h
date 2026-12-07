@@ -126,4 +126,7 @@ prandom_u32_max(u32 max)
 	return (arc4random_uniform(max));
 }
 
+/* As Linux: <linux/random.h> provides the prandom_*() interfaces as well. */
+#include <linux/prandom.h>
+
 #endif /* _LINUXKPI_LINUX_RANDOM_H_ */
