@@ -1900,14 +1900,19 @@ linux_file_mmap_sub(struct thread *td, vm_size_t objsize, vm_prot_t prot,
     vm_prot_t maxprot, int flags, struct file *fp,
     vm_ooffset_t *foff, const struct file_operations *fop, vm_object_t *objp)
 {
-	/*
-	 * Character devices do not provide private mappings
-	 * of any kind:
-	 */
 	if ((maxprot & VM_PROT_WRITE) == 0 &&
 	    (prot & VM_PROT_WRITE) != 0)
 		return (EACCES);
-	if ((flags & (MAP_PRIVATE | MAP_COPY)) != 0)
+	/*
+	 * Character devices do not provide copy-on-write mappings.  A private
+	 * mapping that can never be written is the same as a shared one and
+	 * is accepted: Linux leaves private mappings to the driver, and
+	 * drivers may require them (drm/xe maps its OA buffer MAP_PRIVATE,
+	 * read-only).  The driver sees neither VM_SHARED nor VM_MAYSHARE.
+	 * (MAP_COPY is MAP_PRIVATE.)
+	 */
+	if ((flags & MAP_PRIVATE) != 0 &&
+	    ((prot | maxprot) & VM_PROT_WRITE) != 0)
 		return (EINVAL);
 
 	return (linux_file_mmap_single(fp, fop, foff, objsize, objp,
