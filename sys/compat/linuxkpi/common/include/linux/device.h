@@ -690,6 +690,14 @@ char *lkpi_devm_kasprintf(struct device *, gfp_t, const char *, ...);
 int lkpi_devm_add_action(struct device *dev, void (*action)(void *), void *data);
 #define	devm_add_action(dev, action, data)	\
 	lkpi_devm_add_action(dev, action, data)
+void lkpi_devm_remove_action(struct device *dev, void (*action)(void *),
+    void *data);
+#define	devm_remove_action(dev, action, data)	\
+	lkpi_devm_remove_action(dev, action, data)
+void lkpi_devm_release_action(struct device *dev, void (*action)(void *),
+    void *data);
+#define	devm_release_action(dev, action, data)	\
+	lkpi_devm_release_action(dev, action, data)
 int lkpi_devm_add_action_or_reset(struct device *dev, void (*action)(void *), void *data);
 #define	devm_add_action_or_reset(dev, action, data)	\
 	lkpi_devm_add_action_or_reset(dev, action, data)

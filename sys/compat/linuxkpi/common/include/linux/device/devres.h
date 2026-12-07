@@ -20,6 +20,8 @@ void *lkpi_devres_find(struct device *, void(*release)(struct device *, void *),
     int (*match)(struct device *, void *, void *), void *);
 int lkpi_devres_destroy(struct device *, void(*release)(struct device *, void *),
     int (*match)(struct device *, void *, void *), void *);
+int lkpi_devres_release(struct device *, void(*release)(struct device *, void *),
+    int (*match)(struct device *, void *, void *), void *);
 #define	devres_alloc(_r, _s, _g)	lkpi_devres_alloc(_r, _s, _g)
 #define	devres_add(_d, _p)		lkpi_devres_add(_d, _p)
 #define	devres_free(_p)			lkpi_devres_free(_p)
@@ -27,6 +29,8 @@ int lkpi_devres_destroy(struct device *, void(*release)(struct device *, void *)
 					lkpi_devres_find(_d, _rfn, _mfn, _mp)
 #define	devres_destroy(_d, _rfn, _mfn, _mp) \
 					lkpi_devres_destroy(_d, _rfn, _mfn, _mp)
+#define	devres_release(_d, _rfn, _mfn, _mp) \
+					lkpi_devres_release(_d, _rfn, _mfn, _mp)
 
 void lkpi_devm_kfree(struct device *, const void *);
 #define	devm_kfree(_d, _p)		lkpi_devm_kfree(_d, _p)

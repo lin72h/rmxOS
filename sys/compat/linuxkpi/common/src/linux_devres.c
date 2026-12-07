@@ -191,6 +191,28 @@ lkpi_devres_release_free_list(struct device *dev)
 	}
 }
 
+/* As lkpi_devres_destroy(), but runs the release function first. */
+int
+lkpi_devres_release(struct device *dev, void(*release)(struct device *, void *),
+    int (*match)(struct device *, void *, void *), void *mp)
+{
+	struct devres *dr;
+
+	spin_lock(&dev->devres_lock);
+	dr = lkpi_devres_find_dr(dev, release, match, mp);
+	if (dr != NULL)
+		lkpi_devres_unlink_locked(dev, dr);
+	spin_unlock(&dev->devres_lock);
+
+	if (dr == NULL)
+		return (-ENOENT);
+	if (dr->release != NULL)
+		dr->release(dev, (void *)(dr + 1));
+	lkpi_devres_free_dr(dr);
+
+	return (0);
+}
+
 int
 lkpi_devres_destroy(struct device *dev, void(*release)(struct device *, void *),
     int (*match)(struct device *, void *, void *), void *mp)
@@ -288,4 +310,32 @@ lkpi_devm_add_action_or_reset(struct device *dev, void (*action)(void *), void *
 		action(data);
 
 	return (rv);
+}
+
+static int
+lkpi_devm_action_match(struct device *dev __unused, void *res, void *mp)
+{
+	struct devres_action *a = res, *b = mp;
+
+	return (a->action == b->action && a->data == b->data);
+}
+
+/* Forget the action registered with devm_add_action(), without running it. */
+void
+lkpi_devm_remove_action(struct device *dev, void (*action)(void *), void *data)
+{
+	struct devres_action match = { .data = data, .action = action };
+
+	WARN_ON(lkpi_devres_destroy(dev, lkpi_devm_action_release,
+	    lkpi_devm_action_match, &match));
+}
+
+/* Run the action registered with devm_add_action() now, and forget it. */
+void
+lkpi_devm_release_action(struct device *dev, void (*action)(void *), void *data)
+{
+	struct devres_action match = { .data = data, .action = action };
+
+	WARN_ON(lkpi_devres_release(dev, lkpi_devm_action_release,
+	    lkpi_devm_action_match, &match));
 }
