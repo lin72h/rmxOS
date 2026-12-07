@@ -146,5 +146,7 @@ try_module_get(struct module *module)
 }
 
 #define	postcore_initcall(fn)	module_init(fn)
+#define	late_initcall(fn)	module_init(fn)
+#define	late_initcall_sync(fn)	module_init(fn)
 
 #endif	/* _LINUXKPI_LINUX_MODULE_H_ */

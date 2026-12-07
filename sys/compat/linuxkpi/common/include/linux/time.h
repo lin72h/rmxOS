@@ -139,6 +139,26 @@ ns_to_timespec(const int64_t nsec)
 #define	ns_to_timespec64(_x)	ns_to_timespec(_x)
 
 static inline int
+timespec64_compare(const struct timespec64 *lhs, const struct timespec64 *rhs)
+{
+	if (lhs->tv_sec < rhs->tv_sec)
+		return (-1);
+	if (lhs->tv_sec > rhs->tv_sec)
+		return (1);
+	return (lhs->tv_nsec - rhs->tv_nsec);
+}
+
+/* Normalised difference (timespecsub(3) normalises tv_nsec). */
+static inline struct timespec64
+timespec64_sub(struct timespec64 lhs, struct timespec64 rhs)
+{
+	struct timespec64 ts;
+
+	timespecsub(&lhs, &rhs, &ts);
+	return (ts);
+}
+
+static inline int
 timespec_valid(const struct timespec *ts)
 {
 	if (ts->tv_sec < 0 || ts->tv_sec > 100000000 ||

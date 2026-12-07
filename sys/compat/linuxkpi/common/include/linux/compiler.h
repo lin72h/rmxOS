@@ -39,6 +39,7 @@
 #define __devinitdata
 #define __init
 #define	__initconst
+#define	__refdata
 #define	__devinit
 #define	__devexit
 #define __exit

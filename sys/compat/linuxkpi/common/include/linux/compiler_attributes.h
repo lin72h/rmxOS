@@ -45,4 +45,6 @@
 
 #define	__weak __weak_symbol
 
+#define	__noreturn			__dead2
+
 #endif

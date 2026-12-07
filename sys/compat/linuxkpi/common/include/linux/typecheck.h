@@ -34,5 +34,10 @@
 	1; \
 })
 
+/* Check that function has the type type, or points to it. */
+#define	typecheck_fn(type, function) \
+({	typeof(type) __var = function; \
+	(void)__var; \
+})
 
 #endif	/* _LINUXKPI_LINUX_TYPECHECK_H_ */
