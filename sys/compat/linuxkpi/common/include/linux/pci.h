@@ -538,12 +538,36 @@ pci_set_master(struct pci_dev *pdev)
 	return (0);
 }
 
+/*
+ * The device_t of the PCI function itself, for power state and
+ * configuration space: for a DRM driver, pdev->dev.bsddev is drmnN, a child
+ * of vgapci, whose PCI methods log every call (vga_pci_set_powerstate(),
+ * vga_pci_get_powerstate()); both share the same pci_devinfo.
+ */
+static inline device_t
+lkpi_pci_function_dev(struct pci_dev *pdev)
+{
+
+	if (pdev->pdrv != NULL && pdev->pdrv->isdrm)
+		return (device_get_parent(pdev->dev.bsddev));
+	return (pdev->dev.bsddev);
+}
+
+/*
+ * pci_set_powerstate() takes a single D3, PCI_POWERSTATE_D3 (the value of
+ * PCI_POWERSTATE_D3_COLD): pci_set_powerstate_method() refuses
+ * PCI_POWERSTATE_D3_HOT with EINVAL, so a request for PCI_D3hot never left
+ * D0. Through acpi_pci, PCI_POWERSTATE_D3 puts the PMCSR in D3 then runs
+ * the ACPI _PS3 of the device, without keeping its _PR3 power resources:
+ * the D3hot of Linux for a device without _PR3.
+ */
 static inline int
 pci_set_power_state(struct pci_dev *pdev, int state)
 {
 
-	pci_set_powerstate(pdev->dev.bsddev, state);
-	return (0);
+	if (state == PCI_POWERSTATE_D3_HOT)
+		state = PCI_POWERSTATE_D3;
+	return (-pci_set_powerstate(lkpi_pci_function_dev(pdev), state));
 }
 
 static inline int
@@ -899,14 +923,14 @@ static inline void
 lkpi_pci_save_state(struct pci_dev *pdev)
 {
 
-	pci_save_state(pdev->dev.bsddev);
+	pci_save_state(lkpi_pci_function_dev(pdev));
 }
 
 static inline void
 lkpi_pci_restore_state(struct pci_dev *pdev)
 {
 
-	pci_restore_state(pdev->dev.bsddev);
+	pci_restore_state(lkpi_pci_function_dev(pdev));
 }
 
 #define pci_save_state(dev)	lkpi_pci_save_state(dev)
