@@ -60,17 +60,18 @@ linux_kthread_stop(struct task_struct *task)
 	int retval;
 
 	/*
-	 * Assume task is still alive else caller should not call
-	 * kthread_stop():
+	 * As Linux: the caller guarantees that the task is alive (the thread
+	 * has not returned, or the caller holds a reference). Hold our own
+	 * reference while waiting: the thread may have returned on its own
+	 * already, and it drops its reference when it exits. Wakeups use the
+	 * task as sleep channel, never the (possibly exited) thread.
 	 */
+	get_task_struct(task);
 	atomic_or(KTHREAD_SHOULD_STOP_MASK, &task->kthread_flags);
 	kthread_unpark(task);
 	wake_up_process(task);
 	wait_for_completion(&task->exited);
 
-	/*
-	 * Get return code and free task structure:
-	 */
 	retval = task->task_ret;
 	put_task_struct(task);
 
@@ -152,15 +153,14 @@ linux_kthread_fn(void *arg __unused)
 	if (linux_kthread_should_stop_task(task) == 0)
 		task->task_ret = task->task_fn(task->task_data);
 
-	if (linux_kthread_should_stop_task(task) != 0) {
-		struct thread *td = curthread;
-
-		/* let kthread_stop() free data */
-		td->td_lkpi_task = NULL;
-
-		/* wakeup kthread_stop() */
-		complete(&task->exited);
-	}
+	/*
+	 * As Linux, the end of the thread is always visible to kthread_stop(),
+	 * also when the thread returned before kthread_stop() was called:
+	 * otherwise kthread_stop() waited forever. The thread keeps its own
+	 * reference, dropped by linuxkpi_thread_dtor() when it exits;
+	 * kthread_stop() holds another one while it reads task_ret.
+	 */
+	complete(&task->exited);
 	kthread_exit();
 }
 
