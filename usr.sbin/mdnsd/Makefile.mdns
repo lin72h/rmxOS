@@ -1,0 +1,14 @@
+# Compiler flags shared by mdnsd, libdns_sd and dns-sd: those of
+# contrib/mDNSResponder/mDNSPosix/Makefile for os=freebsd.  The daemon and
+# the client library must agree on the socket path.
+
+MDNS_UDS_SERVERPATH?=	/var/run/mdnsd
+
+CFLAGS+=	-I${MDNS}/mDNSCore -I${MDNS}/mDNSShared \
+		-I${MDNS}/mDNSShared/utilities -I${MDNS}/DSO \
+		-I${MDNS}/ServiceRegistration -I${MDNS}/mDNSPosix
+CFLAGS+=	-fwrapv -DPOSIX_BUILD -DHAVE_IPV6 -DMDNS_DEBUGMSGS=0 \
+		-DMDNS_NO_STRICT=1 \
+		-DPID_FILE=\"/var/run/mdnsd.pid\" \
+		-DMDNS_UDS_SERVERPATH=\"${MDNS_UDS_SERVERPATH}\"
+NO_WERROR=

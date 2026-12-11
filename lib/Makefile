@@ -54,6 +54,7 @@ SUBDIR=	${SUBDIR_BOOTSTRAP} \
 	libdevstat \
 	libdispatch \
 	libdl \
+	libdns_sd \
 	libdwarf \
 	libedit \
 	libelftc \

@@ -42,6 +42,7 @@ SUBDIR=	adduser \
 	mailwrapper \
 	makefs \
 	memcontrol \
+	mdnsd \
 	mfiutil \
 	mlxcontrol \
 	mountd \

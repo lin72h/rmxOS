@@ -140,6 +140,7 @@ _LIBRARIES=	\
 		crypt \
 		crypto \
 		dispatch \
+		dns_sd \
 		ctf \
 		cuse \
 		cxxrt \

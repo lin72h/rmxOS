@@ -30,6 +30,7 @@ SUBDIR=	alias \
 	cut \
 	diff \
 	dirname \
+	dns-sd \
 	dtc \
 	du \
 	elfctl \
