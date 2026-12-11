@@ -1,0 +1,3086 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:rmxos:installer-schema:0.6.0",
+  "$ref": "#/$defs/InstallerContract",
+  "$defs": {
+    "DiskIdentity": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "model": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 1024
+        },
+        "serial": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 1024
+        },
+        "sizeBytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": [
+        "device",
+        "model",
+        "serial",
+        "sizeBytes"
+      ],
+      "additionalProperties": false
+    },
+    "System": {
+      "type": "object",
+      "properties": {
+        "hostName": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$"
+        },
+        "timeZone": {
+          "type": "string",
+          "pattern": "^[A-Za-z_+-]+(?:\\/[A-Za-z0-9_+.-]+)*$"
+        },
+        "keyboardLayout": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        }
+      },
+      "required": [
+        "hostName",
+        "timeZone",
+        "keyboardLayout"
+      ],
+      "additionalProperties": false
+    },
+    "IPv4": {
+      "type": "string",
+      "pattern": "^(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(?:\\.(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3}$"
+    },
+    "IPv6": {
+      "type": "string",
+      "format": "ipv6"
+    },
+    "IPAddress": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/IPv4"
+        },
+        {
+          "$ref": "#/$defs/IPv6"
+        }
+      ]
+    },
+    "Network": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "type": "string",
+              "enum": [
+                "dhcp"
+              ]
+            },
+            "interfaceId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            }
+          },
+          "required": [
+            "mode",
+            "interfaceId"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "type": "string",
+              "enum": [
+                "static"
+              ]
+            },
+            "interfaceId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            "family": {
+              "type": "string",
+              "enum": [
+                "ipv4"
+              ]
+            },
+            "address": {
+              "$ref": "#/$defs/IPv4"
+            },
+            "prefix": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 32
+            },
+            "gateway": {
+              "$ref": "#/$defs/IPv4"
+            },
+            "dnsServers": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/IPAddress"
+              },
+              "minItems": 1,
+              "maxItems": 3
+            }
+          },
+          "required": [
+            "mode",
+            "interfaceId",
+            "family",
+            "address",
+            "prefix",
+            "gateway",
+            "dnsServers"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "type": "string",
+              "enum": [
+                "static"
+              ]
+            },
+            "interfaceId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            "family": {
+              "type": "string",
+              "enum": [
+                "ipv6"
+              ]
+            },
+            "address": {
+              "$ref": "#/$defs/IPv6"
+            },
+            "prefix": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 128
+            },
+            "gateway": {
+              "$ref": "#/$defs/IPv6"
+            },
+            "dnsServers": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/IPAddress"
+              },
+              "minItems": 1,
+              "maxItems": 3
+            }
+          },
+          "required": [
+            "mode",
+            "interfaceId",
+            "family",
+            "address",
+            "prefix",
+            "gateway",
+            "dnsServers"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "Account": {
+      "type": "object",
+      "properties": {
+        "fullName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^[^:,\\u0000-\\u001f\\u007f]+$"
+        },
+        "shortName": {
+          "type": "string",
+          "pattern": "^[a-z_][a-z0-9_-]{0,30}$"
+        },
+        "passwordSet": {
+          "type": "boolean"
+        },
+        "sshPublicKeys": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^(?:ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521)) [A-Za-z0-9+/]+={0,2}(?: [^\\r\\n]*)?$"
+          }
+        },
+        "uid": {
+          "type": "number",
+          "enum": [
+            501
+          ]
+        },
+        "group": {
+          "type": "string",
+          "enum": [
+            "staff"
+          ]
+        },
+        "memberOf": {
+          "type": "array",
+          "prefixItems": [
+            {
+              "type": "string",
+              "enum": [
+                "wheel"
+              ]
+            }
+          ],
+          "maxItems": 1,
+          "minItems": 1
+        },
+        "home": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        }
+      },
+      "required": [
+        "fullName",
+        "shortName",
+        "passwordSet",
+        "sshPublicKeys",
+        "uid",
+        "group",
+        "memberOf",
+        "home"
+      ],
+      "additionalProperties": false
+    },
+    "Draft": {
+      "type": "object",
+      "properties": {
+        "disk": {
+          "$ref": "#/$defs/DiskIdentity"
+        },
+        "system": {
+          "$ref": "#/$defs/System"
+        },
+        "network": {
+          "$ref": "#/$defs/Network"
+        },
+        "account": {
+          "$ref": "#/$defs/Account"
+        }
+      },
+      "additionalProperties": false
+    },
+    "DraftRequest": {
+      "type": "object",
+      "additionalProperties": false
+    },
+    "DraftResponse": {
+      "type": "object",
+      "properties": {
+        "draft": {
+          "$ref": "#/$defs/Draft"
+        }
+      },
+      "required": [
+        "draft"
+      ],
+      "additionalProperties": false
+    },
+    "SessionRequest": {
+      "type": "object",
+      "additionalProperties": false
+    },
+    "Mode": {
+      "type": "string",
+      "enum": [
+        "dry-run",
+        "real"
+      ]
+    },
+    "SessionState": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "$ref": "#/$defs/Mode"
+        },
+        "sessionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "stepReached": {
+          "type": "string",
+          "enum": [
+            "session",
+            "disk",
+            "system",
+            "network",
+            "account",
+            "review",
+            "install",
+            "finish"
+          ]
+        },
+        "access": {
+          "type": "string",
+          "enum": [
+            "paired",
+            "read-only"
+          ]
+        },
+        "installStarted": {
+          "type": "boolean"
+        },
+        "firstWrite": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "mode",
+        "sessionId",
+        "stepReached",
+        "access",
+        "installStarted",
+        "firstWrite"
+      ],
+      "additionalProperties": false
+    },
+    "Versions": {
+      "type": "object",
+      "properties": {
+        "contract": {
+          "type": "string",
+          "enum": [
+            "0.6.0"
+          ]
+        },
+        "installerBuild": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "baseImageCommit": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{12}$"
+        }
+      },
+      "required": [
+        "contract",
+        "installerBuild",
+        "baseImageCommit"
+      ],
+      "additionalProperties": false
+    },
+    "Disk": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "model": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 1024
+        },
+        "serial": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 1024
+        },
+        "sizeBytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "bootMedium": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "device",
+        "model",
+        "serial",
+        "sizeBytes",
+        "bootMedium"
+      ],
+      "additionalProperties": false
+    },
+    "NetworkInterface": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "mac": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "mac"
+      ],
+      "additionalProperties": false
+    },
+    "Hardware": {
+      "type": "object",
+      "properties": {
+        "cpu": {
+          "type": "object",
+          "properties": {
+            "model": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            "architecture": {
+              "type": "string",
+              "enum": [
+                "x86_64"
+              ]
+            },
+            "x86_64_v3": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "model",
+            "architecture",
+            "x86_64_v3"
+          ],
+          "additionalProperties": false
+        },
+        "memoryBytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "disks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Disk"
+          }
+        },
+        "interfaces": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/NetworkInterface"
+          }
+        }
+      },
+      "required": [
+        "cpu",
+        "memoryBytes",
+        "disks",
+        "interfaces"
+      ],
+      "additionalProperties": false
+    },
+    "SessionResponse": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "$ref": "#/$defs/Mode"
+        },
+        "clientToken": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "state": {
+          "$ref": "#/$defs/SessionState"
+        },
+        "versions": {
+          "$ref": "#/$defs/Versions"
+        },
+        "hardware": {
+          "$ref": "#/$defs/Hardware"
+        }
+      },
+      "required": [
+        "mode",
+        "clientToken",
+        "state",
+        "versions",
+        "hardware"
+      ],
+      "additionalProperties": false
+    },
+    "PairRequest": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "pattern": "^[0-9]{6}$"
+        }
+      },
+      "required": [
+        "code"
+      ],
+      "additionalProperties": false
+    },
+    "PairResponse": {
+      "type": "object",
+      "properties": {
+        "state": {
+          "$ref": "#/$defs/SessionState"
+        }
+      },
+      "required": [
+        "state"
+      ],
+      "additionalProperties": false
+    },
+    "KeyboardsRequest": {
+      "type": "object",
+      "additionalProperties": false
+    },
+    "KeyboardsResponse": {
+      "type": "object",
+      "properties": {
+        "keyboards": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024
+              },
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024
+              }
+            },
+            "required": [
+              "id",
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "keyboards"
+      ],
+      "additionalProperties": false
+    },
+    "TimeZonesRequest": {
+      "type": "object",
+      "additionalProperties": false
+    },
+    "TimeZonesResponse": {
+      "type": "object",
+      "properties": {
+        "timeZones": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          }
+        }
+      },
+      "required": [
+        "timeZones"
+      ],
+      "additionalProperties": false
+    },
+    "DiskListRequest": {
+      "type": "object",
+      "additionalProperties": false
+    },
+    "DiskListResponse": {
+      "type": "object",
+      "properties": {
+        "disks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Disk"
+          }
+        }
+      },
+      "required": [
+        "disks"
+      ],
+      "additionalProperties": false
+    },
+    "DiskRequest": {
+      "type": "object",
+      "properties": {
+        "disk": {
+          "$ref": "#/$defs/DiskIdentity"
+        }
+      },
+      "required": [
+        "disk"
+      ],
+      "additionalProperties": false
+    },
+    "DiskResponse": {
+      "type": "object",
+      "properties": {
+        "disk": {
+          "$ref": "#/$defs/DiskIdentity"
+        },
+        "state": {
+          "$ref": "#/$defs/SessionState"
+        }
+      },
+      "required": [
+        "disk",
+        "state"
+      ],
+      "additionalProperties": false
+    },
+    "SystemRequest": {
+      "type": "object",
+      "properties": {
+        "system": {
+          "$ref": "#/$defs/System"
+        }
+      },
+      "required": [
+        "system"
+      ],
+      "additionalProperties": false
+    },
+    "SystemResponse": {
+      "type": "object",
+      "properties": {
+        "system": {
+          "$ref": "#/$defs/System"
+        },
+        "state": {
+          "$ref": "#/$defs/SessionState"
+        }
+      },
+      "required": [
+        "system",
+        "state"
+      ],
+      "additionalProperties": false
+    },
+    "NetworkRequest": {
+      "type": "object",
+      "properties": {
+        "network": {
+          "$ref": "#/$defs/Network"
+        }
+      },
+      "required": [
+        "network"
+      ],
+      "additionalProperties": false
+    },
+    "NetworkResponse": {
+      "type": "object",
+      "properties": {
+        "network": {
+          "$ref": "#/$defs/Network"
+        },
+        "state": {
+          "$ref": "#/$defs/SessionState"
+        }
+      },
+      "required": [
+        "network",
+        "state"
+      ],
+      "additionalProperties": false
+    },
+    "AccountRequest": {
+      "type": "object",
+      "properties": {
+        "fullName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^[^:,\\u0000-\\u001f\\u007f]+$"
+        },
+        "shortName": {
+          "type": "string",
+          "pattern": "^[a-z_][a-z0-9_-]{0,30}$"
+        },
+        "password": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[^\\u0000-\\u001f\\u007f]+$",
+          "description": "The password must be at most 128 bytes when encoded as UTF-8."
+        },
+        "sshPublicKeys": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^(?:ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521)) [A-Za-z0-9+/]+={0,2}(?: [^\\r\\n]*)?$"
+          }
+        }
+      },
+      "required": [
+        "fullName",
+        "shortName"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "anyOf": [
+            {
+              "required": [
+                "password"
+              ]
+            },
+            {
+              "required": [
+                "sshPublicKeys"
+              ],
+              "properties": {
+                "sshPublicKeys": {
+                  "minItems": 1
+                }
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "AccountResponse": {
+      "type": "object",
+      "properties": {
+        "account": {
+          "$ref": "#/$defs/Account"
+        },
+        "state": {
+          "$ref": "#/$defs/SessionState"
+        }
+      },
+      "required": [
+        "account",
+        "state"
+      ],
+      "additionalProperties": false
+    },
+    "ReviewRequest": {
+      "type": "object",
+      "additionalProperties": false
+    },
+    "EfiPartition": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "efi"
+          ]
+        },
+        "sizeBytes": {
+          "type": "number",
+          "enum": [
+            272629760
+          ]
+        }
+      },
+      "required": [
+        "type",
+        "sizeBytes"
+      ],
+      "additionalProperties": false
+    },
+    "ZfsPartition": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "freebsd-zfs"
+          ]
+        },
+        "allocation": {
+          "type": "string",
+          "enum": [
+            "remainder"
+          ]
+        }
+      },
+      "required": [
+        "type",
+        "allocation"
+      ],
+      "additionalProperties": false
+    },
+    "SwapPartition": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "freebsd-swap"
+          ]
+        },
+        "sizeBytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991,
+          "exclusiveMinimum": 0,
+          "multipleOf": 1048576
+        }
+      },
+      "required": [
+        "type",
+        "sizeBytes"
+      ],
+      "additionalProperties": false
+    },
+    "PoolName": {
+      "type": "string",
+      "pattern": "^[A-Za-z][A-Za-z0-9_.-]{0,63}$",
+      "allOf": [
+        {
+          "not": {
+            "anyOf": [
+              {
+                "pattern": "^mirror"
+              },
+              {
+                "pattern": "^raidz"
+              },
+              {
+                "pattern": "^draid"
+              },
+              {
+                "pattern": "^spare"
+              },
+              {
+                "const": "log"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "Pool": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/PoolName"
+        },
+        "compression": {
+          "type": "string",
+          "enum": [
+            "lz4"
+          ]
+        },
+        "atime": {
+          "type": "string",
+          "enum": [
+            "off"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "compression",
+        "atime"
+      ],
+      "additionalProperties": false
+    },
+    "DataDatasets": {
+      "type": "array",
+      "prefixItems": [
+        {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[A-Za-z][A-Za-z0-9_.-]{0,63}\\/Data\\/private$"
+            },
+            "mountpoint": {
+              "type": "string",
+              "enum": [
+                "/private"
+              ]
+            }
+          },
+          "required": [
+            "name",
+            "mountpoint"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[A-Za-z][A-Za-z0-9_.-]{0,63}\\/Data\\/Users$"
+            },
+            "mountpoint": {
+              "type": "string",
+              "enum": [
+                "/Users"
+              ]
+            },
+            "caseSensitivity": {
+              "type": "string",
+              "enum": [
+                "insensitive"
+              ]
+            },
+            "casePreserving": {
+              "type": "boolean",
+              "enum": [
+                true
+              ]
+            }
+          },
+          "required": [
+            "name",
+            "mountpoint",
+            "caseSensitivity",
+            "casePreserving"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[A-Za-z][A-Za-z0-9_.-]{0,63}\\/Data\\/Library$"
+            },
+            "mountpoint": {
+              "type": "string",
+              "enum": [
+                "/Library"
+              ]
+            }
+          },
+          "required": [
+            "name",
+            "mountpoint"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[A-Za-z][A-Za-z0-9_.-]{0,63}\\/Data\\/local$"
+            },
+            "mountpoint": {
+              "type": "string",
+              "enum": [
+                "/usr/local"
+              ]
+            }
+          },
+          "required": [
+            "name",
+            "mountpoint"
+          ],
+          "additionalProperties": false
+        }
+      ],
+      "maxItems": 4,
+      "minItems": 4
+    },
+    "Layout": {
+      "type": "object",
+      "properties": {
+        "partitionTable": {
+          "type": "string",
+          "enum": [
+            "GPT"
+          ]
+        },
+        "alignmentBytes": {
+          "type": "number",
+          "enum": [
+            1048576
+          ]
+        },
+        "partitions": {
+          "anyOf": [
+            {
+              "type": "array",
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/EfiPartition"
+                },
+                {
+                  "$ref": "#/$defs/ZfsPartition"
+                }
+              ],
+              "maxItems": 2,
+              "minItems": 2
+            },
+            {
+              "type": "array",
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/EfiPartition"
+                },
+                {
+                  "$ref": "#/$defs/SwapPartition"
+                },
+                {
+                  "$ref": "#/$defs/ZfsPartition"
+                }
+              ],
+              "maxItems": 3,
+              "minItems": 3
+            }
+          ]
+        },
+        "pool": {
+          "$ref": "#/$defs/Pool"
+        },
+        "bootEnvironment": {
+          "type": "string",
+          "pattern": "^[A-Za-z][A-Za-z0-9_.-]{0,63}\\/System\\/(Tag-[0-9a-f]{7}|Release-v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?)$"
+        },
+        "dataDatasets": {
+          "$ref": "#/$defs/DataDatasets"
+        }
+      },
+      "required": [
+        "partitionTable",
+        "alignmentBytes",
+        "partitions",
+        "pool",
+        "bootEnvironment",
+        "dataDatasets"
+      ],
+      "additionalProperties": false,
+      "description": "bootEnvironment and every dataDatasets name begin with pool.name followed by /."
+    },
+    "Plan": {
+      "type": "object",
+      "properties": {
+        "disk": {
+          "$ref": "#/$defs/DiskIdentity"
+        },
+        "system": {
+          "$ref": "#/$defs/System"
+        },
+        "network": {
+          "$ref": "#/$defs/Network"
+        },
+        "account": {
+          "$ref": "#/$defs/Account"
+        },
+        "layout": {
+          "$ref": "#/$defs/Layout"
+        },
+        "destructiveActions": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "minItems": 1
+        }
+      },
+      "required": [
+        "disk",
+        "system",
+        "network",
+        "account",
+        "layout",
+        "destructiveActions"
+      ],
+      "additionalProperties": false
+    },
+    "ReviewResponse": {
+      "type": "object",
+      "properties": {
+        "plan": {
+          "$ref": "#/$defs/Plan"
+        },
+        "state": {
+          "$ref": "#/$defs/SessionState"
+        }
+      },
+      "required": [
+        "plan",
+        "state"
+      ],
+      "additionalProperties": false
+    },
+    "InstallRequest": {
+      "type": "object",
+      "properties": {
+        "confirmErase": {
+          "type": "boolean",
+          "enum": [
+            true
+          ]
+        },
+        "disk": {
+          "$ref": "#/$defs/DiskIdentity"
+        }
+      },
+      "required": [
+        "confirmErase",
+        "disk"
+      ],
+      "additionalProperties": false
+    },
+    "InstallResponse": {
+      "type": "object",
+      "properties": {
+        "dryRun": {
+          "type": "boolean"
+        },
+        "state": {
+          "$ref": "#/$defs/SessionState"
+        }
+      },
+      "required": [
+        "dryRun",
+        "state"
+      ],
+      "additionalProperties": false
+    },
+    "CancelRequest": {
+      "type": "object",
+      "additionalProperties": false
+    },
+    "CancelResponse": {
+      "type": "object",
+      "properties": {
+        "cancelled": {
+          "type": "boolean",
+          "enum": [
+            true
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/SessionState"
+        }
+      },
+      "required": [
+        "cancelled",
+        "state"
+      ],
+      "additionalProperties": false
+    },
+    "EventsRequest": {
+      "type": "object",
+      "properties": {
+        "after": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "additionalProperties": false
+    },
+    "SuccessReport": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "type": "string",
+          "enum": [
+            "success"
+          ]
+        },
+        "bootEnvironment": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "installerBuild": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "baseImageCommit": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{12}$"
+        }
+      },
+      "required": [
+        "outcome",
+        "bootEnvironment",
+        "installerBuild",
+        "baseImageCommit"
+      ],
+      "additionalProperties": false
+    },
+    "InstallFailureReport": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "type": "string",
+          "enum": [
+            "failure"
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "enum": [
+            "install-failed"
+          ]
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "log": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          }
+        }
+      },
+      "required": [
+        "outcome",
+        "reason",
+        "message",
+        "log"
+      ],
+      "additionalProperties": false
+    },
+    "PreparationFailureReport": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "type": "string",
+          "enum": [
+            "failure"
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "enum": [
+            "preparation-failed"
+          ]
+        },
+        "attempt": {
+          "type": "integer",
+          "exclusiveMinimum": 0
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "log": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          }
+        }
+      },
+      "required": [
+        "outcome",
+        "reason",
+        "attempt",
+        "message",
+        "log"
+      ],
+      "additionalProperties": false
+    },
+    "FailureReport": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/InstallFailureReport"
+        },
+        {
+          "$ref": "#/$defs/PreparationFailureReport"
+        }
+      ]
+    },
+    "InstallerEvent": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "_tag": {
+              "type": "string",
+              "enum": [
+                "Phase"
+              ]
+            },
+            "phase": {
+              "type": "string",
+              "enum": [
+                "preparing",
+                "partitioning",
+                "copying",
+                "configuring",
+                "complete"
+              ]
+            }
+          },
+          "required": [
+            "_tag",
+            "phase"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "_tag": {
+              "type": "string",
+              "enum": [
+                "Progress"
+              ]
+            },
+            "fraction": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            }
+          },
+          "required": [
+            "_tag",
+            "fraction"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "_tag": {
+              "type": "string",
+              "enum": [
+                "Log"
+              ]
+            },
+            "level": {
+              "type": "string",
+              "enum": [
+                "info",
+                "error"
+              ]
+            },
+            "line": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            }
+          },
+          "required": [
+            "_tag",
+            "level",
+            "line"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "_tag": {
+              "type": "string",
+              "enum": [
+                "FirstWrite"
+              ]
+            },
+            "disk": {
+              "$ref": "#/$defs/DiskIdentity"
+            }
+          },
+          "required": [
+            "_tag",
+            "disk"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "_tag": {
+              "type": "string",
+              "enum": [
+                "Done"
+              ]
+            },
+            "report": {
+              "$ref": "#/$defs/SuccessReport"
+            }
+          },
+          "required": [
+            "_tag",
+            "report"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "_tag": {
+              "type": "string",
+              "enum": [
+                "Failed"
+              ]
+            },
+            "report": {
+              "$ref": "#/$defs/FailureReport"
+            }
+          },
+          "required": [
+            "_tag",
+            "report"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "_tag": {
+              "type": "string",
+              "enum": [
+                "Cancelled"
+              ]
+            },
+            "attempt": {
+              "type": "integer",
+              "exclusiveMinimum": 0
+            },
+            "reason": {
+              "type": "string",
+              "enum": [
+                "before-first-write"
+              ]
+            },
+            "message": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            }
+          },
+          "required": [
+            "_tag",
+            "attempt",
+            "reason",
+            "message"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "_tag": {
+              "type": "string",
+              "enum": [
+                "SessionChanged"
+              ]
+            },
+            "change": {
+              "type": "string",
+              "enum": [
+                "paired",
+                "transferred"
+              ]
+            }
+          },
+          "required": [
+            "_tag",
+            "change"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "EventEnvelope": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "integer",
+          "exclusiveMinimum": 0
+        },
+        "event": {
+          "$ref": "#/$defs/InstallerEvent"
+        }
+      },
+      "required": [
+        "id",
+        "event"
+      ],
+      "additionalProperties": false
+    },
+    "FinishRequest": {
+      "type": "object",
+      "additionalProperties": false
+    },
+    "Report": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SuccessReport"
+        },
+        {
+          "$ref": "#/$defs/InstallFailureReport"
+        }
+      ]
+    },
+    "FinishResponse": {
+      "type": "object",
+      "properties": {
+        "report": {
+          "$ref": "#/$defs/Report"
+        },
+        "state": {
+          "$ref": "#/$defs/SessionState"
+        }
+      },
+      "required": [
+        "report",
+        "state"
+      ],
+      "additionalProperties": false
+    },
+    "RebootRequest": {
+      "type": "object",
+      "additionalProperties": false
+    },
+    "RebootResponse": {
+      "type": "object",
+      "properties": {
+        "dryRun": {
+          "type": "boolean"
+        },
+        "rebootRequested": {
+          "type": "boolean",
+          "enum": [
+            true
+          ]
+        }
+      },
+      "required": [
+        "dryRun",
+        "rebootRequested"
+      ],
+      "additionalProperties": false
+    },
+    "InstallerError": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "_tag": {
+              "type": "string",
+              "enum": [
+                "NotPaired"
+              ]
+            },
+            "message": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            }
+          },
+          "required": [
+            "_tag",
+            "message"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "_tag": {
+              "type": "string",
+              "enum": [
+                "PairingCodeIncorrect"
+              ]
+            },
+            "attemptsLeft": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4
+            }
+          },
+          "required": [
+            "_tag",
+            "attemptsLeft"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "_tag": {
+              "type": "string",
+              "enum": [
+                "PairingLocked"
+              ]
+            },
+            "reason": {
+              "type": "string",
+              "enum": [
+                "attempts-exhausted",
+                "code-used",
+                "install-running",
+                "install-started"
+              ]
+            }
+          },
+          "required": [
+            "_tag",
+            "reason"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "_tag": {
+              "type": "string",
+              "enum": [
+                "UnsupportedCpu"
+              ]
+            },
+            "minimum": {
+              "type": "string",
+              "enum": [
+                "x86-64-v3"
+              ]
+            },
+            "cpu": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            }
+          },
+          "required": [
+            "_tag",
+            "minimum",
+            "cpu"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "_tag": {
+              "type": "string",
+              "enum": [
+                "TargetIsBootMedium"
+              ]
+            },
+            "disk": {
+              "$ref": "#/$defs/DiskIdentity"
+            }
+          },
+          "required": [
+            "_tag",
+            "disk"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "_tag": {
+              "type": "string",
+              "enum": [
+                "DiskIdentityMismatch"
+              ]
+            },
+            "expected": {
+              "$ref": "#/$defs/DiskIdentity"
+            },
+            "received": {
+              "$ref": "#/$defs/DiskIdentity"
+            }
+          },
+          "required": [
+            "_tag",
+            "expected",
+            "received"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "_tag": {
+              "type": "string",
+              "enum": [
+                "InstallAlreadyStarted"
+              ]
+            }
+          },
+          "required": [
+            "_tag"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "_tag": {
+              "type": "string",
+              "enum": [
+                "CancelTooLate"
+              ]
+            }
+          },
+          "required": [
+            "_tag"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "_tag": {
+              "type": "string",
+              "enum": [
+                "InvalidRequest"
+              ]
+            },
+            "message": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            }
+          },
+          "required": [
+            "_tag",
+            "message"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "_tag": {
+              "type": "string",
+              "enum": [
+                "StepOutOfOrder"
+              ]
+            },
+            "expected": {
+              "type": "string",
+              "enum": [
+                "session",
+                "disk",
+                "system",
+                "network",
+                "account",
+                "review",
+                "install",
+                "finish"
+              ]
+            },
+            "actual": {
+              "type": "string",
+              "enum": [
+                "session",
+                "disk",
+                "system",
+                "network",
+                "account",
+                "review",
+                "install",
+                "finish"
+              ]
+            }
+          },
+          "required": [
+            "_tag",
+            "expected",
+            "actual"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "AuthHeaders": {
+      "type": "object",
+      "properties": {
+        "authorization": {
+          "type": "string",
+          "pattern": "^Bearer [0-9a-f]{64}$"
+        }
+      },
+      "required": [
+        "authorization"
+      ],
+      "additionalProperties": false
+    },
+    "InstallerContract": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "message": {
+              "type": "string",
+              "enum": [
+                "Draft"
+              ]
+            },
+            "value": {
+              "$ref": "#/$defs/Draft"
+            }
+          },
+          "required": [
+            "message",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "message": {
+              "type": "string",
+              "enum": [
+                "DraftRequest"
+              ]
+            },
+            "value": {
+              "$ref": "#/$defs/DraftRequest"
+            }
+          },
+          "required": [
+            "message",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "message": {
+              "type": "string",
+              "enum": [
+                "DraftResponse"
+              ]
+            },
+            "value": {
+              "$ref": "#/$defs/DraftResponse"
+            }
+          },
+          "required": [
+            "message",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "message": {
+              "type": "string",
+              "enum": [
+                "SessionRequest"
+              ]
+            },
+            "value": {
+              "$ref": "#/$defs/SessionRequest"
+            }
+          },
+          "required": [
+            "message",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "message": {
+              "type": "string",
+              "enum": [
+                "SessionResponse"
+              ]
+            },
+            "value": {
+              "$ref": "#/$defs/SessionResponse"
+            }
+          },
+          "required": [
+            "message",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "message": {
+              "type": "string",
+              "enum": [
+                "PairRequest"
+              ]
+            },
+            "value": {
+              "$ref": "#/$defs/PairRequest"
+            }
+          },
+          "required": [
+            "message",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "message": {
+              "type": "string",
+              "enum": [
+                "PairResponse"
+              ]
+            },
+            "value": {
+              "$ref": "#/$defs/PairResponse"
+            }
+          },
+          "required": [
+            "message",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "message": {
+              "type": "string",
+              "enum": [
+                "KeyboardsRequest"
+              ]
+            },
+            "value": {
+              "$ref": "#/$defs/KeyboardsRequest"
+            }
+          },
+          "required": [
+            "message",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "message": {
+              "type": "string",
+              "enum": [
+                "KeyboardsResponse"
+              ]
+            },
+            "value": {
+              "$ref": "#/$defs/KeyboardsResponse"
+            }
+          },
+          "required": [
+            "message",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "message": {
+              "type": "string",
+              "enum": [
+                "TimeZonesRequest"
+              ]
+            },
+            "value": {
+              "$ref": "#/$defs/TimeZonesRequest"
+            }
+          },
+          "required": [
+            "message",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "message": {
+              "type": "string",
+              "enum": [
+                "TimeZonesResponse"
+              ]
+            },
+            "value": {
+              "$ref": "#/$defs/TimeZonesResponse"
+            }
+          },
+          "required": [
+            "message",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "message": {
+              "type": "string",
+              "enum": [
+                "DiskListRequest"
+              ]
+            },
+            "value": {
+              "$ref": "#/$defs/DiskListRequest"
+            }
+          },
+          "required": [
+            "message",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "message": {
+              "type": "string",
+              "enum": [
+                "DiskListResponse"
+              ]
+            },
+            "value": {
+              "$ref": "#/$defs/DiskListResponse"
+            }
+          },
+          "required": [
+            "message",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "message": {
+              "type": "string",
+              "enum": [
+                "DiskRequest"
+              ]
+            },
+            "value": {
+              "$ref": "#/$defs/DiskRequest"
+            }
+          },
+          "required": [
+            "message",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "message": {
+              "type": "string",
+              "enum": [
+                "DiskResponse"
+              ]
+            },
+            "value": {
+              "$ref": "#/$defs/DiskResponse"
+            }
+          },
+          "required": [
+            "message",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "message": {
+              "type": "string",
+              "enum": [
+                "System"
+              ]
+            },
+            "value": {
+              "$ref": "#/$defs/System"
+            }
+          },
+          "required": [
+            "message",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "message": {
+              "type": "string",
+              "enum": [
+                "SystemRequest"
+              ]
+            },
+            "value": {
+              "$ref": "#/$defs/SystemRequest"
+            }
+          },
+          "required": [
+            "message",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "message": {
+              "type": "string",
+              "enum": [
+                "SystemResponse"
+              ]
+            },
+            "value": {
+              "$ref": "#/$defs/SystemResponse"
+            }
+          },
+          "required": [
+            "message",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "message": {
+              "type": "string",
+              "enum": [
+                "Network"
+              ]
+            },
+            "value": {
+              "$ref": "#/$defs/Network"
+            }
+          },
+          "required": [
+            "message",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "message": {
+              "type": "string",
+              "enum": [
+                "NetworkRequest"
+              ]
+            },
+            "value": {
+              "$ref": "#/$defs/NetworkRequest"
+            }
+          },
+          "required": [
+            "message",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "message": {
+              "type": "string",
+              "enum": [
+                "NetworkResponse"
+              ]
+            },
+            "value": {
+              "$ref": "#/$defs/NetworkResponse"
+            }
+          },
+          "required": [
+            "message",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "message": {
+              "type": "string",
+              "enum": [
+                "AccountRequest"
+              ]
+            },
+            "value": {
+              "$ref": "#/$defs/AccountRequest"
+            }
+          },
+          "required": [
+            "message",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "message": {
+              "type": "string",
+              "enum": [
+                "Account"
+              ]
+            },
+            "value": {
+              "$ref": "#/$defs/Account"
+            }
+          },
+          "required": [
+            "message",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "message": {
+              "type": "string",
+              "enum": [
+                "AccountResponse"
+              ]
+            },
+            "value": {
+              "$ref": "#/$defs/AccountResponse"
+            }
+          },
+          "required": [
+            "message",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "message": {
+              "type": "string",
+              "enum": [
+                "ReviewRequest"
+              ]
+            },
+            "value": {
+              "$ref": "#/$defs/ReviewRequest"
+            }
+          },
+          "required": [
+            "message",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "message": {
+              "type": "string",
+              "enum": [
+                "ReviewResponse"
+              ]
+            },
+            "value": {
+              "$ref": "#/$defs/ReviewResponse"
+            }
+          },
+          "required": [
+            "message",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "message": {
+              "type": "string",
+              "enum": [
+                "InstallRequest"
+              ]
+            },
+            "value": {
+              "$ref": "#/$defs/InstallRequest"
+            }
+          },
+          "required": [
+            "message",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "message": {
+              "type": "string",
+              "enum": [
+                "InstallResponse"
+              ]
+            },
+            "value": {
+              "$ref": "#/$defs/InstallResponse"
+            }
+          },
+          "required": [
+            "message",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "message": {
+              "type": "string",
+              "enum": [
+                "CancelRequest"
+              ]
+            },
+            "value": {
+              "$ref": "#/$defs/CancelRequest"
+            }
+          },
+          "required": [
+            "message",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "message": {
+              "type": "string",
+              "enum": [
+                "CancelResponse"
+              ]
+            },
+            "value": {
+              "$ref": "#/$defs/CancelResponse"
+            }
+          },
+          "required": [
+            "message",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "message": {
+              "type": "string",
+              "enum": [
+                "EventsRequest"
+              ]
+            },
+            "value": {
+              "$ref": "#/$defs/EventsRequest"
+            }
+          },
+          "required": [
+            "message",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "message": {
+              "type": "string",
+              "enum": [
+                "EventEnvelope"
+              ]
+            },
+            "value": {
+              "$ref": "#/$defs/EventEnvelope"
+            }
+          },
+          "required": [
+            "message",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "message": {
+              "type": "string",
+              "enum": [
+                "FinishRequest"
+              ]
+            },
+            "value": {
+              "$ref": "#/$defs/FinishRequest"
+            }
+          },
+          "required": [
+            "message",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "message": {
+              "type": "string",
+              "enum": [
+                "FinishResponse"
+              ]
+            },
+            "value": {
+              "$ref": "#/$defs/FinishResponse"
+            }
+          },
+          "required": [
+            "message",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "message": {
+              "type": "string",
+              "enum": [
+                "RebootRequest"
+              ]
+            },
+            "value": {
+              "$ref": "#/$defs/RebootRequest"
+            }
+          },
+          "required": [
+            "message",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "message": {
+              "type": "string",
+              "enum": [
+                "RebootResponse"
+              ]
+            },
+            "value": {
+              "$ref": "#/$defs/RebootResponse"
+            }
+          },
+          "required": [
+            "message",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "message": {
+              "type": "string",
+              "enum": [
+                "SessionState"
+              ]
+            },
+            "value": {
+              "$ref": "#/$defs/SessionState"
+            }
+          },
+          "required": [
+            "message",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "message": {
+              "type": "string",
+              "enum": [
+                "Versions"
+              ]
+            },
+            "value": {
+              "$ref": "#/$defs/Versions"
+            }
+          },
+          "required": [
+            "message",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "message": {
+              "type": "string",
+              "enum": [
+                "Hardware"
+              ]
+            },
+            "value": {
+              "$ref": "#/$defs/Hardware"
+            }
+          },
+          "required": [
+            "message",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "message": {
+              "type": "string",
+              "enum": [
+                "DiskIdentity"
+              ]
+            },
+            "value": {
+              "$ref": "#/$defs/DiskIdentity"
+            }
+          },
+          "required": [
+            "message",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "message": {
+              "type": "string",
+              "enum": [
+                "Plan"
+              ]
+            },
+            "value": {
+              "$ref": "#/$defs/Plan"
+            }
+          },
+          "required": [
+            "message",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "message": {
+              "type": "string",
+              "enum": [
+                "Layout"
+              ]
+            },
+            "value": {
+              "$ref": "#/$defs/Layout"
+            }
+          },
+          "required": [
+            "message",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "message": {
+              "type": "string",
+              "enum": [
+                "InstallerEvent"
+              ]
+            },
+            "value": {
+              "$ref": "#/$defs/InstallerEvent"
+            }
+          },
+          "required": [
+            "message",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "message": {
+              "type": "string",
+              "enum": [
+                "InstallerError"
+              ]
+            },
+            "value": {
+              "$ref": "#/$defs/InstallerError"
+            }
+          },
+          "required": [
+            "message",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "message": {
+              "type": "string",
+              "enum": [
+                "AuthHeaders"
+              ]
+            },
+            "value": {
+              "$ref": "#/$defs/AuthHeaders"
+            }
+          },
+          "required": [
+            "message",
+            "value"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    }
+  },
+  "x-contract-version": "0.6.0",
+  "x-routes": [
+    {
+      "name": "session",
+      "method": "GET",
+      "path": "/api/v1/session",
+      "request": "#/$defs/SessionRequest",
+      "response": "#/$defs/SessionResponse",
+      "authentication": "optional-bearer",
+      "transport": "json",
+      "errors": [
+        {
+          "tag": "NotPaired",
+          "status": 403
+        },
+        {
+          "tag": "InvalidRequest",
+          "status": 400
+        },
+        {
+          "tag": "UnsupportedCpu",
+          "status": 422
+        }
+      ]
+    },
+    {
+      "name": "pair",
+      "method": "POST",
+      "path": "/api/v1/pair",
+      "request": "#/$defs/PairRequest",
+      "response": "#/$defs/PairResponse",
+      "authentication": "bearer",
+      "transport": "json",
+      "errors": [
+        {
+          "tag": "NotPaired",
+          "status": 403
+        },
+        {
+          "tag": "PairingCodeIncorrect",
+          "status": 403
+        },
+        {
+          "tag": "PairingLocked",
+          "status": 423
+        },
+        {
+          "tag": "InvalidRequest",
+          "status": 400
+        },
+        {
+          "tag": "UnsupportedCpu",
+          "status": 422
+        }
+      ]
+    },
+    {
+      "name": "draft",
+      "method": "GET",
+      "path": "/api/v1/draft",
+      "request": "#/$defs/DraftRequest",
+      "response": "#/$defs/DraftResponse",
+      "authentication": "bearer",
+      "transport": "json",
+      "errors": [
+        {
+          "tag": "NotPaired",
+          "status": 403
+        },
+        {
+          "tag": "InvalidRequest",
+          "status": 400
+        }
+      ]
+    },
+    {
+      "name": "disks",
+      "method": "GET",
+      "path": "/api/v1/disks",
+      "request": "#/$defs/DiskListRequest",
+      "response": "#/$defs/DiskListResponse",
+      "authentication": "bearer",
+      "transport": "json",
+      "errors": [
+        {
+          "tag": "NotPaired",
+          "status": 403
+        },
+        {
+          "tag": "InvalidRequest",
+          "status": 400
+        }
+      ]
+    },
+    {
+      "name": "keyboards",
+      "method": "GET",
+      "path": "/api/v1/keyboards",
+      "request": "#/$defs/KeyboardsRequest",
+      "response": "#/$defs/KeyboardsResponse",
+      "authentication": "bearer",
+      "transport": "json",
+      "errors": [
+        {
+          "tag": "NotPaired",
+          "status": 403
+        },
+        {
+          "tag": "InvalidRequest",
+          "status": 400
+        }
+      ]
+    },
+    {
+      "name": "timezones",
+      "method": "GET",
+      "path": "/api/v1/timezones",
+      "request": "#/$defs/TimeZonesRequest",
+      "response": "#/$defs/TimeZonesResponse",
+      "authentication": "bearer",
+      "transport": "json",
+      "errors": [
+        {
+          "tag": "NotPaired",
+          "status": 403
+        },
+        {
+          "tag": "InvalidRequest",
+          "status": 400
+        }
+      ]
+    },
+    {
+      "name": "disk",
+      "method": "POST",
+      "path": "/api/v1/disk",
+      "request": "#/$defs/DiskRequest",
+      "response": "#/$defs/DiskResponse",
+      "authentication": "bearer",
+      "transport": "json",
+      "errors": [
+        {
+          "tag": "NotPaired",
+          "status": 403
+        },
+        {
+          "tag": "InvalidRequest",
+          "status": 400
+        },
+        {
+          "tag": "StepOutOfOrder",
+          "status": 409
+        },
+        {
+          "tag": "TargetIsBootMedium",
+          "status": 422
+        },
+        {
+          "tag": "DiskIdentityMismatch",
+          "status": 409
+        }
+      ]
+    },
+    {
+      "name": "system",
+      "method": "POST",
+      "path": "/api/v1/system",
+      "request": "#/$defs/SystemRequest",
+      "response": "#/$defs/SystemResponse",
+      "authentication": "bearer",
+      "transport": "json",
+      "errors": [
+        {
+          "tag": "NotPaired",
+          "status": 403
+        },
+        {
+          "tag": "InvalidRequest",
+          "status": 400
+        },
+        {
+          "tag": "StepOutOfOrder",
+          "status": 409
+        }
+      ]
+    },
+    {
+      "name": "network",
+      "method": "POST",
+      "path": "/api/v1/network",
+      "request": "#/$defs/NetworkRequest",
+      "response": "#/$defs/NetworkResponse",
+      "authentication": "bearer",
+      "transport": "json",
+      "errors": [
+        {
+          "tag": "NotPaired",
+          "status": 403
+        },
+        {
+          "tag": "InvalidRequest",
+          "status": 400
+        },
+        {
+          "tag": "StepOutOfOrder",
+          "status": 409
+        }
+      ]
+    },
+    {
+      "name": "account",
+      "method": "POST",
+      "path": "/api/v1/account",
+      "request": "#/$defs/AccountRequest",
+      "response": "#/$defs/AccountResponse",
+      "authentication": "bearer",
+      "transport": "json",
+      "errors": [
+        {
+          "tag": "NotPaired",
+          "status": 403
+        },
+        {
+          "tag": "InvalidRequest",
+          "status": 400
+        },
+        {
+          "tag": "StepOutOfOrder",
+          "status": 409
+        }
+      ]
+    },
+    {
+      "name": "review",
+      "method": "GET",
+      "path": "/api/v1/review",
+      "request": "#/$defs/ReviewRequest",
+      "response": "#/$defs/ReviewResponse",
+      "authentication": "bearer",
+      "transport": "json",
+      "errors": [
+        {
+          "tag": "NotPaired",
+          "status": 403
+        },
+        {
+          "tag": "InvalidRequest",
+          "status": 400
+        },
+        {
+          "tag": "StepOutOfOrder",
+          "status": 409
+        }
+      ]
+    },
+    {
+      "name": "install",
+      "method": "POST",
+      "path": "/api/v1/install",
+      "request": "#/$defs/InstallRequest",
+      "response": "#/$defs/InstallResponse",
+      "authentication": "bearer",
+      "transport": "json",
+      "errors": [
+        {
+          "tag": "NotPaired",
+          "status": 403
+        },
+        {
+          "tag": "InvalidRequest",
+          "status": 400
+        },
+        {
+          "tag": "StepOutOfOrder",
+          "status": 409
+        },
+        {
+          "tag": "DiskIdentityMismatch",
+          "status": 409
+        },
+        {
+          "tag": "TargetIsBootMedium",
+          "status": 422
+        },
+        {
+          "tag": "InstallAlreadyStarted",
+          "status": 409
+        }
+      ]
+    },
+    {
+      "name": "cancel",
+      "method": "POST",
+      "path": "/api/v1/cancel",
+      "request": "#/$defs/CancelRequest",
+      "response": "#/$defs/CancelResponse",
+      "authentication": "bearer",
+      "transport": "json",
+      "errors": [
+        {
+          "tag": "NotPaired",
+          "status": 403
+        },
+        {
+          "tag": "InvalidRequest",
+          "status": 400
+        },
+        {
+          "tag": "StepOutOfOrder",
+          "status": 409
+        },
+        {
+          "tag": "CancelTooLate",
+          "status": 409
+        }
+      ]
+    },
+    {
+      "name": "events",
+      "method": "GET",
+      "path": "/api/v1/events",
+      "request": "#/$defs/EventsRequest",
+      "response": "#/$defs/EventEnvelope",
+      "authentication": "bearer",
+      "transport": "sse",
+      "errors": [
+        {
+          "tag": "NotPaired",
+          "status": 403
+        },
+        {
+          "tag": "InvalidRequest",
+          "status": 400
+        }
+      ]
+    },
+    {
+      "name": "finish",
+      "method": "GET",
+      "path": "/api/v1/finish",
+      "request": "#/$defs/FinishRequest",
+      "response": "#/$defs/FinishResponse",
+      "authentication": "bearer",
+      "transport": "json",
+      "errors": [
+        {
+          "tag": "NotPaired",
+          "status": 403
+        },
+        {
+          "tag": "InvalidRequest",
+          "status": 400
+        },
+        {
+          "tag": "StepOutOfOrder",
+          "status": 409
+        }
+      ]
+    },
+    {
+      "name": "reboot",
+      "method": "POST",
+      "path": "/api/v1/reboot",
+      "request": "#/$defs/RebootRequest",
+      "response": "#/$defs/RebootResponse",
+      "authentication": "bearer",
+      "transport": "json",
+      "errors": [
+        {
+          "tag": "NotPaired",
+          "status": 403
+        },
+        {
+          "tag": "InvalidRequest",
+          "status": 400
+        },
+        {
+          "tag": "StepOutOfOrder",
+          "status": 409
+        }
+      ]
+    }
+  ]
+}
