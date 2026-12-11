@@ -1404,6 +1404,14 @@ mDNSlocal AuthRecord *CheckAuthSameRecord(AuthHash *r, AuthRecord *rr)
     return (mDNSNULL);
 }
 
+// rmxOS: in the POSIX daemon, which is started with AdvertiseLocalAddresses,
+// the host answers as <hostname>.local whether or not a service is registered.
+#if defined(POSIX_BUILD)
+#define HostAddressRecordsWanted(m) ((m)->AdvertiseLocalAddresses || (m)->AutoTargetServices > 0)
+#else
+#define HostAddressRecordsWanted(m) ((m)->AutoTargetServices > 0)
+#endif
+
 mDNSlocal void DecrementAutoTargetServices(mDNS *const m, AuthRecord *const rr)
 {
     if (RRLocalOnly(rr))
@@ -1420,7 +1428,7 @@ mDNSlocal void DecrementAutoTargetServices(mDNS *const m, AuthRecord *const rr)
             m->AutoTargetServices--;
             LogRedact(MDNS_LOG_CATEGORY_STATE, MDNS_LOG_DEBUG, "DecrementAutoTargetServices: AutoTargetServices %u Record " PRI_S,
                 m->AutoTargetServices, ARDisplayString(m, rr));
-            if (m->AutoTargetServices == 0)
+            if (!HostAddressRecordsWanted(m))
             {
                 for (intf = m->HostInterfaces; intf; intf = intf->next)
                 {
@@ -13936,7 +13944,7 @@ mDNSlocal void AdvertiseInterface(mDNS *const m, NetworkInterfaceInfo *set)
 
 mDNSlocal void AdvertiseInterfaceIfNeeded(mDNS *const m, NetworkInterfaceInfo *set)
 {
-    if (m->AutoTargetServices > 0) AdvertiseInterface(m, set);
+    if (HostAddressRecordsWanted(m)) AdvertiseInterface(m, set);
 }
 
 mDNSlocal void DeadvertiseInterface(mDNS *const m, NetworkInterfaceInfo *set, DeadvertiseFlags flags)
