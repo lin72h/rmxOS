@@ -152,7 +152,10 @@ struct xpc_pending_call {
 	volatile u_int		xp_refs;
 	bool			xp_listed;	/* in xc_pending, under xc_pending_lock */
 	TAILQ_ENTRY(xpc_pending_call) xp_link;
+	dispatch_group_t	xp_reply_group;
+	dispatch_group_t	xp_all_replies;
 };
+TAILQ_HEAD(xpc_pending_head, xpc_pending_call);
 
 struct xpc_connection {
 	struct xpc_object	xc_object;
@@ -165,7 +168,7 @@ struct xpc_connection {
 	dispatch_queue_t	xc_send_queue;
 	dispatch_queue_t	xc_recv_queue;
 	dispatch_queue_t	xc_target_queue;
-	dispatch_group_t	xc_reply_group;	/* used on xc_recv_queue */
+	dispatch_group_t	xc_reply_group;	/* under xc_pending_lock */
 	dispatch_source_t	xc_send_source;
 	dispatch_source_t	xc_peer_source;
 	mach_port_t		xc_peer_port;	/* watch's uref, or MACH_PORT_DEAD */
@@ -195,9 +198,11 @@ struct xpc_connection {
 	gid_t			xc_remote_guid;
 	pid_t			xc_remote_pid;
 	au_asid_t		xc_remote_asid;
-	TAILQ_HEAD(, xpc_pending_call) xc_pending;
+	struct xpc_pending_head xc_pending;
 	TAILQ_HEAD(, xpc_connection) xc_peers;
 	TAILQ_ENTRY(xpc_connection) xc_link;
+	dispatch_group_t	xc_interrupted_replies;	/* under xc_pending_lock */
+	dispatch_group_t	xc_all_replies;		/* under xc_pending_lock */
 };
 
 struct xpc_service {

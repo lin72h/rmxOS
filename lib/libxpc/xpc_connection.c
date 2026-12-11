@@ -54,6 +54,12 @@ struct xpc_event_context {
 	xpc_object_t		xec_event;
 };
 
+enum xpc_connection_loss {
+	XPC_CANCEL,
+	XPC_INTERRUPT,
+	XPC_RECONNECT_FAILED,
+};
+
 static void xpc_connection_recv_message(void *context);
 static bool xpc_connection_arm_reply(struct xpc_connection *conn,
     struct xpc_pending_call *call);
@@ -75,13 +81,13 @@ static void xpc_connection_dispatch_event(struct xpc_connection *conn,
 static void xpc_connection_invoke_event(void *context);
 static void xpc_connection_invoke_pending(void *context);
 static void xpc_connection_dispatch_pending(struct xpc_connection *conn,
-    struct xpc_pending_call *call, dispatch_group_t replies);
-static void xpc_connection_interrupt(struct xpc_connection *conn, bool peer);
+    struct xpc_pending_call *call);
+static void xpc_connection_interrupt(struct xpc_connection *conn);
 static void xpc_connection_arm_send_source(struct xpc_connection *conn);
 static bool xpc_connection_can_reconnect(struct xpc_connection *conn);
 static bool xpc_connection_reconnect(struct xpc_connection *conn);
-static void xpc_connection_invalidate(struct xpc_connection *conn,
-    xpc_object_t error);
+static bool xpc_connection_report_loss(struct xpc_connection *conn,
+    enum xpc_connection_loss loss);
 static void xpc_connection_resume_all(struct xpc_connection *conn);
 static void xpc_connection_send_work(void *context);
 static void xpc_connection_source_cancelled(void *context);
@@ -573,7 +579,7 @@ xpc_connection_send_message_with_reply(xpc_connection_t xconn,
 		free(send);
 		dispatch_source_cancel(call->xp_reply_source);
 		call->xp_response = xpc_retain(XPC_ERROR_CONNECTION_INVALID);
-		xpc_connection_dispatch_pending(conn, call, NULL);
+		xpc_connection_dispatch_pending(conn, call);
 		return;
 	}
 	/* The send's reference: the request names the reply port until sent. */
@@ -619,14 +625,8 @@ xpc_connection_cancel(xpc_connection_t connection)
 	struct xpc_connection *conn;
 
 	conn = connection;
-	pthread_mutex_lock(&conn->xc_pending_lock);
-	if (!atomic_cmpset_int(&conn->xc_cancelled, 0, 1)) {
-		pthread_mutex_unlock(&conn->xc_pending_lock);
+	if (!xpc_connection_report_loss(conn, XPC_CANCEL))
 		return;
-	}
-	pthread_mutex_unlock(&conn->xc_pending_lock);
-
-	xpc_connection_invalidate(conn, XPC_ERROR_CONNECTION_INVALID);
 	xpc_connection_release_sends(conn);
 	/* The rights go now, or when the last source has detached from them. */
 	if (!xpc_connection_cancel_sources(conn))
@@ -796,9 +796,7 @@ xpc_send(xpc_connection_t xconn, xpc_object_t message, uint64_t id,
 	if (xpc_connection_can_reconnect(conn) &&
 	    atomic_load_acq_int(&conn->xc_interrupted) != 0 &&
 	    !xpc_connection_reconnect(conn)) {
-		if (!atomic_load_acq_int(&conn->xc_cancelled))
-			xpc_connection_invalidate(conn,
-			    XPC_ERROR_CONNECTION_INTERRUPTED);
+		(void)xpc_connection_report_loss(conn, XPC_RECONNECT_FAILED);
 		return (false);
 	}
 	if (atomic_load_acq_int(&conn->xc_cancelled))
@@ -811,7 +809,7 @@ xpc_send(xpc_connection_t xconn, xpc_object_t message, uint64_t id,
 		if (kr == EPIPE && !xpc_connection_can_reconnect(conn))
 			xpc_connection_cancel(conn);
 		else
-			xpc_connection_interrupt(conn, false);
+			xpc_connection_interrupt(conn);
 		return (false);
 	}
 	return (true);
@@ -841,7 +839,7 @@ xpc_connection_send_work(void *context)
 		if (!sent && xpc_connection_claim(conn, call)) {
 			dispatch_source_cancel(call->xp_reply_source);
 			call->xp_response = xpc_retain(xpc_connection_drop_error(conn));
-			xpc_connection_dispatch_pending(conn, call, NULL);
+			xpc_connection_dispatch_pending(conn, call);
 		}
 		/* No send names the reply port after this. */
 		xpc_pending_release(call);
@@ -868,6 +866,12 @@ xpc_connection_invoke_pending(void *context)
 	if (call->xp_queue != NULL)
 		dispatch_release(call->xp_queue);
 	call->xp_queue = NULL;
+	if (call->xp_reply_group != NULL) {
+		dispatch_group_leave(call->xp_reply_group);
+		dispatch_release(call->xp_reply_group);
+		dispatch_group_leave(call->xp_all_replies);
+		dispatch_release(call->xp_all_replies);
+	}
 	/* The completion's reference. */
 	xpc_pending_release(call);
 }
@@ -900,18 +904,48 @@ xpc_pending_release(struct xpc_pending_call *call)
  * cancellation, interruption, the remote's death or destruction.
  */
 static bool
+xpc_connection_claim_locked(struct xpc_connection *conn,
+    struct xpc_pending_call *call)
+{
+
+	if (!call->xp_listed)
+		return (false);
+	TAILQ_REMOVE(&conn->xc_pending, call, xp_link);
+	call->xp_listed = false;
+	return (true);
+}
+
+static bool
 xpc_connection_claim(struct xpc_connection *conn, struct xpc_pending_call *call)
 {
 	bool claimed;
 
 	pthread_mutex_lock(&conn->xc_pending_lock);
-	claimed = call->xp_listed;
-	if (claimed) {
-		TAILQ_REMOVE(&conn->xc_pending, call, xp_link);
-		call->xp_listed = false;
-	}
+	claimed = xpc_connection_claim_locked(conn, call);
 	pthread_mutex_unlock(&conn->xc_pending_lock);
 	return (claimed);
+}
+
+/*
+ * Join both groups under the pending lock, before a competing loss can
+ * take the list and register its event. The completion owns both entries
+ * and references through the end of the handler.
+ */
+static void
+xpc_connection_track_reply(struct xpc_connection *conn,
+    struct xpc_pending_call *call)
+{
+
+	if (conn->xc_reply_group == NULL)
+		conn->xc_reply_group = dispatch_group_create();
+	if (conn->xc_all_replies == NULL)
+		conn->xc_all_replies = dispatch_group_create();
+	call->xp_reply_group = conn->xc_reply_group;
+	call->xp_all_replies = conn->xc_all_replies;
+	dispatch_retain(call->xp_reply_group);
+	dispatch_group_enter(call->xp_reply_group);
+	dispatch_retain(call->xp_all_replies);
+	dispatch_group_enter(call->xp_all_replies);
 }
 
 /*
@@ -981,11 +1015,11 @@ xpc_connection_reply_event(void *context)
 {
 	struct xpc_pending_call *call;
 	struct xpc_connection *conn;
-	dispatch_group_t replies;
 	xpc_object_t result, error;
 	mach_port_t remote;
 	uint64_t id;
 	int kr;
+	bool claimed;
 
 	call = context;
 	conn = call->xp_conn;
@@ -1006,19 +1040,17 @@ xpc_connection_reply_event(void *context)
 		 */
 		error = xpc_connection_drop_error(conn);
 	}
-	if (xpc_connection_claim(conn, call)) {
+	pthread_mutex_lock(&conn->xc_pending_lock);
+	claimed = xpc_connection_claim_locked(conn, call);
+	if (claimed && result != NULL && call->xp_queue == NULL)
+		xpc_connection_track_reply(conn, call);
+	pthread_mutex_unlock(&conn->xc_pending_lock);
+	if (claimed) {
 		/* Keep the message's right while the reply handler can run. */
 		if (result != NULL)
 			xpc_retain(result);
 		call->xp_response = error != NULL ? xpc_retain(error) : result;
-		/* Include successful default-queue replies in the peer fence. */
-		replies = NULL;
-		if (result != NULL && call->xp_queue == NULL) {
-			if (conn->xc_reply_group == NULL)
-				conn->xc_reply_group = dispatch_group_create();
-			replies = conn->xc_reply_group;
-		}
-		xpc_connection_dispatch_pending(conn, call, replies);
+		xpc_connection_dispatch_pending(conn, call);
 		/* Queue the reply before reporting a dead header port. */
 		if (result != NULL) {
 			xpc_connection_arm_peer_source(conn, remote);
@@ -1045,36 +1077,37 @@ xpc_connection_reply_cancelled(void *context)
 /* Called only by the unique owner of a detached pending entry. */
 static void
 xpc_connection_dispatch_pending(struct xpc_connection *conn,
-    struct xpc_pending_call *call, dispatch_group_t replies)
+    struct xpc_pending_call *call)
 {
 	if (call->xp_queue == NULL)
 		call->xp_queue = xpc_connection_reply_queue(conn);
-	if (replies != NULL)
-		dispatch_group_async_f(replies, call->xp_queue, call,
-		    xpc_connection_invoke_pending);
-	else
-		dispatch_async_f(call->xp_queue, call,
-		    xpc_connection_invoke_pending);
+	dispatch_async_f(call->xp_queue, call, xpc_connection_invoke_pending);
 }
 
 static void
-xpc_connection_complete_pending(struct xpc_connection *conn, xpc_object_t error)
+xpc_connection_take_pending(struct xpc_connection *conn,
+    struct xpc_pending_head *pending)
 {
 	struct xpc_pending_call *call;
-	TAILQ_HEAD(, xpc_pending_call) pending;
 
-	TAILQ_INIT(&pending);
-	pthread_mutex_lock(&conn->xc_pending_lock);
-	TAILQ_CONCAT(&pending, &conn->xc_pending, xp_link);
-	TAILQ_FOREACH(call, &pending, xp_link)
+	TAILQ_INIT(pending);
+	TAILQ_CONCAT(pending, &conn->xc_pending, xp_link);
+	TAILQ_FOREACH(call, pending, xp_link)
 		call->xp_listed = false;
-	pthread_mutex_unlock(&conn->xc_pending_lock);
-	while ((call = TAILQ_FIRST(&pending)) != NULL) {
-		TAILQ_REMOVE(&pending, call, xp_link);
+}
+
+static void
+xpc_connection_complete_pending(struct xpc_connection *conn,
+    struct xpc_pending_head *pending, xpc_object_t error)
+{
+	struct xpc_pending_call *call;
+
+	while ((call = TAILQ_FIRST(pending)) != NULL) {
+		TAILQ_REMOVE(pending, call, xp_link);
 		/* A reply or notification that comes now finds the call taken. */
 		dispatch_source_cancel(call->xp_reply_source);
 		call->xp_response = xpc_retain(error);
-		xpc_connection_dispatch_pending(conn, call, NULL);
+		xpc_connection_dispatch_pending(conn, call);
 	}
 }
 
@@ -1137,38 +1170,63 @@ xpc_connection_dispatch_event(struct xpc_connection *conn, xpc_object_t event,
 		    xpc_connection_invoke_event);
 }
 
-static void
-xpc_connection_invalidate(struct xpc_connection *conn, xpc_object_t error)
+static bool
+xpc_connection_report_loss(struct xpc_connection *conn,
+    enum xpc_connection_loss loss)
 {
+	struct xpc_pending_head pending;
+	dispatch_group_t active, sealed, replies;
+	xpc_object_t error;
 
-	xpc_connection_complete_pending(conn, error);
-	xpc_connection_dispatch_event(conn, error, NULL);
+	active = sealed = NULL;
+	pthread_mutex_lock(&conn->xc_pending_lock);
+	if (atomic_load_acq_int(&conn->xc_cancelled) ||
+	    (loss == XPC_INTERRUPT &&
+	    atomic_load_acq_int(&conn->xc_interrupted))) {
+		pthread_mutex_unlock(&conn->xc_pending_lock);
+		return (false);
+	}
+
+	if (loss == XPC_CANCEL) {
+		atomic_store_rel_int(&conn->xc_cancelled, 1);
+		error = XPC_ERROR_CONNECTION_INVALID;
+		active = conn->xc_reply_group;
+		sealed = conn->xc_interrupted_replies;
+		replies = conn->xc_all_replies;
+		conn->xc_reply_group = NULL;
+		conn->xc_interrupted_replies = NULL;
+		conn->xc_all_replies = NULL;
+	} else {
+		error = XPC_ERROR_CONNECTION_INTERRUPTED;
+		if (loss == XPC_INTERRUPT) {
+			conn->xc_interrupted_replies = conn->xc_reply_group;
+			conn->xc_reply_group = NULL;
+			atomic_store_rel_int(&conn->xc_interrupted, 1);
+		}
+		/* Lookup failure still belongs to the interrupted generation. */
+		replies = conn->xc_interrupted_replies;
+		if (replies != NULL)
+			dispatch_retain(replies);
+	}
+	xpc_connection_take_pending(conn, &pending);
+	pthread_mutex_unlock(&conn->xc_pending_lock);
+
+	if (active != NULL)
+		dispatch_release(active);
+	if (sealed != NULL)
+		dispatch_release(sealed);
+	xpc_connection_complete_pending(conn, &pending, error);
+	xpc_connection_dispatch_event(conn, error, replies);
+	if (replies != NULL)
+		dispatch_release(replies);
+	return (true);
 }
 
 static void
-xpc_connection_interrupt(struct xpc_connection *conn, bool peer)
+xpc_connection_interrupt(struct xpc_connection *conn)
 {
-	dispatch_group_t replies;
 
-	if (atomic_load_acq_int(&conn->xc_cancelled))
-		return;
-	if (!atomic_cmpset_int(&conn->xc_interrupted, 0, 1))
-		return;
-
-	/*
-	 * The peer watch runs on the receive queue, like reply claims.
-	 * Detach the group so a later reply cannot extend this wait.
-	 */
-	replies = NULL;
-	if (peer) {
-		replies = conn->xc_reply_group;
-		conn->xc_reply_group = NULL;
-	}
-	xpc_connection_complete_pending(conn, XPC_ERROR_CONNECTION_INTERRUPTED);
-	xpc_connection_dispatch_event(conn, XPC_ERROR_CONNECTION_INTERRUPTED,
-	    replies);
-	if (replies != NULL)
-		dispatch_release(replies);
+	(void)xpc_connection_report_loss(conn, XPC_INTERRUPT);
 }
 
 static void
@@ -1358,14 +1416,17 @@ xpc_connection_cancel_sources(struct xpc_connection *conn)
 void
 xpc_connection_destroy(struct xpc_connection *conn)
 {
+	struct xpc_pending_head pending;
 	struct xpc_connection *peer;
 	xpc_finalizer_t finalizer;
 	void *context;
 
 	pthread_mutex_lock(&conn->xc_pending_lock);
 	atomic_store_rel_int(&conn->xc_cancelled, 1);
+	xpc_connection_take_pending(conn, &pending);
 	pthread_mutex_unlock(&conn->xc_pending_lock);
-	xpc_connection_complete_pending(conn, XPC_ERROR_CONNECTION_INVALID);
+	xpc_connection_complete_pending(conn, &pending,
+	    XPC_ERROR_CONNECTION_INVALID);
 	xpc_connection_release_sends(conn);
 	if (xpc_connection_cancel_sources(conn))
 		return;
@@ -1412,6 +1473,10 @@ xpc_connection_destroy(struct xpc_connection *conn)
 	}
 	if (conn->xc_reply_group != NULL)
 		dispatch_release(conn->xc_reply_group);
+	if (conn->xc_interrupted_replies != NULL)
+		dispatch_release(conn->xc_interrupted_replies);
+	if (conn->xc_all_replies != NULL)
+		dispatch_release(conn->xc_all_replies);
 	if (conn->xc_target_queue != NULL) {
 		dispatch_release(conn->xc_target_queue);
 		conn->xc_target_queue = NULL;
@@ -1437,7 +1502,7 @@ xpc_connection_remote_dead(void *context)
 	struct xpc_connection *conn = context;
 
 	if (xpc_connection_can_reconnect(conn))
-		xpc_connection_interrupt(conn, false);
+		xpc_connection_interrupt(conn);
 	else
 		xpc_connection_cancel(conn);
 }
@@ -1468,7 +1533,7 @@ xpc_connection_send_source(struct xpc_connection *conn, mach_port_t port)
 		    conn->xc_remote_port == port && !atomic_load_acq_int(&conn->xc_cancelled);
 		reconnectable = xpc_connection_can_reconnect(conn);
 		if (current && reconnectable)
-			xpc_connection_interrupt(conn, false);
+			xpc_connection_interrupt(conn);
 		pthread_mutex_unlock(&conn->xc_remote_lock);
 		/* Cancellation takes this lock itself. Peers are never replaced. */
 		if (current && !reconnectable)
@@ -1499,6 +1564,7 @@ xpc_connection_reconnect(struct xpc_connection *conn)
 {
 	mach_port_t replacement, old_port;
 	dispatch_source_t replacement_source, old_source;
+	dispatch_group_t replies;
 	kern_return_t kr;
 
 	if (atomic_load_acq_int(&conn->xc_cancelled) || conn->xc_sources_cancelled)
@@ -1511,13 +1577,16 @@ xpc_connection_reconnect(struct xpc_connection *conn)
 	if (kr != KERN_SUCCESS)
 		return (false);
 	pthread_mutex_lock(&conn->xc_remote_lock);
+	pthread_mutex_lock(&conn->xc_pending_lock);
 	if (atomic_load_acq_int(&conn->xc_cancelled) || conn->xc_sources_cancelled) {
+		pthread_mutex_unlock(&conn->xc_pending_lock);
 		pthread_mutex_unlock(&conn->xc_remote_lock);
 		(void)mach_port_deallocate(mach_task_self(), replacement);
 		return (false);
 	}
 	replacement_source = xpc_connection_send_source(conn, replacement);
 	if (replacement_source == NULL) {
+		pthread_mutex_unlock(&conn->xc_pending_lock);
 		pthread_mutex_unlock(&conn->xc_remote_lock);
 		(void)mach_port_deallocate(mach_task_self(), replacement);
 		return (false);
@@ -1528,7 +1597,12 @@ xpc_connection_reconnect(struct xpc_connection *conn)
 	conn->xc_remote_pid = 0;
 	conn->xc_remote_port = replacement;
 	conn->xc_send_source = replacement_source;
+	replies = conn->xc_interrupted_replies;
+	conn->xc_interrupted_replies = NULL;
 	atomic_store_rel_int(&conn->xc_interrupted, 0);
+	pthread_mutex_unlock(&conn->xc_pending_lock);
+	if (replies != NULL)
+		dispatch_release(replies);
 	dispatch_resume(replacement_source);
 	if (old_source != NULL) {
 		/* Keep the old name until this registration has detached. */
@@ -1592,7 +1666,7 @@ xpc_connection_arm_peer_source(struct xpc_connection *conn, mach_port_t port)
 		/* Copyout can report death without installing a name. */
 		if (conn->xc_remote_pid != getpid()) {
 			conn->xc_peer_port = port;
-			xpc_connection_interrupt(conn, true);
+			xpc_connection_interrupt(conn);
 		}
 		goto out;
 	}
@@ -1615,7 +1689,7 @@ xpc_connection_arm_peer_source(struct xpc_connection *conn, mach_port_t port)
 		pthread_mutex_lock(&conn->xc_remote_lock);
 		if (conn->xc_peer_source == source && conn->xc_peer_port == port &&
 		    !atomic_load_acq_int(&conn->xc_cancelled))
-			xpc_connection_interrupt(conn, true);
+			xpc_connection_interrupt(conn);
 		pthread_mutex_unlock(&conn->xc_remote_lock);
 	});
 	dispatch_resume(source);
