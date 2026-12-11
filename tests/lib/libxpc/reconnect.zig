@@ -173,8 +173,8 @@ fn finish() void {
     xpc_connection_cancel(conn);
     xpc_release(conn);
     need(wait(&finalized, 3000), "final cancellation");
-    dispatch_release(target);
-    dispatch_release(replies);
+    if (target != null) dispatch_release(target);
+    if (replies != null) dispatch_release(replies);
 }
 // op-757: a request that expects a reply is complex: after the header, one
 // port descriptor with its send-once reply right, then size, ID and bytes.
