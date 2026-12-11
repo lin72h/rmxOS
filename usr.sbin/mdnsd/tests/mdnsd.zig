@@ -154,74 +154,10 @@ const Watch = struct {
     }
 };
 
-// What a dns-sd output line must say.
-const Want = union(enum) {
-    // dns-sd -G v4: "Add <flags> <if> <host>.local. <a.b.c.d> <ttl>"
-    address: []const u8,
-    // dns-sd -R: "... service <name>._rmxtest._tcp.local.: Name now registered and active"
-    registered: []const u8,
-    // dns-sd -B: "Add <flags> <if> local. _rmxtest._tcp. <name>"
-    browsed: []const u8,
-    // dns-sd -L: "<name>._rmxtest._tcp.local. can be reached at <host>.local.:8080 ..."
-    resolved: struct { full: []const u8, target: []const u8 },
-
-    fn accepts(want: *const Want, line: []const u8) bool {
-        switch (want.*) {
-            .address => |host| {
-                if (std.mem.indexOf(u8, line, "No Such Record") != null) return false;
-                return addressIn(line, host) != null;
-            },
-            .registered => |full| {
-                return std.mem.indexOf(u8, line, full) != null and
-                    std.mem.indexOf(u8, line, "Name now registered and active") != null;
-            },
-            .browsed => |name| {
-                var it = std.mem.tokenizeAny(u8, line, " \t\r");
-                var add = false;
-                var typed = false;
-                var last: []const u8 = "";
-                while (it.next()) |tok| {
-                    if (std.mem.eql(u8, tok, "Add")) add = true;
-                    if (std.mem.eql(u8, tok, service_type ++ ".")) typed = true;
-                    last = tok;
-                }
-                return add and typed and std.mem.eql(u8, last, name);
-            },
-            .resolved => |r| {
-                return std.mem.startsWith(u8, std.mem.trimStart(u8, skipTimestamp(line), " "), r.full) and
-                    std.mem.indexOf(u8, line, r.target) != null;
-            },
-        }
-    }
-};
-
-fn skipTimestamp(line: []const u8) []const u8 {
-    const t = std.mem.trimStart(u8, line, " ");
-    const sp = std.mem.indexOfScalar(u8, t, ' ') orelse return t;
-    return t[sp..];
-}
-
-// The IPv4 address after the token "<host>", on an "Add" line.
-fn addressIn(line: []const u8, host: []const u8) ?[]const u8 {
-    var it = std.mem.tokenizeAny(u8, line, " \t\r");
-    var add = false;
-    var after_host = false;
-    while (it.next()) |tok| {
-        if (after_host) return if (add and ipv4(tok) != null) tok else null;
-        if (std.mem.eql(u8, tok, "Add")) add = true;
-        if (std.mem.eql(u8, tok, host)) after_host = true;
-    }
-    return null;
-}
-
-fn ipv4(text: []const u8) ?u32 {
-    var z: [16:0]u8 = @splat(0);
-    if (text.len >= z.len) return null;
-    @memcpy(z[0..text.len], text);
-    var a: c.struct_in_addr = undefined;
-    if (c.inet_pton(c.AF_INET, &z, &a) != 1) return null;
-    return a.s_addr;
-}
+const dns_sd_lines = @import("dns_sd_lines.zig");
+const Want = dns_sd_lines.Want;
+const addressIn = dns_sd_lines.addressIn;
+const ipv4 = dns_sd_lines.ipv4;
 
 // This machine's IPv4 addresses, as getifaddrs(3) reports them.
 fn isLocalAddress(addr: u32) bool {
@@ -338,7 +274,7 @@ fn serviceBrowseResolve(_: [*c]const c.atf_tc_t) callconv(.c) void {
     var browse: Watch = undefined;
     const t1 = nowMs();
     browse.start(1, "browse", &.{ dns_sd, "-B", service_type });
-    const found = browse.expect(t1 + limit_ms, &Want{ .browsed = name });
+    const found = browse.expect(t1 + limit_ms, &Want{ .browsed = .{ .service_type = service_type, .name = name } });
     const t_browse = nowMs() - t1;
     browse.stop();
     fact("serviceBrowseResolve", "browsed_within_ms", "5000", if (found != null) "yes" else "no", t_browse);
