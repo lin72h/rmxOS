@@ -5,8 +5,9 @@
 const std = @import("std");
 
 pub const Want = union(enum) {
-    // -G v4, addrinfo_reply: "%-3s  %-9X %c  %3d  %-38s %-44s %d"
-    // (op, flags, dnssec, if, hostname, address, ttl).
+    // -G v4v6, addrinfo_reply: "%-3s  %-9X %c  %3d  %-38s %-44s %d"
+    // (op, flags, dnssec, if, hostname, address, ttl); the address is a
+    // dotted quad or eight 4-digit hex groups and "%<ifname>".
     address: []const u8,
     // -R, reg_reply: "Got a reply for service <name>.<type><domain>: Name now registered and active".
     registered: []const u8,
@@ -51,7 +52,7 @@ pub const Want = union(enum) {
     }
 };
 
-// The IPv4 address on an "Add" line for `host`.
+// The IPv4 or IPv6 address on an "Add" line for `host`.
 pub fn addressIn(line: []const u8, host: []const u8) ?[]const u8 {
     var it = std.mem.tokenizeAny(u8, line, " \t\r");
     _ = it.next() orelse return null; // timestamp
@@ -60,7 +61,7 @@ pub fn addressIn(line: []const u8, host: []const u8) ?[]const u8 {
     while (it.next()) |tok| {
         if (std.mem.eql(u8, tok, host)) {
             const addr = it.next() orelse return null;
-            return if (ipv4(addr) != null) addr else null;
+            return if (ipv4(addr) != null or ipv6Token(addr)) addr else null;
         }
     }
     return null;
@@ -77,6 +78,40 @@ pub fn ipv4(text: []const u8) ?u32 {
     }
     if (parts.next() != null) return null;
     return @bitCast(bytes);
+}
+
+// dns-sd's IPv6 form: eight groups of four hex digits, then "%<ifname>".
+pub fn ipv6Token(text: []const u8) bool {
+    const bare = text[0 .. std.mem.indexOfScalar(u8, text, '%') orelse text.len];
+    var groups = std.mem.splitScalar(u8, bare, ':');
+    var n: usize = 0;
+    while (groups.next()) |g| : (n += 1) {
+        if (g.len != 4) return false;
+        for (g) |ch| if (!std.ascii.isHex(ch)) return false;
+    }
+    return n == 8;
+}
+
+// An address without its "%<scope>" suffix.
+pub fn unscoped(text: []const u8) []const u8 {
+    return text[0 .. std.mem.indexOfScalar(u8, text, '%') orelse text.len];
+}
+
+// The inet and inet6 addresses ifconfig(8) prints for one interface,
+// without scope suffixes; at most out.len of them.
+pub fn ifconfigAddresses(text: []const u8, out: [][]const u8) usize {
+    var n: usize = 0;
+    var lines = std.mem.tokenizeAny(u8, text, "\r\n");
+    while (lines.next()) |line| {
+        var it = std.mem.tokenizeAny(u8, line, " \t");
+        const kind = it.next() orelse continue;
+        if (!std.mem.eql(u8, kind, "inet") and !std.mem.eql(u8, kind, "inet6")) continue;
+        const addr = it.next() orelse continue;
+        if (n == out.len) break;
+        out[n] = unscoped(addr);
+        n += 1;
+    }
+    return n;
 }
 
 const sample_host = "rmxos-op351.local.";
@@ -131,4 +166,30 @@ test "an -L line reaches the host on the port" {
     try std.testing.expect(!r.accepts(" 9:05:07.123  rmxtest-42._rmxtest._tcp.local. can be reached at rmxos-op351.local.:80800 (interface 1)"));
     try std.testing.expect(!r.accepts(" 9:05:07.123  rmxtest-42._rmxtest._tcp.local. can be reached at other.local.:8080 (interface 1)"));
     try std.testing.expect(!r.accepts(" 9:05:07.123  rmxtest-42._rmxtest._tcp.local. No Such Record"));
+}
+
+test "an -G v4v6 IPv6 answer gives its address" {
+    const line = " 9:05:07.123  Add  2           1  rmxos-op351.local.                     0000:0000:0000:0000:0000:0000:0000:0001%lo0      120";
+    try std.testing.expectEqualStrings("0000:0000:0000:0000:0000:0000:0000:0001%lo0", addressIn(line, sample_host).?);
+    try std.testing.expect((Want{ .address = sample_host }).accepts(line));
+    try std.testing.expectEqualStrings("0000:0000:0000:0000:0000:0000:0000:0001", unscoped("0000:0000:0000:0000:0000:0000:0000:0001%lo0"));
+    for ([_][]const u8{ "::1", "0000:0000:0000:0000:0000:0000:0001%lo0", "000g:0000:0000:0000:0000:0000:0000:0001", "fe80::1%lo0" }) |text|
+        try std.testing.expect(!ipv6Token(text));
+}
+
+test "ifconfig lo0 gives its addresses without scope" {
+    const text = "lo0: flags=1008049<UP,LOOPBACK,RUNNING,MULTICAST,LOWER_UP> metric 0 mtu 16384\n" ++
+        "\toptions=680003<RXCSUM,TXCSUM,LINKSTATE,RXCSUM_IPV6,TXCSUM_IPV6>\n" ++
+        "\tinet 127.0.0.1 netmask 0xff000000\n" ++
+        "\tinet6 ::1 prefixlen 128\n" ++
+        "\tinet6 fe80::1%lo0 prefixlen 64 scopeid 0x2\n" ++
+        "\tgroups: lo\n" ++
+        "\tnd6 options=21<PERFORMNUD,AUTO_LINKLOCAL>\n";
+    var out: [8][]const u8 = undefined;
+    const n = ifconfigAddresses(text, &out);
+    try std.testing.expectEqual(@as(usize, 3), n);
+    try std.testing.expectEqualStrings("127.0.0.1", out[0]);
+    try std.testing.expectEqualStrings("::1", out[1]);
+    try std.testing.expectEqualStrings("fe80::1", out[2]);
+    try std.testing.expectEqual(@as(usize, 0), ifconfigAddresses("lo0: flags=8008<LOOPBACK,MULTICAST>\n", &out));
 }
