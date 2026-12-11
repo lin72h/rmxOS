@@ -440,6 +440,9 @@ fn listenerEvent(ctx: ?*anyopaque, _: O, o: O) callconv(.c) void {
 // An anonymous listener, resumed, and a client made from its endpoint.
 const Pair = struct { listener: O, client: O };
 fn pair(s: *Server, client_events: *Events, tag: [*:0]const u8) Pair {
+    return pairWithHandler(s, &recordInto, client_events, tag);
+}
+fn pairWithHandler(s: *Server, handler: Fn, ctx: ?*anyopaque, tag: [*:0]const u8) Pair {
     const l = xpc_connection_create(null, dispatch_queue_create(tag, null));
     need(l != null, "listener");
     setHandler(l, &listenerEvent, s, newEnd("listener"));
@@ -449,7 +452,7 @@ fn pair(s: *Server, client_events: *Events, tag: [*:0]const u8) Pair {
     const conn = xpc_connection_create_from_endpoint(e);
     need(conn != null, "connection from the endpoint");
     xpc_release(e);
-    setHandler(conn, &recordInto, client_events, newEnd("client"));
+    setHandler(conn, handler, ctx, newEnd("client"));
     xpc_connection_resume(conn);
     return .{ .listener = l, .client = conn };
 }
@@ -1083,6 +1086,59 @@ fn replyAfterCancel(_: [*c]const c.atf_tc_t) callconv(.c) void {
     conclude(case);
 }
 
+const ClaimedReply = struct {
+    entered: c.sem_t = undefined,
+    release: c.sem_t = undefined,
+    code: u64 = NONE,
+    returned: u64 = 0,
+    invalid_after_reply: u64 = 0,
+};
+var claimed_reply: ClaimedReply = .{};
+var claimed_server: Server = undefined;
+var claimed_events: Events = undefined;
+
+fn holdClaimedReply(ctx: ?*anyopaque, _: O, obj: O) callconv(.c) void {
+    const reply: *ClaimedReply = @ptrCast(@alignCast(ctx.?));
+    reply.code = eventCode(obj);
+    _ = c.sem_post(&reply.entered);
+    if (waitMs(&reply.release, 5000)) @atomicStore(u64, &reply.returned, 1, .seq_cst);
+}
+
+fn claimedCancelEvent(_: ?*anyopaque, _: O, obj: O) callconv(.c) void {
+    const code = eventCode(obj);
+    if (code == INVALID) claimed_reply.invalid_after_reply = load(&claimed_reply.returned);
+    claimed_events.record(code);
+}
+
+fn claimedReplyBeforeCancel(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    const case = "claimedReplyBeforeCancel";
+    library(case);
+    claimed_server.init();
+    claimed_events.init();
+    need(c.sem_init(&claimed_reply.entered, 0, 0) == 0, "reply entered semaphore");
+    need(c.sem_init(&claimed_reply.release, 0, 0) == 0, "reply release semaphore");
+
+    const p = pairWithHandler(&claimed_server, &claimedCancelEvent, null, "op939.cancel.listener");
+    const m = message(40);
+    const callback = block(&holdClaimedReply, &claimed_reply, null, null);
+    xpc_connection_send_message_with_reply(p.client, m, null, callback);
+    _Block_release(callback);
+    xpc_release(m);
+    need(waitMs(&claimed_reply.entered, 3000), "claimed default reply entered");
+
+    xpc_connection_cancel(p.client);
+    const early = claimed_events.waitFor(1, 250);
+    _ = c.sem_post(&claimed_reply.release);
+    const delivered = early or claimed_events.waitFor(1, 3000);
+    fact(case, "reply", 41, claimed_reply.code);
+    fact(case, "event_while_reply_held", 0, @intFromBool(early));
+    fact(case, "event", INVALID, if (delivered) claimed_events.first() else NONE);
+    fact(case, "invalid_after_reply", 1, if (delivered) claimed_reply.invalid_after_reply else 0);
+    retire(p);
+    finalEvents(case);
+    conclude(case);
+}
+
 // launchd keeps the declared service port across job exit. Use one serial
 // target for both callbacks so the order observed is the application order.
 const service_program = "/usr/tests/lib/libxpc/reply_right_test";
@@ -1303,12 +1359,12 @@ fn declaredHead(t: [*c]c.atf_tc_t) callconv(.c) void {
     head(t);
     _ = c.atf_tc_set_md_var(t, "require.user", "%s", "root");
 }
-var cases: [9]c.atf_tc_t = undefined;
+var cases: [10]c.atf_tc_t = undefined;
 fn add(tp: [*c]c.atf_tp_t) callconv(.c) c.atf_error_t {
-    const ids = [_][*:0]const u8{ "unrepliedRequestInterrupted_released", "unrepliedRequestInterrupted_exit", "unexpectedDescriptorReleased", "replyPortsReleased", "replyAfterCancel", "declaredServiceExit", "replyThenExit", "replyQueueIsCurrent", "defaultReplyDoesNotHoldTheConnection" };
-    const bodies = [_]*const fn ([*c]const c.atf_tc_t) callconv(.c) void{ &unrepliedReleased, &unrepliedExit, &unexpectedDescriptorReleased, &replyPortsReleased, &replyAfterCancel, &declaredServiceExit, &replyThenExit, &replyQueueIsCurrent, &defaultReplyDoesNotHoldTheConnection };
+    const ids = [_][*:0]const u8{ "unrepliedRequestInterrupted_released", "unrepliedRequestInterrupted_exit", "unexpectedDescriptorReleased", "replyPortsReleased", "replyAfterCancel", "claimedReplyBeforeCancel", "declaredServiceExit", "replyThenExit", "replyQueueIsCurrent", "defaultReplyDoesNotHoldTheConnection" };
+    const bodies = [_]*const fn ([*c]const c.atf_tc_t) callconv(.c) void{ &unrepliedReleased, &unrepliedExit, &unexpectedDescriptorReleased, &replyPortsReleased, &replyAfterCancel, &claimedReplyBeforeCancel, &declaredServiceExit, &replyThenExit, &replyQueueIsCurrent, &defaultReplyDoesNotHoldTheConnection };
     for (&cases, ids, bodies, 0..) |*tc, id, body, i| {
-        const metadata = if (i < 5) &head else &declaredHead;
+        const metadata = if (i < 6) &head else &declaredHead;
         var err = c.atf_tc_init(tc, id, metadata, body, null, c.atf_tp_get_config(tp));
         if (c.atf_is_error(err)) return err;
         err = c.atf_tp_add_tc(tp, tc);

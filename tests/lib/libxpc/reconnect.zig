@@ -12,6 +12,7 @@ const c = @cImport({
     @cInclude("poll.h");
     @cInclude("sys/wait.h");
     @cInclude("signal.h");
+    @cInclude("dlfcn.h");
 });
 const O = ?*anyopaque;
 extern fn xpc_connection_create_mach_service([*:0]const u8, O, u64) O;
@@ -39,9 +40,11 @@ extern fn op500_pipe_send(O, u32, u32, u64) c_int;
 extern fn op507_barrier(O, O, *const fn (O) callconv(.c) void) void;
 extern fn op922_peer_port(O) u32;
 extern fn op507_remote_pid(O) c_int;
+extern fn op502_interrupted(O) u32;
 extern var bootstrap_port: u32;
 extern fn bootstrap_check_in(u32, [*:0]const u8, *u32) c_int;
 extern fn bootstrap_look_up(u32, [*:0]const u8, *u32) c_int;
+extern fn bootstrap_register(u32, [*:0]const u8, u32) c_int;
 const Hooks = extern struct {
     before_handler: ?*const fn (O) callconv(.c) void = null,
     after_receive: ?*const fn (O, c_int) callconv(.c) void = null,
@@ -400,4 +403,175 @@ pub fn processWatcher() void {
     _ = c.mach_port_mod_refs(c.mach_task_self(), back, c.MACH_PORT_RIGHT_RECEIVE, -1);
     for ([_]Child{ a, b }) |child| _ = c.close(child.commands);
     report("process_watcher", &.{ 1, 1, 1, 0, 0, 1, 1, 1, 0, 2, 1, 1 }, &.{ saw_a, saw_b, watched_b, a_events, a_pending, b_events, total_pending, error_pending, bad, get(&valid_replies), get(&old_releases), get(&local_releases) });
+}
+
+// These cases use the real bootstrap lookup and a default target and reply
+// queue. The consumer fixture supplies the server wire and reads the
+// connection's original queue, watch and transition fields.
+var held_entered: c.sem_t = undefined;
+var held_release: c.sem_t = undefined;
+var held_value: u64 = 0;
+var held_returned: u64 = 0;
+var events_while_held: u64 = 0;
+
+fn heldReply(_: O, obj: O) callconv(.c) void {
+    held_value = xpc_dictionary_get_uint64(obj, "value");
+    _ = c.sem_post(&held_entered);
+    if (wait(&held_release, 8000)) @atomicStore(u64, &held_returned, 1, .seq_cst);
+    _ = c.sem_post(&done);
+}
+
+fn nativeEvent(_: O, obj: O) callconv(.c) void {
+    if (obj == @as(O, @ptrCast(&_xpc_error_connection_interrupted))) {
+        if (get(&held_returned) == 0) add(&events_while_held);
+        add(&interruptions);
+        _ = c.sem_post(&events);
+    }
+}
+
+fn nativeSetup(case: [*:0]const u8, name: [*:0]const u8) void {
+    var info: c.Dl_info = undefined;
+    need(c.dladdr(@ptrCast(&xpc_connection_create_mach_service), &info) != 0 and info.dli_fname != null, "selected libxpc");
+    _ = c.printf("xpc_b0 case=%s library=%s pid=%d\n", case, info.dli_fname, c.getpid());
+    for ([_]*c.sem_t{ &events, &done, &finalized, &reply_done, &acknowledged, &held_entered, &held_release }) |s| {
+        need(c.sem_init(s, 0, 0) == 0, "semaphore");
+    }
+    conn = xpc_connection_create_mach_service(name, null, 0);
+    need(conn != null, "native client");
+    op500_event_handler(conn, null, &nativeEvent);
+    xpc_connection_set_finalizer_f(conn, &final);
+    xpc_connection_resume(conn);
+}
+
+fn nativeRequest(child: Child, callback: *const fn (O, O) callconv(.c) void) void {
+    const obj = xpc_dictionary_create(null, null, 0);
+    need(obj != null, "native request");
+    xpc_dictionary_set_uint64(obj, "value", 42);
+    op500_reply(conn, obj, null, null, callback);
+    xpc_release(obj);
+    fence(op500_send_queue(conn));
+    command(child, 'r');
+}
+
+fn liveSend(port_name: u32) bool {
+    var kind: c.mach_port_type_t = 0;
+    return c.mach_port_type(c.mach_task_self(), port_name, &kind) == 0 and
+        kind & c.MACH_PORT_TYPE_SEND != 0;
+}
+
+fn nativePeer(child: Child) u32 {
+    fence(op500_recv_queue(conn));
+    const peer = op922_peer_port(conn);
+    need(peer != child.service and liveSend(peer) and op507_remote_pid(conn) == child.pid, "live peer watch distinct from service");
+    return peer;
+}
+
+fn waitForTransition() void {
+    for (0..200) |_| {
+        if (op502_interrupted(conn) != 0) break;
+        _ = c.usleep(10_000);
+    }
+    need(op502_interrupted(conn) != 0, "service or peer watch marked the connection interrupted");
+    fence(op500_recv_queue(conn));
+}
+
+fn awaitEvents(want: u64, max_ms: u64) bool {
+    while (get(&interruptions) < want) {
+        if (!wait(&events, max_ms)) return get(&interruptions) >= want;
+    }
+    return true;
+}
+
+fn nativeName(buffer: *[96:0]u8, suffix: [*:0]const u8) void {
+    _ = c.snprintf(buffer, buffer.len, "org.rmxos.op939.%s.%d", suffix, c.getpid());
+}
+
+pub fn claimedReplyBeforeServiceInterrupt() void {
+    const case = "claimedReplyBeforeServiceInterrupt";
+    var name: [96:0]u8 = undefined;
+    nativeName(&name, "service");
+    const a = childServer(&name, &name);
+    nativeSetup(case, &name);
+    nativeRequest(a, &heldReply);
+    need(wait(&held_entered, 3000), "A successful reply handler entered");
+    const peer = nativePeer(a);
+    command(a, 'd');
+    waitForTransition();
+    const service_only = !liveSend(a.service) and liveSend(peer);
+    const early = get(&interruptions);
+    _ = c.sem_post(&held_release);
+    need(wait(&done, 3000), "A reply handler returned");
+    const delivered = awaitEvents(1, 2000);
+    finish();
+    command(a, 'x');
+    reap(a);
+    _ = c.close(a.commands);
+    _ = c.mach_port_deallocate(c.mach_task_self(), a.service);
+    report(case, &.{ 42, 1, 0, 1, 0 }, &.{ held_value, @intFromBool(service_only), early, @intFromBool(delivered), get(&events_while_held) });
+}
+
+fn registerNative(name: [*:0]const u8, service: u32) void {
+    // The launchd dead-name handler removes generation A's registration.
+    for (0..200) |_| {
+        const rc = bootstrap_register(bootstrap_port, name, service);
+        if (rc == 0) return;
+        _ = c.usleep(10_000);
+    }
+    need(false, "register current generation's service");
+}
+
+pub fn reconnectSeparatesDefaultReplyGroups() void {
+    const case = "reconnectSeparatesDefaultReplyGroups";
+    var a_name: [96:0]u8 = undefined;
+    var b_name: [96:0]u8 = undefined;
+    var back_name: [96:0]u8 = undefined;
+    var service: [96:0]u8 = undefined;
+    nativeName(&a_name, "a");
+    nativeName(&b_name, "b");
+    nativeName(&back_name, "back");
+    nativeName(&service, "reconnect");
+    var back: u32 = 0;
+    need(bootstrap_check_in(bootstrap_port, &back_name, &back) == 0, "service return channel");
+    const a = childServer(&a_name, &back_name);
+    const b = childServer(&b_name, &back_name);
+    registerNative(&service, a.service);
+    nativeSetup(case, &service);
+    nativeRequest(a, &heldReply);
+    need(wait(&held_entered, 3000), "A successful reply handler entered");
+    const a_peer = nativePeer(a);
+    need(c.mach_port_mod_refs(c.mach_task_self(), a_peer, c.MACH_PORT_RIGHT_SEND, 1) == 0, "retain A watch name across reconnect");
+    command(a, 'd');
+    waitForTransition();
+    const a_service_only = !liveSend(a.service) and liveSend(a_peer);
+    const a_events = get(&interruptions);
+
+    // The internal transition, rather than A's application event, admits B.
+    registerNative(&service, b.service);
+    nativeRequest(b, &reply);
+    need(wait(&reply_done, 3000), "B default reply completed");
+    const b_peer = nativePeer(b);
+    need(b_peer != a_peer and op502_interrupted(conn) == 0, "B active with a new peer watch");
+    command(b, 'b');
+    var m = std.mem.zeroes(Transfer);
+    need(c.mach_msg(&m.header, c.MACH_RCV_MSG | c.MACH_RCV_TIMEOUT, 0, @sizeOf(Transfer), back, 2000, 0) == 0 and
+        m.count == 1 and m.descriptor.disposition == c.MACH_MSG_TYPE_PORT_RECEIVE and m.descriptor.name == b.service, "B returned live service port");
+    reap(b);
+    waitForTransition();
+    const b_peer_only = !liveSend(b_peer) and liveSend(b.service);
+    const b_while_held = awaitEvents(a_events + 1, 350);
+    const a_still_held = get(&held_returned) == 0;
+    _ = c.sem_post(&held_release);
+    need(wait(&done, 3000), "A reply handler returned");
+    const both = awaitEvents(2, 2000);
+
+    finish();
+    command(a, 'x');
+    reap(a);
+    for ([_]Child{ a, b }) |child| _ = c.close(child.commands);
+    _ = c.mach_port_deallocate(c.mach_task_self(), a_peer);
+    _ = c.mach_port_deallocate(c.mach_task_self(), a.service);
+    _ = c.mach_port_destroy(c.mach_task_self(), b.service);
+    _ = c.mach_port_mod_refs(c.mach_task_self(), back, c.MACH_PORT_RIGHT_RECEIVE, -1);
+    _ = c.printf("xpc_b0 case=%s a_events_before_reconnect=%llu b_event_while_a_held=%llu\n", case, a_events, @as(u64, @intFromBool(b_while_held)));
+    report(case, &.{ 42, 1, 1, 1, 1, 1, 1, 2 }, &.{ held_value, @intFromBool(a_service_only), get(&valid_replies), @intFromBool(b_peer_only), @intFromBool(b_while_held), @intFromBool(a_still_held), @intFromBool(both), get(&interruptions) });
 }
