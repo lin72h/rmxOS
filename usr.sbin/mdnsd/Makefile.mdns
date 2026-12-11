@@ -11,4 +11,6 @@ CFLAGS+=	-fwrapv -DPOSIX_BUILD -DHAVE_IPV6 -DMDNS_DEBUGMSGS=0 \
 		-DMDNS_NO_STRICT=1 \
 		-DPID_FILE=\"/var/run/mdnsd.pid\" \
 		-DMDNS_UDS_SERVERPATH=\"${MDNS_UDS_SERVERPATH}\"
-NO_WERROR=
+# Apple's code builds with -W -Wall upstream (WARNS 2); its warnings are not errors here.
+WARNS?=	2
+MK_WERROR=	no
