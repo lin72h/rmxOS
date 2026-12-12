@@ -1,0 +1,59 @@
+{
+  "cpu": {
+    "model": "Mock x86-64-v3 CPU",
+    "architecture": "x86_64",
+    "x86_64_v3": true
+  },
+  "memoryBytes": 17179869184,
+  "disks": [
+    {
+      "device": "/dev/ada0",
+      "model": "Mock SSD",
+      "serial": "MOCK-SSD-001",
+      "sizeBytes": 274877906944
+    },
+    {
+      "device": "/dev/da0",
+      "model": "Mock Installer USB",
+      "serial": "MOCK-USB-001",
+      "sizeBytes": 34359738368
+    }
+  ],
+  "interfaces": [
+    {
+      "id": "em0",
+      "name": "Ethernet",
+      "mac": "02:00:00:00:00:01"
+    },
+    {
+      "id": "em1",
+      "name": "Ethernet 2",
+      "mac": "02:00:00:00:00:02"
+    }
+  ],
+  "lookups": {
+    "geom": "0 DISK ada0 274877906944 512\n0 DISK da0 34359738368 512\n1 PART da0p1 272629760 512\n1 PART da0p2 34078720000 512\n2 LABEL gpt/Install-rmxOS 34078720000 512\n",
+    "tables": "=> 40 67108784 da0 GPT (32G)\n",
+    "pools": "  pool: Install-rmxOS\n    /dev/gpt/Install-rmxOS ONLINE\n",
+    "mounts": "Install-rmxOS/ROOT/default / zfs ro 0 0\n",
+    "swaps": ""
+  },
+  "bootDevice": "/dev/da0",
+  "timeline": "ok",
+  "catalog": {
+    "format": "rmxos-catalog-v2",
+    "lineage": "main",
+    "updates": [],
+    "full": {
+      "build": "Tag-4dbcd5e",
+      "commit": "4dbcd5ed45964a20f88af19039500ddf7c68fb11",
+      "label": "Tag-4dbcd5e",
+      "sha256": "84968d0a21df62e7c46943877de7bde690852664bd717e4208f8b39e5342e699",
+      "size": 1417320768,
+      "snapshot": "Tag-4dbcd5e",
+      "stream": "Tag-4dbcd5e.full.zfs",
+      "target_guid": "17252328299317702936"
+    }
+  },
+  "importablePools": null
+}

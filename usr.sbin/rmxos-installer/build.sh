@@ -8,21 +8,21 @@ case "$out" in
 esac
 cd "$(dirname "$0")"
 zig=${ZIG:-zig}
-disk=../rmxos-install/disk.zig
+plan=../rmxos-install/plan.zig
 case "$mode" in
 freebsd)
     exec "$zig" build-exe -O ReleaseSafe -lc --cache-dir "$out/zig-local" --global-cache-dir "$out/zig-global" \
-        --dep disk_rules -target x86_64-freebsd -Mroot=main.zig -target x86_64-freebsd "-Mdisk_rules=$disk" \
+        --dep plan -target x86_64-freebsd -Mroot=main.zig -target x86_64-freebsd "-Mplan=$plan" \
         "-femit-bin=$out/rmxos-installer-freebsd-amd64"
     ;;
 macos)
     exec "$zig" build-exe -O ReleaseSafe -lc --cache-dir "$out/zig-local" --global-cache-dir "$out/zig-global" \
-        --dep disk_rules -target aarch64-macos -Mroot=main.zig -target aarch64-macos "-Mdisk_rules=$disk" \
+        --dep plan -target aarch64-macos -Mroot=main.zig -target aarch64-macos "-Mplan=$plan" \
         "-femit-bin=$out/rmxos-installer-macos-arm64"
     ;;
 test)
     exec "$zig" test -O ReleaseSafe -lc --cache-dir "$out/zig-local" --global-cache-dir "$out/zig-global" \
-        --dep disk_rules -Mroot=main.zig "-Mdisk_rules=$disk"
+        --dep plan -Mroot=main.zig "-Mplan=$plan"
     ;;
 *) printf '%s\n' 'Expected freebsd, macos or test.' >&2; exit 2 ;;
 esac

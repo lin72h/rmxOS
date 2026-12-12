@@ -14,6 +14,15 @@ const mode = "dry-run";
 const base_commit = "037de5d0d52c";
 const versions = .{ .contract = wire.version, .installerBuild = "rmxos-installer-" ++ wire.version, .baseImageCommit = base_commit };
 const boot_environment = "Pool/System/Tag-" ++ base_commit[0..7];
+const planner = machine.plan;
+
+// The 0.6.0 golden answer above holds for a fixture without a catalog; with
+// the medium's catalog the release identity comes from its full commit.
+const Versions = struct { contract: []const u8, installerBuild: []const u8, baseImageCommit: []const u8 };
+fn versionsOf(snapshot: machine.Snapshot) Versions {
+    const commit = if (snapshot.planning) |p| p.release.commit.?[0..12] else base_commit;
+    return .{ .contract = versions.contract, .installerBuild = versions.installerBuild, .baseImageCommit = commit };
+}
 const Digest = [32]u8;
 
 const Pairing = struct {
@@ -116,6 +125,10 @@ pub const Service = struct {
     attempt: usize = 0,
     first_write: bool = false,
     report: ?Value = null,
+    // The planned boot environment and release commit for the Done report,
+    // set when an install starts from a plan.
+    release_be: ?[]u8 = null,
+    release_commit: ?[]u8 = null,
 
     pub fn init(a: Allocator, io: Io, provider: machine.Provider, lists: machine.Lists, engine: timeline.Engine) !Service {
         var service: Service = .{
@@ -272,9 +285,9 @@ pub const Service = struct {
                 .done => {
                     service.report = try reportValue(service.a, .{
                         .outcome = "success",
-                        .bootEnvironment = boot_environment,
+                        .bootEnvironment = service.release_be orelse boot_environment,
                         .installerBuild = versions.installerBuild,
-                        .baseImageCommit = versions.baseImageCommit,
+                        .baseImageCommit = service.release_commit orelse versions.baseImageCommit,
                     });
                     service.running = false;
                     try service.emit(.{ ._tag = "Done", .report = service.report.? });
@@ -343,6 +356,21 @@ pub const Service = struct {
             .{ .name = "Pool/Data/local", .mountpoint = "/usr/local" },
         },
     };
+
+    // The planner's refusal as the service answers it: the boot medium as
+    // TargetIsBootMedium, every other refusal as InvalidRequest (400).
+    fn planned(a: Allocator, snapshot: machine.Snapshot, device: []const u8) !union(enum) { plan: planner.Plan, reply: Reply } {
+        switch (try snapshot.planFor(a, device)) {
+            .plan => |p| return .{ .plan = p },
+            .refusal => |r| {
+                if (r.reason == .boot_medium) {
+                    const index = snapshot.hardware.findDisk(device).?;
+                    return .{ .reply = try Reply.make(a, .unprocessable_entity, .{ ._tag = "TargetIsBootMedium", .disk = snapshot.hardware.disks[index].identity() }) };
+                }
+                return .{ .reply = try Reply.invalid(a, r.message) };
+            },
+        }
+    }
 
     fn diskMismatch(a: Allocator, expected: wire.Identity, received: wire.Identity) !Reply {
         return Reply.make(a, .conflict, .{ ._tag = "DiskIdentityMismatch", .expected = expected, .received = received });
@@ -417,7 +445,7 @@ pub const Service = struct {
                     try service.clients.putNoClobber(service.a, token, {});
                     break :blk &new_token;
                 };
-                return Reply.ok(a, .{ .mode = mode, .clientToken = text, .state = service.state(token), .hardware = snapshot.hardware, .versions = versions });
+                return Reply.ok(a, .{ .mode = mode, .clientToken = text, .state = service.state(token), .hardware = snapshot.hardware, .versions = versionsOf(snapshot) });
             },
             .disks => {
                 const snapshot = try service.provider.read(a, service.io);
@@ -436,6 +464,10 @@ pub const Service = struct {
                 const snapshot = try service.provider.read(a, service.io);
                 const selected = try wire.identity(input);
                 if (try checkDisk(a, snapshot, selected)) |failure| return failure;
+                if (snapshot.planning != null) switch (try planned(a, snapshot, selected.device)) {
+                    .reply => |failure| return failure,
+                    .plan => {},
+                };
                 try service.disk.replace(selected);
                 return Reply.ok(a, .{ .disk = selected, .state = service.state(token) });
             },
@@ -479,6 +511,24 @@ pub const Service = struct {
             },
             .review => {
                 if (!service.allowed(.review, true)) return service.outOfOrder(a, .review);
+                const snapshot = try service.provider.read(a, service.io);
+                if (snapshot.planning != null) {
+                    const device = service.disk.public.?.object.get("device").?.string;
+                    switch (try planned(a, snapshot, device)) {
+                        .reply => |failure| return failure,
+                        .plan => |p| {
+                            const r = planner.review(a, p) catch return Reply.invalid(a, "The release name does not fit a boot environment");
+                            return Reply.ok(a, .{ .plan = .{
+                                .disk = service.disk.public.?,
+                                .system = service.system.public.?,
+                                .network = service.network.public.?,
+                                .account = service.account.public.?,
+                                .layout = r.layout,
+                                .destructiveActions = r.destructiveActions,
+                            }, .state = service.state(token) });
+                        },
+                    }
+                }
                 return Reply.ok(a, .{ .plan = try service.plan(a), .state = service.state(token) });
             },
             .install => {
@@ -494,6 +544,18 @@ pub const Service = struct {
                     !snapshot.hardware.hasInterface(service.network.public.?.object.get("interfaceId").?.string) or
                     service.lists.reserved.contains(service.account.public.?.object.get("shortName").?.string))
                     return Reply.invalid(a, "Installation plan no longer matches the machine");
+                if (snapshot.planning != null) switch (try planned(a, snapshot, selected.device)) {
+                    .reply => |failure| return failure,
+                    .plan => |p| {
+                        const be = try service.a.dupe(u8, p.boot_environment);
+                        errdefer service.a.free(be);
+                        const commit = try service.a.dupe(u8, p.release.commit.?[0..12]);
+                        if (service.release_be) |old| service.a.free(old);
+                        if (service.release_commit) |old| service.a.free(old);
+                        service.release_be = be;
+                        service.release_commit = commit;
+                    },
+                };
                 try service.engine.start(.{
                     .disk = selected,
                     .system = service.system.public.?,

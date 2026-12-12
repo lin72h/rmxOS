@@ -1,5 +1,6 @@
 const std = @import("std");
-const disk_rules = @import("disk_rules");
+pub const plan = @import("plan");
+const disk_rules = plan.disk;
 const wire = @import("wire.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -44,11 +45,36 @@ pub const Hardware = struct {
 
 pub const Outcome = enum { ok, @"fail-preparing", @"fail-midway" };
 
+// The planner's inputs beyond the hardware, when the medium's catalog is
+// known: the service then answers Review from rmxos-install/plan.zig.
+pub const Planning = struct {
+    release: plan.Release,
+    lookups: disk_rules.DiskLookups,
+    importable: ?[]const []const u8,
+};
+
 pub const Snapshot = struct {
     hardware: Hardware,
     checks: []const disk_rules.DiskCheck,
     timeline: Outcome,
+    planning: ?Planning = null,
+
+    // The plan for `device`, from this snapshot.
+    pub fn planFor(snapshot: Snapshot, a: Allocator, device: []const u8) !plan_mod.Outcome {
+        const p = snapshot.planning.?;
+        const disks = try a.alloc(plan_mod.Disk, snapshot.hardware.disks.len);
+        for (snapshot.hardware.disks, disks) |d, *out| out.* = .{ .device = d.device, .size_bytes = d.sizeBytes, .boot_medium = d.bootMedium };
+        return plan_mod.make(a, .{
+            .memory_bytes = snapshot.hardware.memoryBytes,
+            .disks = disks,
+            .lookups = p.lookups,
+            .importable = p.importable,
+            .target = device,
+            .release = p.release,
+        });
+    }
 };
+const plan_mod = plan;
 
 pub const Provider = struct {
     context: *const anyopaque,
@@ -70,6 +96,10 @@ pub const Fixture = struct {
         lookups: disk_rules.DiskLookups,
         bootDevice: []const u8,
         timeline: Outcome,
+        // The medium's catalog.json; with it the service plans (op-964).
+        catalog: ?std.json.Value = null,
+        // Every importable pool's name on every disk; null when unread.
+        importablePools: ?[]const []const u8 = null,
     };
 
     pub fn provider(fixture: *const Fixture) Provider {
@@ -98,10 +128,18 @@ pub const Fixture = struct {
             };
         }
         if (!found_boot) return error.InvalidFixture;
+        const planning: ?Planning = if (file.catalog) |catalog| blk: {
+            const catalog_bytes = try std.json.Stringify.valueAlloc(a, catalog, .{});
+            const release = plan.releaseFromCatalog(a, catalog_bytes) catch return error.InvalidFixture;
+            // The service shows the release by its commit (versions.baseImageCommit).
+            if (release.commit == null) return error.InvalidFixture;
+            break :blk .{ .release = release, .lookups = file.lookups, .importable = file.importablePools };
+        } else null;
         return .{
             .hardware = .{ .cpu = file.cpu, .memoryBytes = file.memoryBytes, .disks = disks, .interfaces = file.interfaces },
             .checks = checks,
             .timeline = file.timeline,
+            .planning = planning,
         };
     }
 };
