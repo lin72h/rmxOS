@@ -37,15 +37,11 @@ pub const Options = struct {
     owner_now: bool = false,
 };
 
-const esp_size = "260m";
-const swap_suffix = "-swap";
-// Data as the image builder makes it (sealed_compose.ex receive_and_clone).
-pub const data_sets = [_]struct { name: []const u8, mountpoint: []const u8, insensitive: bool = false }{
-    .{ .name = "private", .mountpoint = "/private" },
-    .{ .name = "Users", .mountpoint = "/Users", .insensitive = true },
-    .{ .name = "Library", .mountpoint = "/Library" },
-    .{ .name = "local", .mountpoint = "/usr/local" },
-};
+// The disk's layout, pool and Data come from the one installer plan, which
+// rmxos-installer's Review also shows.
+pub const plan = @import("plan.zig");
+const swap_suffix = plan.swap_suffix;
+pub const data_sets = plan.data_sets;
 const consoles = [_][]const u8{ "comconsole", "efi", "vidconsole", "nullconsole", "spinconsole" };
 
 const value_options = [_][]const u8{ "--disk", "--catalog", "--hostname", "--user", "--key", "--console", "--pool", "--altroot", "--zone", "--swap", "--profile", "--profile-file", "--owner" };
@@ -184,6 +180,7 @@ pub const macDoRule = owner.macDoRule;
 const Run = struct {
     ctx: Ctx,
     o: Options,
+    plan: plan.Plan,
     disk: []const u8,
     tables: []const []const u8,
     made: std.ArrayList([]const u8) = .empty,
@@ -226,7 +223,7 @@ fn refuse(ctx: Ctx, comptime f: []const u8, args: anytype) u8 {
 }
 
 fn install(ctx: Ctx, requested: Options) !u8 {
-    var o = requested;
+    const o = requested;
     // Refusals before any write.
     const firmware = try firmwarePreflight(ctx, o.profile, FirmwareExec{ .ctx = ctx });
     if (firmware == .refusal) return refuse(ctx, "{s}", .{firmware.refusal});
@@ -235,12 +232,29 @@ fn install(ctx: Ctx, requested: Options) !u8 {
     const loaded = catalog.load(ctx, o.catalog, false) catch |err| return refuse(ctx, "catalog {s}: {s}; nothing written", .{ o.catalog, @errorName(err) });
     const full = loaded.catalog.full orelse return refuse(ctx, "catalog {s} has no full stream; nothing written", .{o.catalog});
     const disk = diskName(o.disk);
-    const checked = try diskRefusal(ctx, o, disk);
+    const lookups = readLookups(ctx);
+    const checked = try diskRefusal(ctx, o, disk, lookups);
     if (checked.refusal) |why| return refuse(ctx, "{s}: {s}; nothing written", .{ disk, why });
-    const pools = sys.capture(ctx, &.{ "/sbin/zpool", "list", "-H", "-o", "name" }) catch
-        return refuse(ctx, "cannot read imported pool names; nothing written", .{});
-    var names = std.mem.tokenizeAny(u8, pools, " \t\r\n");
-    while (names.next()) |n| if (eq(n, o.pool)) return refuse(ctx, "a pool named {s} is already imported; nothing written", .{o.pool});
+    // The plan: an explicit pool and swap as requested; the pool name is
+    // refused when an imported pool has it (zpool status -P). Importable
+    // pools are not read yet (zpool import, a later op), so none are passed.
+    const dev = try ctx.fmt("/dev/{s}", .{disk});
+    const swap_request: plan.SwapRequest = if (o.swap) |swap| (if (eq(swap, "auto")) .auto else .{ .size = swap }) else .none;
+    const memory = if (swap_request == .auto) try std.fmt.parseInt(u64, sys.trim(try sys.capture(ctx, &.{ "/sbin/sysctl", "-n", "hw.physmem" })), 10) else 0;
+    const planned = switch (try plan.make(ctx.a, .{
+        .memory_bytes = memory,
+        .disks = &.{.{ .device = dev, .size_bytes = try mediaSize(ctx, dev) }},
+        .lookups = lookups,
+        .importable = &.{},
+        .target = dev,
+        .release = .{ .snapshot = full.snapshot, .commit = full.commit, .guid = full.target_guid, .stream_size = full.size },
+        .pool = .{ .name = o.pool },
+        .swap = swap_request,
+        .erase = o.erase,
+    })) {
+        .plan => |p| p,
+        .refusal => |why| return refuse(ctx, "{s}: {s}; nothing written", .{ disk, why.message }),
+    };
     if (ctx.fixture and !std.mem.startsWith(u8, o.pool, "rmxsu")) return refuse(ctx, "{s}: a host run acts only on rmxsu pools; nothing written", .{o.pool});
     if (ctx.fixture and !std.mem.startsWith(u8, o.altroot, try ctx.fmt("{s}/", .{ctx.root}))) return refuse(ctx, "{s}: a host run's alternate root lies below {s}; nothing written", .{ o.altroot, ctx.root });
     if (!emptyOrAbsent(try ctx.z(o.altroot))) return refuse(ctx, "{s} is not an empty directory; nothing written", .{o.altroot});
@@ -249,16 +263,8 @@ fn install(ctx: Ctx, requested: Options) !u8 {
     if (try engine.verifiedStreamHeader(ctx, full.update(), stream, "0") == null)
         return refuse(ctx, "full stream verification failed; nothing written", .{});
 
-    if (o.swap) |swap| {
-        if (eq(swap, "auto")) {
-            const memory = try sys.capture(ctx, &.{ "/sbin/sysctl", "-n", "hw.physmem" });
-            const size = autoSwapMib(try std.fmt.parseInt(u64, sys.trim(memory), 10), try mediaSize(ctx, try ctx.fmt("/dev/{s}", .{disk})));
-            if (size == 0) return refuse(ctx, "disk too small for automatic swap; nothing written", .{});
-            o.swap = try ctx.fmt("{d}m", .{size});
-        }
-    }
-    var r = Run{ .ctx = ctx, .o = o, .disk = disk, .tables = checked.tables, .firmware_check = firmware };
-    const clone = try ctx.fmt("{s}/System/{s}", .{ o.pool, full.snapshot });
+    var r = Run{ .ctx = ctx, .o = o, .plan = planned, .disk = disk, .tables = planned.tables, .firmware_check = firmware };
+    const clone = planned.boot_environment;
     steps(&r, key, loaded.source, loaded.catalog.lineage, full, clone) catch |err| {
         const cause = sys.failure;
         settle(&r);
@@ -303,7 +309,18 @@ pub const diskUse = disk_rules.diskUse;
 const partitionTables = disk_rules.partitionTables;
 const hasProvider = disk_rules.hasProvider;
 
-fn diskRefusal(ctx: Ctx, o: Options, disk: []const u8) !DiskCheck {
+// The lookups diskUse and the plan read; a failed command is null.
+fn readLookups(ctx: Ctx) DiskLookups {
+    return .{
+        .geom = sys.capture(ctx, &.{ "/sbin/sysctl", "-n", "kern.geom.conftxt" }) catch null,
+        .tables = sys.capture(ctx, &.{ "/sbin/gpart", "show", "-p" }) catch null,
+        .pools = sys.capture(ctx, &.{ "/sbin/zpool", "status", "-P" }) catch null,
+        .mounts = sys.capture(ctx, &.{ "/sbin/mount", "-p" }) catch null,
+        .swaps = sys.capture(ctx, &.{ "/sbin/swapctl", "-l" }) catch null,
+    };
+}
+
+fn diskRefusal(ctx: Ctx, o: Options, disk: []const u8, lookups: DiskLookups) !DiskCheck {
     const dev = try ctx.fmt("/dev/{s}", .{disk});
     if (!sys.exists(try ctx.z(dev))) return .{ .refusal = "no such disk" };
     if (ctx.fixture) {
@@ -315,13 +332,7 @@ fn diskRefusal(ctx: Ctx, o: Options, disk: []const u8) !DiskCheck {
         const backing = cols.next() orelse "";
         if (!std.mem.startsWith(u8, backing, try ctx.fmt("{s}/", .{ctx.root}))) return .{ .refusal = "a host run writes only an md backed below its fixture directory" };
     }
-    const checked = try diskUse(ctx.a, disk, .{
-        .geom = sys.capture(ctx, &.{ "/sbin/sysctl", "-n", "kern.geom.conftxt" }) catch null,
-        .tables = sys.capture(ctx, &.{ "/sbin/gpart", "show", "-p" }) catch null,
-        .pools = sys.capture(ctx, &.{ "/sbin/zpool", "status", "-P" }) catch null,
-        .mounts = sys.capture(ctx, &.{ "/sbin/mount", "-p" }) catch null,
-        .swaps = sys.capture(ctx, &.{ "/sbin/swapctl", "-l" }) catch null,
-    });
+    const checked = try diskUse(ctx.a, disk, lookups);
     if (checked.refusal != null) return checked;
     if (!o.erase) {
         if (checked.has_table) return .{ .refusal = "holds a partition table (--erase to overwrite it)" };
@@ -329,10 +340,8 @@ fn diskRefusal(ctx: Ctx, o: Options, disk: []const u8) !DiskCheck {
     }
     return checked;
 }
-const mib = 1024 * 1024;
-pub fn autoSwapMib(memory: u64, disk: u64) u64 {
-    return @min(std.math.clamp(memory, 2048 * mib, 8192 * mib), disk / 10) / mib;
-}
+const mib = plan.mib;
+pub const autoSwapMib = plan.autoSwapMib;
 
 fn mediaSize(ctx: Ctx, dev: []const u8) !u64 {
     const text = try sys.capture(ctx, &.{ "/usr/sbin/diskinfo", dev });
@@ -372,7 +381,7 @@ fn steps(r: *Run, key: []const u8, source: []const u8, lineage: []const u8, full
     const ctx = r.ctx;
     const o = r.o;
     const disk = r.disk;
-    const swap_label = if (o.swap != null) try ctx.fmt("{s}" ++ swap_suffix, .{o.pool}) else "";
+    const p = r.plan;
     if (o.erase) {
         for (r.tables, 0..) |table, i| {
             if (i != 0) {
@@ -381,23 +390,23 @@ fn steps(r: *Run, key: []const u8, source: []const u8, lineage: []const u8, full
                 const remaining = try partitionTables(ctx.a, try r.cmd(&.{ "/sbin/gpart", "show", "-p" }));
                 if (!hasProvider(remaining, table)) continue;
             }
-            _ = try r.cmd(&.{ "/sbin/gpart", "destroy", "-F", table });
+            _ = try r.cmd(try plan.tableDestroy(ctx.a, table));
         }
         try wipeEnds(ctx, try ctx.fmt("/dev/{s}", .{disk}));
         try r.did("erased {s}", .{disk});
     }
     // GPT, the ESP, optional swap and one ZFS partition. UEFI only.
-    _ = try r.cmd(&.{ "/sbin/gpart", "create", "-s", "gpt", disk });
+    _ = try r.cmd(try plan.gptCreate(ctx.a, p));
     try r.did("GPT on {s}", .{disk});
-    const esp = try added(ctx, try r.cmd(&.{ "/sbin/gpart", "add", "-a", "1m", "-s", esp_size, "-t", "efi", disk }));
+    const esp = try added(ctx, try r.cmd(try plan.espAdd(ctx.a, p)));
     r.esp = esp;
     try r.did("ESP {s}", .{esp});
-    if (o.swap) |size| {
-        const swap = try added(ctx, try r.cmd(&.{ "/sbin/gpart", "add", "-a", "1m", "-s", size, "-t", "freebsd-swap", "-l", swap_label, disk }));
+    if (p.swap) |planned_swap| {
+        const swap = try added(ctx, try r.cmd(try plan.swapAdd(ctx.a, p, planned_swap)));
         try r.did("swap {s}", .{swap});
         r.swap_uuid = try partitionUuid(try r.cmd(&.{ "/sbin/gpart", "list", disk }), swap);
     }
-    const part = try added(ctx, try r.cmd(&.{ "/sbin/gpart", "add", "-a", "1m", "-t", "freebsd-zfs", disk }));
+    const part = try added(ctx, try r.cmd(try plan.zfsAdd(ctx.a, p)));
     try r.did("ZFS partition {s}", .{part});
     try wipeEnds(ctx, try ctx.fmt("/dev/{s}", .{part}));
     _ = try r.cmd(&.{ "/sbin/newfs_msdos", "-F", "32", "-c", "1", try ctx.fmt("/dev/{s}", .{esp}) });
@@ -405,12 +414,12 @@ fn steps(r: *Run, key: []const u8, source: []const u8, lineage: []const u8, full
 
     // The pool as the image builder creates its own.
     try sys.mkdirs(ctx.a, o.altroot);
-    _ = try r.cmd(&.{ "/sbin/zpool", "create", "-R", o.altroot, "-o", "cachefile=none", "-o", "ashift=12", "-O", "mountpoint=none", "-O", "atime=off", "-O", "compression=lz4", o.pool, try ctx.fmt("/dev/{s}", .{part}) });
+    _ = try r.cmd(try plan.poolCreate(ctx.a, p, o.altroot, try ctx.fmt("/dev/{s}", .{part})));
     r.pool_created = true;
-    try r.did("pool {s}", .{o.pool});
+    try r.did("pool {s}", .{p.pool});
 
     // One engine: receive, clone, hold rmxos-head and bootfs.
-    const env = try engine.open(ctx, .{ .pool = .{ .name = o.pool, .altroot = o.altroot } });
+    const env = try engine.open(ctx, .{ .pool = .{ .name = p.pool, .altroot = o.altroot } });
     if (try engine.installTarget(ctx, env, full.update(), source, lineage) != 0) {
         sys.failure = "the engine's install refused (its line above)";
         return error.EngineInstall;
@@ -420,17 +429,13 @@ fn steps(r: *Run, key: []const u8, source: []const u8, lineage: []const u8, full
     // Data as the image builder makes it, populated from the base's template.
     _ = try r.cmd(&.{ "/sbin/zfs", "mount", clone });
     try checkProfileRoot(ctx, o);
-    _ = try r.cmd(&.{ "/sbin/zfs", "create", "-o", "mountpoint=none", "-o", "canmount=off", try ctx.fmt("{s}/Data", .{o.pool}) });
+    _ = try r.cmd(try plan.dataParent(ctx.a, p));
     for (data_sets) |d| {
-        const ds = try ctx.fmt("{s}/Data/{s}", .{ o.pool, d.name });
-        const mp = try ctx.fmt("mountpoint={s}", .{d.mountpoint});
-        if (d.insensitive)
-            _ = try r.cmd(&.{ "/sbin/zfs", "create", "-o", "canmount=noauto", "-o", mp, "-o", "casesensitivity=insensitive", ds })
-        else
-            _ = try r.cmd(&.{ "/sbin/zfs", "create", "-o", "canmount=noauto", "-o", mp, ds });
+        const ds = try ctx.fmt("{s}/Data/{s}", .{ p.pool, d.name });
+        _ = try r.cmd(try plan.dataCreate(ctx.a, p, d));
         _ = try r.cmd(&.{ "/sbin/zfs", "mount", ds });
     }
-    try r.did("Data {s}/Data", .{o.pool});
+    try r.did("Data {s}/Data", .{p.pool});
     _ = try r.cmd(&.{ try r.at("/usr/libexec/rmxos-datasync"), "--template", try r.at("/System/Library/Templates/Data"), "--data", std.mem.trimEnd(u8, o.altroot, "/") });
     try r.did("Data populated", .{});
 
@@ -440,7 +445,7 @@ fn steps(r: *Run, key: []const u8, source: []const u8, lineage: []const u8, full
     try espFiles(r);
 
     // Nothing stays mounted; the next import is the machine's own.
-    _ = try r.cmd(&.{ "/sbin/zpool", "export", o.pool });
+    _ = try r.cmd(&.{ "/sbin/zpool", "export", p.pool });
     r.pool_created = false;
     _ = sys.c.rmdir(try ctx.z(o.altroot));
 }
