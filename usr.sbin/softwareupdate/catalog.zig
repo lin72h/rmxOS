@@ -24,6 +24,9 @@ pub const Full = struct {
     stream: []const u8,
     sha256: []const u8,
     size: u64,
+    // The release's full commit, 40 lowercase hex digits, as published
+    // catalogs carry it; optional, so a catalog without it still parses.
+    commit: ?[]const u8 = null,
     pub fn update(self: Full) Update {
         return .{ .label = self.label, .build = self.build, .snapshot = self.snapshot, .origin_guid = "0", .target_guid = self.target_guid, .stream = self.stream, .sha256 = self.sha256, .size = self.size };
     }
@@ -39,7 +42,13 @@ pub fn parse(a: std.mem.Allocator, data: []const u8) !Catalog {
     if (v.lineage.len == 0 or v.lineage.len > 64) return error.MalformedCatalog;
     for (v.lineage) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '-' and ch != '_') return error.MalformedCatalog;
     for (v.updates) |u| try validate(u);
-    if (v.full) |f| try validate(f.update());
+    if (v.full) |f| {
+        try validate(f.update());
+        if (f.commit) |c| {
+            if (c.len != 40) return error.MalformedCatalog;
+            for (c) |ch| if (!std.ascii.isDigit(ch) and !(ch >= 'a' and ch <= 'f')) return error.MalformedCatalog;
+        }
+    }
     return v;
 }
 
@@ -149,4 +158,22 @@ fn cachedStream(ctx: Ctx, source: []const u8, u: Update, dest: [:0]const u8) ![:
     if (!matches(part, u)) return error.DownloadMismatch;
     if (sys.c.rename(part, dest) != 0) return error.DownloadCache;
     return dest;
+}
+
+test "full stream commit: optional, 40 lowercase hex when present" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const head =
+        \\{"format":"rmxos-catalog-v2","updates":[],"full":{"label":"Tag-4dbcd5e","build":"Tag-4dbcd5e","snapshot":"Tag-4dbcd5e",
+        \\"target_guid":"17252328299317702936","stream":"Tag-4dbcd5e.full.zfs",
+        \\"sha256":"84968d0a21df62e7c46943877de7bde690852664bd717e4208f8b39e5342e699","size":1417320768
+    ;
+    const without = try parse(a, head ++ "}}");
+    try std.testing.expectEqual(@as(?[]const u8, null), without.full.?.commit);
+    const with = try parse(a, head ++ ",\"commit\":\"4dbcd5ed45964a20f88af19039500ddf7c68fb11\"}}");
+    try std.testing.expectEqualStrings("4dbcd5ed45964a20f88af19039500ddf7c68fb11", with.full.?.commit.?);
+    for ([_][]const u8{ "4dbcd5e", "4DBCD5ED45964A20F88AF19039500DDF7C68FB11", "4dbcd5ed45964a20f88af19039500ddf7c68fb1g" }) |bad| {
+        try std.testing.expectError(error.MalformedCatalog, parse(a, try std.fmt.allocPrint(a, "{s},\"commit\":\"{s}\"}}}}", .{ head, bad })));
+    }
 }
