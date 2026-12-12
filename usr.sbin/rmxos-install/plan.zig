@@ -59,6 +59,8 @@ pub fn releaseFromCatalog(a: Allocator, bytes: []const u8) !Release {
     const c = std.json.parseFromSliceLeaky(Catalog, a, bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return error.MalformedCatalog;
     if (!eq(c.format, "rmxos-catalog-v2")) return error.MalformedCatalog;
     const f = c.full orelse return error.NoFullStream;
+    // As softwareupdate/catalog.zig checks it: 40 lowercase hex digits.
+    if (f.commit) |commit| if (commit.len != 40 or !isHex(commit)) return error.MalformedCatalog;
     return .{ .snapshot = f.snapshot, .commit = f.commit, .guid = f.target_guid, .stream_size = f.size };
 }
 
@@ -579,6 +581,8 @@ test "release: a catalog with and without commit; a tag that names another commi
     try t.expectEqual(Refusal.Reason.release, (try refused(a, in)).reason);
     try t.expectError(error.NoFullStream, releaseFromCatalog(a, "{\"format\":\"rmxos-catalog-v2\",\"updates\":[]}"));
     try t.expectError(error.MalformedCatalog, releaseFromCatalog(a, "{\"format\":\"rmxos-catalog-v1\"}"));
+    const short_commit = try std.mem.replaceOwned(u8, a, with, "4dbcd5ed45964a20f88af19039500ddf7c68fb11", "4dbcd5e");
+    try t.expectError(error.MalformedCatalog, releaseFromCatalog(a, short_commit));
 }
 
 test "the comparison finds each field that differs" {

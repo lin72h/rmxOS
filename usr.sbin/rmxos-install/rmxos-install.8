@@ -193,6 +193,16 @@ swap, a disk that is not empty (it has a partition table, or its first or
 last MiB is not zero) unless
 .Fl -erase
 is given, and a catalog without a full stream.
+It also refuses a disk too small for the release: the ZFS partition left
+after the GPT, the ESP and the swap must hold twice the full stream's size,
+room for the release and one update.
+It refuses a pool name that an imported pool already has, a release whose
+.Cm Tag-
+name does not match the catalog's full
+.Cm commit ,
+and a
+.Cm commit
+that is not 40 lowercase hexadecimal digits.
 The full stream's size, checksum, origin and target GUIDs, and snapshot
 name are checked before changing the disk.
 All providers in the disk's GEOM subtree count, including encryption,
