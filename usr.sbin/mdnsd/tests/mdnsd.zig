@@ -29,6 +29,10 @@ const c = @cImport({
     @cInclude("netinet/in.h");
     @cInclude("arpa/inet.h");
     @cInclude("ifaddrs.h");
+    @cInclude("sys/param.h");
+    @cInclude("sys/sysctl.h");
+    @cInclude("sys/user.h");
+    @cInclude("pwd.h");
 });
 extern fn atf_tp_main(c_int, [*c][*c]u8, *const fn ([*c]c.atf_tp_t) callconv(.c) c.atf_error_t) c_int;
 
@@ -224,7 +228,10 @@ fn fact(case: []const u8, name: []const u8, expected: []const u8, observed: []co
     _ = c.fflush(null);
 }
 
-fn jobRunsOnce(_: [*c]const c.atf_tc_t) callconv(.c) void {
+// The pid of the job's one mdnsd: launchctl lists the job once with a
+// process, pgrep finds exactly one mdnsd, and it is the job's. Its facts
+// are reported under `case`.
+fn jobMdnsd(case: []const u8) c.pid_t {
     // "<pid>\t<status>\t<label>" per job (bin/launchctl/launchctl.c, cmd_list).
     const list = command(&.{ "/bin/launchctl", "list" });
     need(list.status == 0, "launchctl list succeeds");
@@ -241,7 +248,7 @@ fn jobRunsOnce(_: [*c]const c.atf_tc_t) callconv(.c) void {
         job_pid = std.fmt.parseInt(c.pid_t, pid_text, 10) catch null;
     }
     var buf: [32]u8 = undefined;
-    fact("jobRunsOnce", "job_loaded", "1", std.fmt.bufPrint(&buf, "{d}", .{jobs}) catch "?", 0);
+    fact(case, "job_loaded", "1", std.fmt.bufPrint(&buf, "{d}", .{jobs}) catch "?", 0);
     need(jobs == 1, "launchctl lists org.rmxos.mdnsd once");
     need(job_pid != null, "org.rmxos.mdnsd has a process");
 
@@ -254,12 +261,69 @@ fn jobRunsOnce(_: [*c]const c.atf_tc_t) callconv(.c) void {
         pid = std.fmt.parseInt(c.pid_t, std.mem.trim(u8, line, " "), 10) catch -1;
     }
     var b2: [32]u8 = undefined;
-    fact("jobRunsOnce", "mdnsd_processes", "1", std.fmt.bufPrint(&b2, "{d}", .{count}) catch "?", 0);
+    fact(case, "mdnsd_processes", "1", std.fmt.bufPrint(&b2, "{d}", .{count}) catch "?", 0);
     need(count == 1, "exactly one mdnsd process");
     var b3: [32]u8 = undefined;
     var b4: [32]u8 = undefined;
-    fact("jobRunsOnce", "job_pid", std.fmt.bufPrint(&b3, "{d}", .{job_pid.?}) catch "?", std.fmt.bufPrint(&b4, "{d}", .{pid}) catch "?", 0);
+    fact(case, "job_pid", std.fmt.bufPrint(&b3, "{d}", .{job_pid.?}) catch "?", std.fmt.bufPrint(&b4, "{d}", .{pid}) catch "?", 0);
     need(pid == job_pid.?, "the mdnsd process is the job's");
+    return pid;
+}
+
+fn jobRunsOnce(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    _ = jobMdnsd("jobRunsOnce");
+}
+
+const credentials = @import("credentials.zig");
+comptime {
+    std.debug.assert(c.KI_NGROUPS == credentials.max_groups);
+}
+
+// mdnsd, started by launchd as root, runs as "nobody" with nobody's gid
+// and no supplementary group (PosixDaemon.c: setgroups, setgid, setuid).
+fn dropsPrivileges(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    const pid = jobMdnsd("dropsPrivileges");
+    const pw = c.getpwnam("nobody");
+    need(pw != null, "user nobody exists");
+    const uid: u32 = pw.*.pw_uid;
+    const gid: u32 = pw.*.pw_gid;
+
+    var mib = [4]c_int{ c.CTL_KERN, c.KERN_PROC, c.KERN_PROC_PID, pid };
+    var kp: c.struct_kinfo_proc = undefined;
+    var len: usize = @sizeOf(c.struct_kinfo_proc);
+    need(c.sysctl(&mib, mib.len, &kp, &len, null, 0) == 0, "sysctl kern.proc.pid.<mdnsd> succeeds");
+    need(len == @sizeOf(c.struct_kinfo_proc), "sysctl returns one whole kinfo_proc");
+    need(kp.ki_structsize == @sizeOf(c.struct_kinfo_proc), "ki_structsize is this program's kinfo_proc");
+    need(kp.ki_pid == pid, "the kinfo_proc is mdnsd's");
+    need(kp.ki_ngroups >= 0 and kp.ki_ngroups <= c.KI_NGROUPS, "ki_ngroups within KI_NGROUPS");
+
+    var cr = credentials.Credentials{
+        .uid = kp.ki_uid,
+        .ruid = kp.ki_ruid,
+        .svuid = kp.ki_svuid,
+        .rgid = kp.ki_rgid,
+        .svgid = kp.ki_svgid,
+        .ngroups = @intCast(kp.ki_ngroups),
+        .groups = @splat(0),
+        .overflow = (kp.ki_cr_flags & c.KI_CRF_GRP_OVERFLOW) != 0,
+    };
+    for (0..cr.ngroups) |i| cr.groups[i] = kp.ki_groups[i];
+
+    var gbuf: [16 * 11]u8 = undefined;
+    var glen: usize = 0;
+    for (cr.groups[0..cr.ngroups], 0..) |g, i| {
+        const part = std.fmt.bufPrint(gbuf[glen..], "{s}{d}", .{ if (i == 0) "" else ",", g }) catch unreachable;
+        glen += part.len;
+    }
+    _ = c.printf("mdnsd_test case=dropsPrivileges pid=%d nobody_uid=%u nobody_gid=%u ki_uid=%u ki_ruid=%u ki_svuid=%u ki_rgid=%u ki_svgid=%u ki_ngroups=%d ki_groups=%.*s ki_cr_flags=%u\n", pid, uid, gid, cr.uid, cr.ruid, cr.svuid, cr.rgid, cr.svgid, @as(c_int, kp.ki_ngroups), @as(c_int, @intCast(glen)), &gbuf, @as(c_uint, kp.ki_cr_flags));
+    _ = c.fflush(null);
+
+    for (credentials.checks(cr, uid, gid)) |ch| {
+        var eb: [24]u8 = undefined;
+        var ob: [24]u8 = undefined;
+        fact("dropsPrivileges", @tagName(ch.field), std.fmt.bufPrint(&eb, "{d}", .{ch.expected}) catch "?", std.fmt.bufPrint(&ob, "{d}", .{ch.observed}) catch "?", 0);
+    }
+    need(credentials.firstMismatch(cr, uid, gid) == null, "mdnsd runs as nobody:nobody with no supplementary group");
 }
 
 // mdnsd registers the machine's interfaces, lo0 only when it finds no
@@ -348,12 +412,13 @@ fn serviceBrowseResolve(_: [*c]const c.atf_tc_t) callconv(.c) void {
     need(reached != null, "dns-sd -L resolves to <hostname>.local.:8080 within 5 s");
 }
 
-var cases: [3]c.atf_tc_t = undefined;
+var cases: [4]c.atf_tc_t = undefined;
 fn add(tp: [*c]c.atf_tp_t) callconv(.c) c.atf_error_t {
     const table = [_]struct { [*:0]const u8, *const fn ([*c]const c.atf_tc_t) callconv(.c) void }{
         .{ "jobRunsOnce", &jobRunsOnce },
         .{ "hostnameResolves", &hostnameResolves },
         .{ "serviceBrowseResolve", &serviceBrowseResolve },
+        .{ "dropsPrivileges", &dropsPrivileges },
     };
     for (table, 0..) |entry, i| {
         const err = c.atf_tc_init(&cases[i], entry[0], null, entry[1], null, c.atf_tp_get_config(tp));
