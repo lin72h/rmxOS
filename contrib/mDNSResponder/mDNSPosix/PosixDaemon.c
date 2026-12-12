@@ -211,24 +211,33 @@ int main(int argc, char **argv)
     Reconfigure(&mDNSStorage);
 
     // Now that we're finished with anything privileged, switch over to running as "nobody"
+    // rmxOS: launchd starts mdnsd as root. Apple's code set the gid and uid
+    // but kept root's supplementary groups, and on a failed step or a
+    // missing "nobody" went on serving the network as root. Clear the
+    // supplementary groups first, check each step, and exit non-zero if any
+    // fails (launchd throttles KeepAlive restarts).
     if (mStatus_NoError == err)
     {
         const struct passwd *pw = getpwnam("nobody");
-        if (pw != NULL)
+        if (pw == NULL)
         {
-            if (setgid(pw->pw_gid) < 0)
-            {
-                LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_ERROR,
-                          "WARNING: mdnsd continuing as group root because setgid to \"nobody\" failed with " PUB_S, strerror(errno));
-            }
-            if (setuid(pw->pw_uid) < 0)
-            {
-                LogMsg("WARNING: mdnsd continuing as root because setuid to \"nobody\" failed with %s", strerror(errno));
-            }
+            LogMsg("ERROR: mdnsd exiting because user \"nobody\" does not exist");
+            exit(1);
         }
-        else
+        if (setgroups(0, NULL) < 0)
         {
-            LogMsg("WARNING: mdnsd continuing as root because user \"nobody\" does not exist");
+            LogMsg("ERROR: mdnsd exiting because setgroups(0, NULL) failed with %s", strerror(errno));
+            exit(1);
+        }
+        if (setgid(pw->pw_gid) < 0)
+        {
+            LogMsg("ERROR: mdnsd exiting because setgid to \"nobody\" failed with %s", strerror(errno));
+            exit(1);
+        }
+        if (setuid(pw->pw_uid) < 0)
+        {
+            LogMsg("ERROR: mdnsd exiting because setuid to \"nobody\" failed with %s", strerror(errno));
+            exit(1);
         }
     }
 

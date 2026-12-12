@@ -833,6 +833,8 @@ mDNSexport mDNSBool mDNSPlatformTCPWritable(TCPSocket *sock)
         LogMsg("ERROR: mDNSPlatformTCPWritable called on an fd that won't fit in an fd_set.");
         return mDNStrue; // hope for the best?
     }
+    // rmxOS: w is a stack variable; clear it so that select(2) tests only this fd.
+    FD_ZERO(&w);
     FD_SET(sock->events.fd, &w);
     tv.tv_sec = tv.tv_usec = 0;
     count = select(nfds, NULL, &w, NULL, &tv);
