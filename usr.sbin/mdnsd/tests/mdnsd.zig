@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause
 // mdnsd as the base starts it. launchd runs exactly one mdnsd from
 // org.rmxos.mdnsd. Through it, dns-sd(1) finds this host as <hostname>.local
-// and finds a service it registered. With no network interface, mdnsd
-// registers lo0 for self-discovery
+// and finds a service it registered. mdnsd registers the machine's
+// interfaces, and lo0 only when it finds no other
 // (contrib/mDNSResponder/mDNSPosix/mDNSPosix.c, SetupInterfaceList).
 const std = @import("std");
 const c = @cImport({
@@ -28,6 +28,7 @@ const c = @cImport({
     @cInclude("sys/socket.h");
     @cInclude("netinet/in.h");
     @cInclude("arpa/inet.h");
+    @cInclude("ifaddrs.h");
 });
 extern fn atf_tp_main(c_int, [*c][*c]u8, *const fn ([*c]c.atf_tp_t) callconv(.c) c.atf_error_t) c_int;
 
@@ -157,19 +158,53 @@ const dns_sd_lines = @import("dns_sd_lines.zig");
 const Want = dns_sd_lines.Want;
 const addressIn = dns_sd_lines.addressIn;
 
-// An address as inet_pton(3) reads it, scope suffix removed: the family
-// (AF_INET or AF_INET6) and its bytes.
-const Bytes = struct { family: c_int, len: usize, b: [16]u8 };
-fn addressBytes(text: []const u8) ?Bytes {
-    const bare = dns_sd_lines.unscoped(text);
-    var z: [64:0]u8 = @splat(0);
-    if (bare.len >= z.len) return null;
-    @memcpy(z[0..bare.len], bare);
-    var r = Bytes{ .family = c.AF_INET, .len = 4, .b = @splat(0) };
-    if (c.inet_pton(c.AF_INET, &z, &r.b) == 1) return r;
-    r = .{ .family = c.AF_INET6, .len = 16, .b = @splat(0) };
-    if (c.inet_pton(c.AF_INET6, &z, &r.b) == 1) return r;
-    return null;
+const Address = dns_sd_lines.Address;
+comptime {
+    std.debug.assert(c.AF_INET == dns_sd_lines.af_inet and c.AF_INET6 == dns_sd_lines.af_inet6);
+}
+
+// Every AF_INET and AF_INET6 address getifaddrs(3) lists, any interface,
+// with its interface's name; at most addrs.len of them.
+// IFNAMSIZ (net/if.h), which this program does not import.
+const ifnamsiz = 16;
+var if_names: [64][ifnamsiz]u8 = undefined;
+fn machineAddresses(addrs: []Address, names: [][]const u8) usize {
+    var list: [*c]c.struct_ifaddrs = null;
+    need(c.getifaddrs(&list) == 0, "getifaddrs succeeds");
+    var n: usize = 0;
+    var it = list;
+    while (it != null and n < addrs.len and n < if_names.len) : (it = it.*.ifa_next) {
+        const sa = it.*.ifa_addr;
+        if (sa == null) continue;
+        // Copy the bytes out: ifa_addr need not be aligned for a cast.
+        switch (@as(c_int, sa.*.sa_family)) {
+            c.AF_INET => {
+                var sin: c.struct_sockaddr_in = undefined;
+                @memcpy(std.mem.asBytes(&sin), @as([*]const u8, @ptrCast(sa))[0..@sizeOf(c.struct_sockaddr_in)]);
+                addrs[n] = Address.v4(@bitCast(sin.sin_addr.s_addr));
+            },
+            c.AF_INET6 => {
+                var sin6: c.struct_sockaddr_in6 = undefined;
+                @memcpy(std.mem.asBytes(&sin6), @as([*]const u8, @ptrCast(sa))[0..@sizeOf(c.struct_sockaddr_in6)]);
+                addrs[n] = Address.v6(@bitCast(sin6.sin6_addr));
+            },
+            else => continue,
+        }
+        const name = std.mem.span(@as([*:0]const u8, it.*.ifa_name));
+        const len = @min(name.len, ifnamsiz);
+        @memcpy(if_names[n][0..len], name[0..len]);
+        names[n] = if_names[n][0..len];
+        n += 1;
+    }
+    c.freeifaddrs(list);
+    return n;
+}
+
+// An address as inet_ntop(3) writes it.
+fn addressText(a: Address, buf: *[64]u8) []const u8 {
+    const p = c.inet_ntop(a.family, &a.b, buf, buf.len);
+    if (p == null) return "?";
+    return std.mem.span(@as([*:0]const u8, @ptrCast(buf)));
 }
 
 var host_buf: [256:0]u8 = @splat(0);
@@ -227,26 +262,15 @@ fn jobRunsOnce(_: [*c]const c.atf_tc_t) callconv(.c) void {
     need(pid == job_pid.?, "the mdnsd process is the job's");
 }
 
-// With no network interface mdnsd registers only lo0's first address
-// (mDNSPosix.c, SetupInterfaceList), which on FreeBSD is ::1; so the case
-// asks for either family and accepts any address of lo0's.
+// mdnsd registers the machine's interfaces, lo0 only when it finds no
+// other (mDNSPosix.c, SetupInterfaceList), and either family; so the case
+// asks for either family and accepts any address of this machine's.
 fn hostnameResolves(_: [*c]const c.atf_tc_t) callconv(.c) void {
     const label = hostLabel();
     var name_buf: [300:0]u8 = @splat(0);
     const query = std.fmt.bufPrintZ(&name_buf, "{s}.local", .{label}) catch unreachable;
     var host_buf2: [300]u8 = undefined;
     const answer_host = std.fmt.bufPrint(&host_buf2, "{s}.local.", .{label}) catch unreachable;
-
-    const lo0 = command(&.{ "/sbin/ifconfig", "lo0" });
-    need(lo0.status == 0, "ifconfig lo0 succeeds");
-    var lo0_text: [4096]u8 = undefined;
-    need(lo0.text.len <= lo0_text.len, "ifconfig lo0 output bound");
-    @memcpy(lo0_text[0..lo0.text.len], lo0.text);
-    var lo0_addrs: [16][]const u8 = undefined;
-    const lo0_count = dns_sd_lines.ifconfigAddresses(lo0_text[0..lo0.text.len], &lo0_addrs);
-    for (lo0_addrs[0..lo0_count]) |addr|
-        _ = c.printf("mdnsd_test case=hostnameResolves lo0_address=%.*s\n", @as(c_int, @intCast(addr.len)), addr.ptr);
-    need(lo0_count > 0, "lo0 has an address");
 
     var w: Watch = undefined;
     const t0 = nowMs();
@@ -259,17 +283,29 @@ fn hostnameResolves(_: [*c]const c.atf_tc_t) callconv(.c) void {
     need(line != null, "dns-sd -G v4v6 <hostname>.local answers within 5 s");
 
     const addr_text = addressIn(line.?, answer_host).?;
-    const got = addressBytes(addr_text);
+    const got = dns_sd_lines.answerAddress(addr_text);
     need(got != null, "the answer's address parses");
-    var on_lo0 = false;
-    for (lo0_addrs[0..lo0_count]) |addr| {
-        const have = addressBytes(addr) orelse continue;
-        if (have.family == got.?.family and std.mem.eql(u8, have.b[0..have.len], got.?.b[0..got.?.len])) on_lo0 = true;
-    }
+    var tb: [64]u8 = undefined;
     const family: []const u8 = if (got.?.family == c.AF_INET) "inet" else "inet6";
-    _ = c.printf("mdnsd_test case=hostnameResolves host=%s family=%.*s address=%.*s\n", query.ptr, @as(c_int, @intCast(family.len)), family.ptr, @as(c_int, @intCast(addr_text.len)), addr_text.ptr);
-    fact("hostnameResolves", "address_is_lo0", "yes", if (on_lo0) "yes" else "no", elapsed);
-    need(on_lo0, "the address is one of lo0's");
+    const got_text = addressText(got.?, &tb);
+    _ = c.printf("mdnsd_test case=hostnameResolves host=%s answer=%.*s family=%.*s address=%.*s\n", query.ptr, @as(c_int, @intCast(addr_text.len)), addr_text.ptr, @as(c_int, @intCast(family.len)), family.ptr, @as(c_int, @intCast(got_text.len)), got_text.ptr);
+
+    var addrs: [64]Address = undefined;
+    var names: [64][]const u8 = undefined;
+    const count = machineAddresses(&addrs, &names);
+    for (addrs[0..count], names[0..count]) |a, name| {
+        var b: [64]u8 = undefined;
+        const t = addressText(a, &b);
+        _ = c.printf("mdnsd_test case=hostnameResolves machine_address=%.*s interface=%.*s\n", @as(c_int, @intCast(t.len)), t.ptr, @as(c_int, @intCast(name.len)), name.ptr);
+    }
+    const hit = dns_sd_lines.matchIndex(got.?, addrs[0..count], names[0..count], dns_sd_lines.scopeName(addr_text));
+    if (hit) |i| {
+        var b: [64]u8 = undefined;
+        const t = addressText(addrs[i], &b);
+        _ = c.printf("mdnsd_test case=hostnameResolves matched family=%.*s address=%.*s interface=%.*s\n", @as(c_int, @intCast(family.len)), family.ptr, @as(c_int, @intCast(t.len)), t.ptr, @as(c_int, @intCast(names[i].len)), names[i].ptr);
+    }
+    fact("hostnameResolves", "address_is_machine", "yes", if (hit != null) "yes" else "no", elapsed);
+    need(hit != null, "the address is one of this machine's");
 }
 
 fn serviceBrowseResolve(_: [*c]const c.atf_tc_t) callconv(.c) void {

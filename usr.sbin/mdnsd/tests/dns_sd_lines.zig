@@ -97,21 +97,81 @@ pub fn unscoped(text: []const u8) []const u8 {
     return text[0 .. std.mem.indexOfScalar(u8, text, '%') orelse text.len];
 }
 
-// The inet and inet6 addresses ifconfig(8) prints for one interface,
-// without scope suffixes; at most out.len of them.
-pub fn ifconfigAddresses(text: []const u8, out: [][]const u8) usize {
-    var n: usize = 0;
-    var lines = std.mem.tokenizeAny(u8, text, "\r\n");
-    while (lines.next()) |line| {
-        var it = std.mem.tokenizeAny(u8, line, " \t");
-        const kind = it.next() orelse continue;
-        if (!std.mem.eql(u8, kind, "inet") and !std.mem.eql(u8, kind, "inet6")) continue;
-        const addr = it.next() orelse continue;
-        if (n == out.len) break;
-        out[n] = unscoped(addr);
-        n += 1;
+// An interface address as getifaddrs(3) gives it, or an answer's address:
+// the family (AF_INET 2 or AF_INET6 28 on FreeBSD) and its bytes.
+pub const Address = struct {
+    family: c_int,
+    len: usize,
+    b: [16]u8,
+
+    pub fn v4(b: [4]u8) Address {
+        var a = Address{ .family = af_inet, .len = 4, .b = @splat(0) };
+        @memcpy(a.b[0..4], &b);
+        return a;
     }
-    return n;
+    pub fn v6(b: [16]u8) Address {
+        return .{ .family = af_inet6, .len = 16, .b = b };
+    }
+};
+pub const af_inet: c_int = 2;
+pub const af_inet6: c_int = 28;
+
+// fe80::/10.
+pub fn linkLocal(a: Address) bool {
+    return a.family == af_inet6 and a.b[0] == 0xfe and (a.b[1] & 0xc0) == 0x80;
+}
+
+// Two addresses are the same when family and bytes agree. A link-local
+// IPv6 address is compared without its scope: FreeBSD's kernel may carry
+// the interface index in bytes 2-3 (the KAME embedded scope), and dns-sd
+// prints the scope after '%' instead.
+pub fn sameAddress(x: Address, y: Address) bool {
+    if (x.family != y.family or x.len != y.len) return false;
+    var a = x;
+    var b = y;
+    if (linkLocal(a)) {
+        a.b[2] = 0;
+        a.b[3] = 0;
+    }
+    if (linkLocal(b)) {
+        b.b[2] = 0;
+        b.b[3] = 0;
+    }
+    return std.mem.eql(u8, a.b[0..a.len], b.b[0..b.len]);
+}
+
+// dns-sd's address text as bytes: a dotted quad, or eight 4-digit hex
+// groups with an optional "%<ifname>".
+pub fn answerAddress(text: []const u8) ?Address {
+    if (ipv4(text)) |v| return Address.v4(@bitCast(v));
+    if (!ipv6Token(text)) return null;
+    var out: [16]u8 = undefined;
+    var groups = std.mem.splitScalar(u8, unscoped(text), ':');
+    var i: usize = 0;
+    while (groups.next()) |g| : (i += 1) {
+        const v = std.fmt.parseInt(u16, g, 16) catch return null;
+        out[2 * i] = @intCast(v >> 8);
+        out[2 * i + 1] = @intCast(v & 0xff);
+    }
+    return Address.v6(out);
+}
+
+// The interface name after '%' in an answer's address, or "".
+pub fn scopeName(text: []const u8) []const u8 {
+    const at = std.mem.indexOfScalar(u8, text, '%') orelse return "";
+    return text[at + 1 ..];
+}
+
+// The index in `have` of the address that equals `got`; among several,
+// the first whose interface name is `prefer`.
+pub fn matchIndex(got: Address, have: []const Address, names: []const []const u8, prefer: []const u8) ?usize {
+    var first: ?usize = null;
+    for (have, 0..) |a, i| {
+        if (!sameAddress(a, got)) continue;
+        if (std.mem.eql(u8, names[i], prefer)) return i;
+        if (first == null) first = i;
+    }
+    return first;
 }
 
 const sample_host = "rmxos-op351.local.";
@@ -177,19 +237,64 @@ test "an -G v4v6 IPv6 answer gives its address" {
         try std.testing.expect(!ipv6Token(text));
 }
 
-test "ifconfig lo0 gives its addresses without scope" {
-    const text = "lo0: flags=1008049<UP,LOOPBACK,RUNNING,MULTICAST,LOWER_UP> metric 0 mtu 16384\n" ++
-        "\toptions=680003<RXCSUM,TXCSUM,LINKSTATE,RXCSUM_IPV6,TXCSUM_IPV6>\n" ++
-        "\tinet 127.0.0.1 netmask 0xff000000\n" ++
-        "\tinet6 ::1 prefixlen 128\n" ++
-        "\tinet6 fe80::1%lo0 prefixlen 64 scopeid 0x2\n" ++
-        "\tgroups: lo\n" ++
-        "\tnd6 options=21<PERFORMNUD,AUTO_LINKLOCAL>\n";
-    var out: [8][]const u8 = undefined;
-    const n = ifconfigAddresses(text, &out);
-    try std.testing.expectEqual(@as(usize, 3), n);
-    try std.testing.expectEqualStrings("127.0.0.1", out[0]);
-    try std.testing.expectEqualStrings("::1", out[1]);
-    try std.testing.expectEqualStrings("fe80::1", out[2]);
-    try std.testing.expectEqual(@as(usize, 0), ifconfigAddresses("lo0: flags=8008<LOOPBACK,MULTICAST>\n", &out));
+test "a link-local address matches with or without its embedded index" {
+    // fe80:2::1 as the kernel may hold lo0's fe80::1 (index 2 in bytes 2-3).
+    const embedded = answerAddress("FE80:0002:0000:0000:0000:0000:0000:0001%lo0").?;
+    const plain = answerAddress("FE80:0000:0000:0000:0000:0000:0000:0001%lo0").?;
+    try std.testing.expect(linkLocal(embedded) and linkLocal(plain));
+    try std.testing.expect(sameAddress(embedded, plain));
+    try std.testing.expect(sameAddress(plain, embedded));
+    // fe80::/10 reaches febf::.
+    const top = answerAddress("FEBF:0007:0000:0000:0000:0000:0000:0001").?;
+    try std.testing.expect(sameAddress(top, answerAddress("FEBF:0000:0000:0000:0000:0000:0000:0001").?));
+    // Another interface id is another address.
+    try std.testing.expect(!sameAddress(embedded, answerAddress("FE80:0002:0000:0000:0000:0000:0000:0002").?));
+}
+
+test "outside fe80::/10 bytes 2-3 count" {
+    const a = answerAddress("2001:0DB8:0000:0000:0000:0000:0000:0001").?;
+    const b = answerAddress("2001:0000:0000:0000:0000:0000:0000:0001").?;
+    try std.testing.expect(!linkLocal(a));
+    try std.testing.expect(!sameAddress(a, b));
+    const fec0 = answerAddress("FEC0:0002:0000:0000:0000:0000:0000:0001").?;
+    try std.testing.expect(!linkLocal(fec0));
+    try std.testing.expect(!sameAddress(fec0, answerAddress("FEC0:0000:0000:0000:0000:0000:0000:0001").?));
+}
+
+test "families must agree" {
+    const v4 = answerAddress("127.0.0.1").?;
+    try std.testing.expectEqual(af_inet, v4.family);
+    try std.testing.expect(sameAddress(v4, Address.v4(.{ 127, 0, 0, 1 })));
+    try std.testing.expect(!sameAddress(v4, Address.v4(.{ 127, 0, 0, 2 })));
+    // ::ffff:127.0.0.1 is not 127.0.0.1 here.
+    const mapped = answerAddress("0000:0000:0000:0000:0000:FFFF:7F00:0001").?;
+    try std.testing.expect(!sameAddress(v4, mapped));
+}
+
+test "dns-sd's ::1 answer matches lo0's ::1 and names lo0" {
+    const text = "0000:0000:0000:0000:0000:0000:0000:0001%lo0";
+    const got = answerAddress(text).?;
+    try std.testing.expectEqual(af_inet6, got.family);
+    try std.testing.expectEqualStrings("lo0", scopeName(text));
+    try std.testing.expectEqualStrings("", scopeName("127.0.0.1"));
+    var loop6: [16]u8 = @splat(0);
+    loop6[15] = 1;
+    var ll: [16]u8 = @splat(0);
+    ll[0] = 0xfe;
+    ll[1] = 0x80;
+    ll[3] = 2;
+    ll[15] = 1;
+    const have = [_]Address{ Address.v4(.{ 10, 0, 0, 5 }), Address.v4(.{ 127, 0, 0, 1 }), Address.v6(loop6), Address.v6(ll) };
+    const names = [_][]const u8{ "vtnet0", "lo0", "lo0", "lo0" };
+    try std.testing.expectEqual(@as(?usize, 2), matchIndex(got, &have, &names, "lo0"));
+    try std.testing.expectEqual(@as(?usize, 3), matchIndex(answerAddress("FE80:0000:0000:0000:0000:0000:0000:0001%lo0").?, &have, &names, "lo0"));
+    try std.testing.expectEqual(@as(?usize, 0), matchIndex(answerAddress("10.0.0.5").?, &have, &names, ""));
+    try std.testing.expectEqual(@as(?usize, null), matchIndex(answerAddress("10.0.0.6").?, &have, &names, ""));
+}
+
+test "among equal addresses the answer's interface is preferred" {
+    const have = [_]Address{ Address.v4(.{ 192, 0, 2, 1 }), Address.v4(.{ 192, 0, 2, 1 }) };
+    const names = [_][]const u8{ "vtnet0", "bridge0" };
+    try std.testing.expectEqual(@as(?usize, 1), matchIndex(answerAddress("192.0.2.1").?, &have, &names, "bridge0"));
+    try std.testing.expectEqual(@as(?usize, 0), matchIndex(answerAddress("192.0.2.1").?, &have, &names, ""));
 }
