@@ -31,6 +31,18 @@
 
 #include <sys/ctype.h>
 
+/*
+ * rmxOS 15.2: <sys/ctype.h> has no isgraph() (main added it in 4831a8d792d).
+ * Provide it here under its own name so that a later <sys/ctype.h> with
+ * isgraph() does not clash.
+ */
+static inline int
+lkpi_isgraph(int c)
+{
+	return (c != ' ' && isprint(c));
+}
+#define	isgraph(c)	lkpi_isgraph(c)
+
 #include <linux/args.h>
 #include <linux/array_size.h>
 #include <linux/types.h>
