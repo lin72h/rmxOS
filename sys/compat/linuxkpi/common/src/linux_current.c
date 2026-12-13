@@ -534,14 +534,15 @@ lkpi_vmspace_xfer(struct vmspace *vm, vm_offset_t uaddr, void *kaddr,
 			page_off = (i == 0) ? first_off : 0;
 			n = MIN(chunk_rem, (size_t)PAGE_SIZE - page_off);
 
-			kva = pmap_quick_enter_page(ma[i]);
+			/* dr1: pmap_quick_*_page() take an integer address. */
+			kva = (void *)pmap_quick_enter_page(ma[i]);
 			if (op == LKPI_KMM_COPYIN)
 				memcpy(kptr, (char *)kva + page_off, n);
 			else if (op == LKPI_KMM_COPYOUT)
 				memcpy((char *)kva + page_off, kptr, n);
 			else
 				memset((char *)kva + page_off, 0, n);
-			pmap_quick_remove_page(kva);
+			pmap_quick_remove_page((vm_offset_t)kva);
 
 			if ((prot & VM_PROT_WRITE) != 0)
 				vm_page_dirty(ma[i]);
