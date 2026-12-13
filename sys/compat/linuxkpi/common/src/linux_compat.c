@@ -2362,7 +2362,7 @@ linux_timer_callback_wrapper(void *context)
 		return;
 	}
 
-	timer->function(timer);
+	timer->function(timer->data);
 }
 
 static int
