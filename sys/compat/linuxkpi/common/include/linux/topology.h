@@ -39,7 +39,6 @@
 #include <vm/vm.h>
 
 #include <linux/cpumask.h>
-#include <linux/kernel.h>
 
 #include <asm/topology.h>
 
@@ -64,7 +63,6 @@ cpumask_of_node(int node)
 static inline int
 node_distance(int from, int to)
 {
-	pr_debug("%s: TODO\n", __func__);
 	return (from == to ? LOCAL_DISTANCE : REMOTE_DISTANCE);
 }
 
