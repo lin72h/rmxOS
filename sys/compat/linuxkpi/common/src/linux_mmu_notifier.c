@@ -92,6 +92,12 @@ struct mmu_notifier_subscriptions {
 
 static MALLOC_DEFINE(M_LKPI_MMU, "lkpimmu", "LinuxKPI MMU notifiers");
 
+/* A page wired by hmm_range_fault() for a device. */
+struct lkpi_mni_hold {
+	vm_page_t		m;
+	bool			write;	/* the device may write it */
+};
+
 /*
  * Pages that hmm_range_fault() holds for devices: published in an interval
  * notifier's lkpi_held[] and not yet given back.  The same count that
@@ -236,12 +242,32 @@ linux_mmu_notifier_subscriptions_destroy(struct mm_struct *mm)
 	mm->notifier_subscriptions = NULL;
 }
 
+/*
+ * Give back a page that hmm_range_fault() wired for a device.
+ *
+ * Rule: a page the device may have written (held with HMM_PFN_WRITE) is
+ * marked dirty with vm_page_dirty() before vm_page_unwire().  The device
+ * writes by DMA, which sets no modified bit in any pmap, and the page may
+ * have been cleaned (msync(2), the laundry) while it was wired; without
+ * this its new contents could be dropped as clean.  Linux does the same
+ * with unpin_user_pages_dirty_lock().  Every path that unwires a hold
+ * comes through here: lkpi_mni_unhold() for invalidations and removal,
+ * and the cleanup of hmm_range_fault().
+ */
+static void
+lkpi_mni_hold_put(struct lkpi_mni_hold *h)
+{
+	if (h->write)
+		vm_page_dirty(h->m);
+	vm_page_unwire(h->m, PQ_ACTIVE);
+	h->m = NULL;
+}
+
 /* Drop the pages held by hmm_range_fault() for [start, end) of mni. */
 static void
 lkpi_mni_unhold(struct mmu_notifier_subscriptions *subs,
     struct mmu_interval_notifier *mni, unsigned long start, unsigned long end)
 {
-	vm_page_t m;
 	unsigned long base, i, first, last;
 
 	mtx_assert(&subs->lock, MA_OWNED);
@@ -251,10 +277,8 @@ lkpi_mni_unhold(struct mmu_notifier_subscriptions *subs,
 	first = atop(trunc_page(MAX(start, mni->interval_tree.start)) - base);
 	last = atop(MIN(end - 1, mni->interval_tree.last) - base);
 	for (i = first; i <= last; i++) {
-		m = mni->lkpi_held[i];
-		if (m != NULL) {
-			mni->lkpi_held[i] = NULL;
-			vm_page_unwire(m, PQ_ACTIVE);
+		if (mni->lkpi_held[i].m != NULL) {
+			lkpi_mni_hold_put(&mni->lkpi_held[i]);
 			atomic_subtract_long(&lkpi_hmm_held, 1);
 		}
 	}
@@ -658,7 +682,7 @@ mmu_interval_notifier_remove(struct mmu_interval_notifier *mni)
 {
 	struct mmu_notifier_subscriptions *subs;
 	struct mm_struct *mm;
-	vm_page_t *held;
+	struct lkpi_mni_hold *held;
 	unsigned long seq;
 
 	mm = mni->mm;
@@ -721,7 +745,8 @@ hmm_range_fault(struct hmm_range *range)
 	struct mmu_interval_notifier *mni;
 	struct vmspace *vm;
 	vm_map_t map;
-	vm_page_t m, *held, *pages;
+	struct lkpi_mni_hold *held, *pages, t;
+	vm_page_t m;
 	vm_offset_t va;
 	vm_prot_t prot;
 	unsigned long base, flags, i, npages, nheld, off, req;
@@ -793,7 +818,8 @@ hmm_range_fault(struct hmm_range *range)
 				continue;
 			}
 		}
-		pages[i] = m;
+		pages[i].m = m;
+		pages[i].write = (flags & HMM_PFN_WRITE) != 0;
 		range->hmm_pfns[i] = page_to_pfn(m) | flags;
 	}
 
@@ -811,22 +837,23 @@ hmm_range_fault(struct hmm_range *range)
 			error = -EBUSY;
 		} else {
 			for (i = 0; i < npages; i++) {
-				m = mni->lkpi_held[off + i];
+				t = mni->lkpi_held[off + i];
 				mni->lkpi_held[off + i] = pages[i];
-				if (pages[i] != NULL)
+				if (pages[i].m != NULL)
 					atomic_add_long(&lkpi_hmm_held, 1);
-				if (m != NULL)
+				if (t.m != NULL)
 					atomic_subtract_long(&lkpi_hmm_held, 1);
-				pages[i] = m;
+				pages[i] = t;
 			}
 		}
 		mtx_unlock(&subs->lock);
 	}
 	vmspace_free(vm);
 out:
+	/* New holds not published, or the old holds they replaced. */
 	for (i = 0; i < npages; i++) {
-		if (pages[i] != NULL)
-			vm_page_unwire(pages[i], PQ_ACTIVE);
+		if (pages[i].m != NULL)
+			lkpi_mni_hold_put(&pages[i]);
 	}
 	free(held, M_LKPI_MMU);
 	free(pages, M_LKPI_MMU);

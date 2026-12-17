@@ -53,6 +53,7 @@ struct mmu_notifier;
 struct mmu_notifier_range;
 struct mmu_interval_notifier;
 struct mmu_notifier_subscriptions;
+struct lkpi_mni_hold;
 
 enum mmu_notifier_event {
 	MMU_NOTIFY_UNMAP = 0,
@@ -107,7 +108,7 @@ struct mmu_interval_notifier {
 	unsigned long invalidate_seq;
 	/* LinuxKPI private, see linux_mmu_notifier.c. */
 	int lkpi_deferred_op;
-	struct vm_page **lkpi_held;
+	struct lkpi_mni_hold *lkpi_held;
 };
 
 static inline int
