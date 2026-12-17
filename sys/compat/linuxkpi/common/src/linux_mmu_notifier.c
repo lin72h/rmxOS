@@ -58,6 +58,7 @@
 #include <sys/mutex.h>
 #include <sys/proc.h>
 #include <sys/refcount.h>
+#include <sys/sysctl.h>
 
 #include <vm/vm.h>
 #include <vm/pmap.h>
@@ -90,6 +91,16 @@ struct mmu_notifier_subscriptions {
 };
 
 static MALLOC_DEFINE(M_LKPI_MMU, "lkpimmu", "LinuxKPI MMU notifiers");
+
+/*
+ * Pages that hmm_range_fault() holds for devices: published in an interval
+ * notifier's lkpi_held[] and not yet given back.  The same count that
+ * linux_hmm.c, the provider this file replaces, reported.
+ */
+static u_long lkpi_hmm_held;		/* atomic */
+SYSCTL_DECL(_compat_linuxkpi);
+SYSCTL_ULONG(_compat_linuxkpi, OID_AUTO, hmm_held_pages, CTLFLAG_RD,
+    &lkpi_hmm_held, 0, "Pages held for devices by hmm_range_fault()");
 
 static void lkpi_mn_vm_invalidate_start(struct vm_map_notifier *, vm_map_t,
     vm_offset_t, vm_offset_t, enum vm_map_notify_event);
@@ -244,6 +255,7 @@ lkpi_mni_unhold(struct mmu_notifier_subscriptions *subs,
 		if (m != NULL) {
 			mni->lkpi_held[i] = NULL;
 			vm_page_unwire(m, PQ_ACTIVE);
+			atomic_subtract_long(&lkpi_hmm_held, 1);
 		}
 	}
 }
@@ -801,6 +813,10 @@ hmm_range_fault(struct hmm_range *range)
 			for (i = 0; i < npages; i++) {
 				m = mni->lkpi_held[off + i];
 				mni->lkpi_held[off + i] = pages[i];
+				if (pages[i] != NULL)
+					atomic_add_long(&lkpi_hmm_held, 1);
+				if (m != NULL)
+					atomic_subtract_long(&lkpi_hmm_held, 1);
 				pages[i] = m;
 			}
 		}

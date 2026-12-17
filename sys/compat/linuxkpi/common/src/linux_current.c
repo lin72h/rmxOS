@@ -275,6 +275,13 @@ linux_mm_dtor(struct mm_struct *mm)
 {
 	struct lkpi_mm_entry *me;
 
+	/*
+	 * Before mm goes back to UMA: free its MMU notifier subscriptions
+	 * (unbound, nothing registered: each binding and each notifier
+	 * holds an mm_count reference), then remove its identity entry
+	 * from the borrowed-mm side table, so no kthread_use_mm() lookup
+	 * can find a freed mm.
+	 */
 	linux_mmu_notifier_subscriptions_destroy(mm);
 	mtx_lock(&lkpi_mm_mtx);
 	TAILQ_FOREACH(me, &lkpi_mm_hash[lkpi_mm_hash_of(mm)], link) {
