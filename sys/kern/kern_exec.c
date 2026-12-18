@@ -1294,6 +1294,12 @@ exec_new_vmspace(struct image_params *imgp, struct sysentvec *sv)
 	    vm_map_min(map) == sv_minuser &&
 	    vm_map_max(map) == sv->sv_maxuser &&
 	    cpu_exec_vmspace_reuse(p, map)) {
+		/*
+		 * The old image's address space goes away although the
+		 * vmspace stays: release its change notifiers first, as
+		 * vmspace_dofree() does.
+		 */
+		vm_map_notify_release(map);
 		exec_free_abi_mappings(p);
 		shmexit(vmspace);
 		pmap_remove_pages(vmspace_pmap(vmspace));

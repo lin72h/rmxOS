@@ -131,7 +131,6 @@ static void _vm_map_init(vm_map_t map, pmap_t pmap, vm_offset_t min,
 static void vm_map_entry_deallocate(vm_map_entry_t entry, boolean_t system_map);
 static void vm_map_entry_dispose(vm_map_t map, vm_map_entry_t entry);
 static void vm_map_entry_unwire(vm_map_t map, vm_map_entry_t entry);
-static void vm_map_notify_release(vm_map_t map);
 static int vm_map_growstack(vm_map_t map, vm_offset_t addr,
     vm_map_entry_t gap_entry);
 static void vm_map_pmap_enter(vm_map_t map, vm_offset_t addr, vm_prot_t prot,
@@ -948,9 +947,11 @@ vm_map_notifier_register(vm_map_t map, struct vm_map_notifier *n)
  *	vm_map_notifier_unregister:
  *
  *	Unregister a notifier that has not been released yet.  The caller
- *	must hold a reference on the map's vmspace, which guarantees that
- *	the notifier cannot be released concurrently.  Upon return, no
- *	invalidate callbacks for the notifier are in progress.
+ *	must hold a reference on the map's vmspace, and must make sure that
+ *	the notifier is not released concurrently: the reference prevents
+ *	the release at vmspace_dofree() but not the one at exec(2) (see
+ *	vm_map_notify_release()).  Upon return, no invalidate callbacks for
+ *	the notifier are in progress.
  */
 void
 vm_map_notifier_unregister(vm_map_t map, struct vm_map_notifier *n)
@@ -1012,13 +1013,18 @@ vm_map_notify_invalidate_end(vm_map_t map, vm_offset_t start,
 }
 
 /*
- * The address space is being destroyed: unregister every notifier and call
- * its release callback.  The callback is called without the map lock held
- * so that it may tear down the consumer's state without lock order
- * constraints against the map lock.  No new notifiers can be registered,
- * since the vmspace has no references left.
+ *	vm_map_notify_release:
+ *
+ *	The address space is being destroyed: unregister every notifier and
+ *	call its release callback.  The callback is called without the map
+ *	lock held so that it may tear down the consumer's state without lock
+ *	order constraints against the map lock.  Called from vmspace_dofree()
+ *	when the vmspace has no references left, and from exec_new_vmspace()
+ *	before it empties a vmspace that it reuses for the new image; there
+ *	the process is single-threaded and holds the only reference.  Either
+ *	way no new notifiers can be registered concurrently.
  */
-static void
+void
 vm_map_notify_release(vm_map_t map)
 {
 	struct vm_map_notifier *n;

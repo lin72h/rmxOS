@@ -246,13 +246,15 @@ struct vm_map {
  * map lock held shared.  They may sleep, but must not acquire the map
  * lock or fault on the map.
  *
- * release() is called once, without the map lock held, when the last
- * reference to the vmspace is dropped and the address space is being
- * torn down.  The notifier has been unregistered at that point and no
- * other callbacks follow.  Since register and unregister require a
- * reference on the vmspace, a consumer that may unregister concurrently
- * with release() must acquire that reference with
- * refcount_acquire_if_not_zero() and otherwise wait for release().
+ * release() is called once, without the map lock held, when the address
+ * space is torn down: when the last reference to the vmspace is dropped,
+ * or when exec(2) reuses the vmspace for a new image and is about to
+ * remove all of the old image's mappings (exec_new_vmspace()).  The
+ * notifier has been unregistered at that point and no other callbacks
+ * follow.  Register and unregister require a reference on the vmspace,
+ * which keeps it from being freed but, because of exec(2), not from being
+ * released: a consumer that may unregister concurrently with release()
+ * must serialize the two itself.
  */
 enum vm_map_notify_event {
 	VM_MAP_NOTIFY_UNMAP,	/* mappings are being removed */
@@ -552,6 +554,7 @@ void vm_map_init(vm_map_t, pmap_t, vm_offset_t, vm_offset_t);
 void vm_map_init_system(vm_map_t, pmap_t, vm_offset_t, vm_offset_t);
 void vm_map_notifier_register(vm_map_t, struct vm_map_notifier *);
 void vm_map_notifier_unregister(vm_map_t, struct vm_map_notifier *);
+void vm_map_notify_release(vm_map_t);
 int vm_map_insert (vm_map_t, vm_object_t, vm_ooffset_t, vm_offset_t, vm_offset_t, vm_prot_t, vm_prot_t, int);
 int vm_map_lookup (vm_map_t *, vm_offset_t, vm_prot_t, vm_map_entry_t *, vm_object_t *,
     vm_pindex_t *, vm_prot_t *, boolean_t *);

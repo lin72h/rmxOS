@@ -31,12 +31,17 @@
  * The notifier state of an mm_struct, struct mmu_notifier_subscriptions,
  * is allocated on first use and bound to the vmspace of the subscribing
  * process by registering a vm_map notifier on its map.  The binding holds
- * a reference on the mm_struct and lasts until the vmspace is torn down,
- * when the release callback runs the release() methods of the classic
- * notifiers, invalidates all interval notifiers with MMU_NOTIFY_RELEASE
- * and drops the reference.  The mm_struct of a process outlives exec(2);
- * the state is then bound again to the new vmspace on the next
- * subscription.
+ * a reference on the mm_struct and lasts until the address space is torn
+ * down: when the last reference to the vmspace is dropped (exit(2), or an
+ * exec(2) that replaces the vmspace), or when exec(2) keeps the vmspace
+ * for the new image (exec_new_vmspace() calls vm_map_notify_release()
+ * before it removes the old mappings).  The release callback then
+ * invalidates all interval notifiers with MMU_NOTIFY_RELEASE, runs the
+ * release() methods of the classic notifiers, and drops the reference,
+ * as Linux does when exec(2) or exit(2) puts the old mm.  The state is
+ * never bound again: after exec(2) the process gets a new mm_struct
+ * (linuxkpi_process_exec() drops the exec'ing thread's task), and the old
+ * one lives only as long as its notifiers hold it.
  *
  * Invalidations follow the sequence scheme of Linux mm/mmu_notifier.c:
  * invalidate_seq is odd while at least one invalidation is active.  While
@@ -472,8 +477,10 @@ lkpi_mn_vm_invalidate_end(struct vm_map_notifier *n, vm_map_t map __unused,
 }
 
 /*
- * The vmspace is being torn down, like Linux exit_mmap(): call the
- * release() methods, invalidate everything and unbind.
+ * The address space is being torn down, like Linux exit_mmap(): at exit,
+ * when the last reference to the vmspace goes, or at an exec(2) that
+ * keeps the vmspace (see the top of this file).  Invalidate everything,
+ * call the release() methods and unbind.
  */
 static void
 lkpi_mn_vm_release(struct vm_map_notifier *n, vm_map_t map __unused)
