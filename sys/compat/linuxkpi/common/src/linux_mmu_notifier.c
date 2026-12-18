@@ -58,12 +58,14 @@
 #include <sys/mutex.h>
 #include <sys/proc.h>
 #include <sys/refcount.h>
+#include <sys/rwlock.h>
 #include <sys/sysctl.h>
 
 #include <vm/vm.h>
 #include <vm/pmap.h>
 #include <vm/vm_extern.h>
 #include <vm/vm_map.h>
+#include <vm/vm_object.h>
 #include <vm/vm_page.h>
 
 #include <linux/hmm.h>
@@ -253,12 +255,31 @@ linux_mmu_notifier_subscriptions_destroy(struct mm_struct *mm)
  * with unpin_user_pages_dirty_lock().  Every path that unwires a hold
  * comes through here: lkpi_mni_unhold() for invalidations and removal,
  * and the cleanup of hmm_range_fault().
+ *
+ * Only a page that is still all valid is marked dirty.  A wired page
+ * stays in its object when the object drops it, for instance when the
+ * file behind a MAP_SHARED mapping is truncated past it:
+ * vm_object_page_remove() then makes it invalid and clean, and nothing
+ * tells the hold.  A page the file no longer has has no contents to keep,
+ * and vm_page_dirty() requires an all-valid page.  The test and the store
+ * are made under the object lock, which vm_object_page_remove() holds
+ * while it invalidates the page.
  */
 static void
 lkpi_mni_hold_put(struct lkpi_mni_hold *h)
 {
-	if (h->write)
-		vm_page_dirty(h->m);
+	vm_object_t object;
+
+	if (h->write) {
+		object = atomic_load_ptr(&h->m->object);
+		if (object != NULL) {
+			VM_OBJECT_WLOCK(object);
+			if (h->m->object == object &&
+			    vm_page_all_valid(h->m))
+				vm_page_dirty(h->m);
+			VM_OBJECT_WUNLOCK(object);
+		}
+	}
 	vm_page_unwire(h->m, PQ_ACTIVE);
 	h->m = NULL;
 }
