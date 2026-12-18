@@ -86,6 +86,16 @@
 #define	LKPI_MNI_DEFER_INSERT	1
 #define	LKPI_MNI_DEFER_REMOVE	2
 
+/*
+ * A thread running methods of the notifiers of an mm, from the start to
+ * the end of one walk.  Kept with INVARIANTS only, to catch
+ * mmu_notifier_unregister() called from such a method.
+ */
+struct lkpi_mn_walker {
+	SLIST_ENTRY(lkpi_mn_walker) link;
+	struct thread		*td;
+};
+
 struct mmu_notifier_subscriptions {
 	struct mtx		lock;
 	struct mm_struct	*mm;		/* (c) */
@@ -99,6 +109,7 @@ struct mmu_notifier_subscriptions {
 	struct hlist_head	deferred;	/* (l) deferred itree changes */
 	struct hlist_head	list;		/* (a) classic notifiers */
 	struct hlist_head	pending;	/* (l) classic, unlisted */
+	SLIST_HEAD(, lkpi_mn_walker) walkers;	/* (l) INVARIANTS only */
 };
 
 static MALLOC_DEFINE(M_LKPI_MMU, "lkpimmu", "LinuxKPI MMU notifiers");
@@ -167,6 +178,7 @@ lkpi_mn_subscribe(struct mm_struct *mm,
 		INIT_HLIST_HEAD(&subs->deferred);
 		INIT_HLIST_HEAD(&subs->list);
 		INIT_HLIST_HEAD(&subs->pending);
+		SLIST_INIT(&subs->walkers);
 		if (atomic_cmpset_rel_ptr(
 		    (volatile uintptr_t *)&mm->notifier_subscriptions,
 		    (uintptr_t)NULL, (uintptr_t)subs) == 0) {
@@ -251,7 +263,7 @@ linux_mmu_notifier_subscriptions_destroy(struct mm_struct *mm)
 	    ("%s: subscriptions %p of mm %p in use", __func__, subs, mm));
 	KASSERT(RB_EMPTY_ROOT(&subs->itree.rb_root) &&
 	    hlist_empty(&subs->deferred) && hlist_empty(&subs->list) &&
-	    hlist_empty(&subs->pending),
+	    hlist_empty(&subs->pending) && SLIST_EMPTY(&subs->walkers),
 	    ("%s: subscriptions %p of mm %p not empty", __func__, subs, mm));
 	mtx_destroy(&subs->lock);
 	free(subs, M_LKPI_MMU);
@@ -332,6 +344,45 @@ lkpi_mn_invalidate_begin(struct mmu_notifier_subscriptions *subs)
 	MPASS((seq & 1) != 0);
 	return (seq);
 }
+
+static void
+lkpi_mn_walk_enter(struct mmu_notifier_subscriptions *subs __unused,
+    struct lkpi_mn_walker *w __unused)
+{
+#ifdef INVARIANTS
+	w->td = curthread;
+	mtx_lock(&subs->lock);
+	SLIST_INSERT_HEAD(&subs->walkers, w, link);
+	mtx_unlock(&subs->lock);
+#endif
+}
+
+static void
+lkpi_mn_walk_exit(struct mmu_notifier_subscriptions *subs __unused,
+    struct lkpi_mn_walker *w __unused)
+{
+#ifdef INVARIANTS
+	mtx_lock(&subs->lock);
+	SLIST_REMOVE(&subs->walkers, w, lkpi_mn_walker, link);
+	mtx_unlock(&subs->lock);
+#endif
+}
+
+#ifdef INVARIANTS
+/* Whether the calling thread is running methods of the notifiers of subs. */
+static bool
+lkpi_mn_walking(struct mmu_notifier_subscriptions *subs)
+{
+	struct lkpi_mn_walker *w;
+
+	mtx_assert(&subs->lock, MA_OWNED);
+	SLIST_FOREACH(w, &subs->walkers, link) {
+		if (w->td == curthread)
+			return (true);
+	}
+	return (false);
+}
+#endif
 
 static void
 lkpi_mn_free_rcu(struct rcu_head *rcu)
@@ -439,6 +490,7 @@ lkpi_mn_vm_invalidate_start(struct vm_map_notifier *n, vm_map_t map __unused,
 {
 	struct mmu_notifier_subscriptions *subs;
 	struct mmu_notifier_range range;
+	struct lkpi_mn_walker w;
 	struct mmu_notifier *mn;
 	unsigned long seq;
 	int error;
@@ -452,6 +504,7 @@ lkpi_mn_vm_invalidate_start(struct vm_map_notifier *n, vm_map_t map __unused,
 		.event = lkpi_mn_event(event),
 	};
 	seq = lkpi_mn_invalidate_begin(subs);
+	lkpi_mn_walk_enter(subs, &w);
 	hlist_for_each_entry(mn, &subs->list, hlist) {
 		if (mn->ops->invalidate_range_start != NULL) {
 			error = mn->ops->invalidate_range_start(mn, &range);
@@ -460,6 +513,7 @@ lkpi_mn_vm_invalidate_start(struct vm_map_notifier *n, vm_map_t map __unused,
 		}
 	}
 	lkpi_mn_invalidate_itree(subs, &range, seq);
+	lkpi_mn_walk_exit(subs, &w);
 }
 
 static void
@@ -468,6 +522,7 @@ lkpi_mn_vm_invalidate_end(struct vm_map_notifier *n, vm_map_t map __unused,
 {
 	struct mmu_notifier_subscriptions *subs;
 	struct mmu_notifier_range range;
+	struct lkpi_mn_walker w;
 	struct mmu_notifier *mn;
 
 	subs = __containerof(n, struct mmu_notifier_subscriptions, vmn);
@@ -478,10 +533,12 @@ lkpi_mn_vm_invalidate_end(struct vm_map_notifier *n, vm_map_t map __unused,
 		.flags = MMU_NOTIFIER_RANGE_BLOCKABLE,
 		.event = lkpi_mn_event(event),
 	};
+	lkpi_mn_walk_enter(subs, &w);
 	hlist_for_each_entry(mn, &subs->list, hlist) {
 		if (mn->ops->invalidate_range_end != NULL)
 			mn->ops->invalidate_range_end(mn, &range);
 	}
+	lkpi_mn_walk_exit(subs, &w);
 	lkpi_mn_invalidate_end(subs, false);
 }
 
@@ -496,6 +553,7 @@ lkpi_mn_vm_release(struct vm_map_notifier *n, vm_map_t map __unused)
 {
 	struct mmu_notifier_subscriptions *subs;
 	struct mmu_notifier_range range;
+	struct lkpi_mn_walker w;
 	struct mmu_notifier *mn;
 	struct mm_struct *mm;
 	unsigned long seq;
@@ -519,11 +577,13 @@ lkpi_mn_vm_release(struct vm_map_notifier *n, vm_map_t map __unused)
 	 * their owners still exist when the invalidate callbacks run.
 	 */
 	seq = lkpi_mn_invalidate_begin(subs);
+	lkpi_mn_walk_enter(subs, &w);
 	lkpi_mn_invalidate_itree(subs, &range, seq);
 	hlist_for_each_entry(mn, &subs->list, hlist) {
 		if (mn->ops->release != NULL)
 			mn->ops->release(mn, mm);
 	}
+	lkpi_mn_walk_exit(subs, &w);
 	lkpi_mn_invalidate_end(subs, true);
 	mmdrop(mm);
 }
@@ -562,8 +622,18 @@ mmu_notifier_register(struct mmu_notifier *mn, struct mm_struct *mm)
 
 /*
  * Unregister a notifier registered with mmu_notifier_register().  Like on
- * Linux, release() is called unless it already was.  Upon return no
- * methods of the notifier are running.
+ * Linux, release() is called unless it already was, and only once: the
+ * notifier is unlisted under the subscription lock before this function
+ * calls release(), so a release of the address space that starts
+ * meanwhile (lkpi_mn_vm_release(), at exit or exec) does not see it.  The
+ * list cannot change while an invalidation or a release walks it, so
+ * while one is active this waits for its end first; a release unlists the
+ * notifier after calling release(), and then it is not called again.  Upon
+ * return no methods of the notifier are running.
+ *
+ * Must not be called from a method of a notifier of the same mm: it would
+ * wait for its own walk to end, as Linux would in synchronize_srcu().
+ * With INVARIANTS that is asserted.
  */
 void
 mmu_notifier_unregister(struct mmu_notifier *mn, struct mm_struct *mm)
@@ -574,19 +644,19 @@ mmu_notifier_unregister(struct mmu_notifier *mn, struct mm_struct *mm)
 
 	subs = lkpi_mn_subscriptions(mm);
 	mtx_lock(&subs->lock);
-	listed = !hlist_unhashed(&mn->hlist);
-	mtx_unlock(&subs->lock);
-	if (listed && mn->ops->release != NULL)
-		mn->ops->release(mn, mm);
-
-	mtx_lock(&subs->lock);
+	KASSERT(!lkpi_mn_walking(subs),
+	    ("%s: notifier %p of mm %p unregistered from a notifier method",
+	    __func__, mn, mm));
 	while (!hlist_unhashed(&mn->hlist) && subs->active > 0) {
 		seq = subs->invalidate_seq;
 		while (subs->invalidate_seq == seq)
 			mtx_sleep(subs, &subs->lock, 0, "lkpimnu", 0);
 	}
+	listed = !hlist_unhashed(&mn->hlist);
 	hlist_del_init(&mn->hlist);
 	mtx_unlock(&subs->lock);
+	if (listed && mn->ops->release != NULL)
+		mn->ops->release(mn, mm);
 	mmdrop(mm);
 }
 
