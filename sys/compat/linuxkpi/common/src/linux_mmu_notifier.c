@@ -273,39 +273,17 @@ linux_mmu_notifier_subscriptions_destroy(struct mm_struct *mm)
 /*
  * Give back a page that hmm_range_fault() wired for a device.
  *
- * Rule: a page the device may have written (held with HMM_PFN_WRITE) is
- * marked dirty with vm_page_dirty() before vm_page_unwire().  The device
- * writes by DMA, which sets no modified bit in any pmap, and the page may
- * have been cleaned (msync(2), the laundry) while it was wired; without
- * this its new contents could be dropped as clean.  Linux does the same
- * with unpin_user_pages_dirty_lock().  Every path that unwires a hold
- * comes through here: lkpi_mni_unhold() for invalidations and removal,
- * and the cleanup of hmm_range_fault().
- *
- * Only a page that is still all valid is marked dirty.  A wired page
- * stays in its object when the object drops it, for instance when the
- * file behind a MAP_SHARED mapping is truncated past it:
- * vm_object_page_remove() then makes it invalid and clean, and nothing
- * tells the hold.  A page the file no longer has has no contents to keep,
- * and vm_page_dirty() requires an all-valid page.  The test and the store
- * are made under the object lock, which vm_object_page_remove() holds
- * while it invalidates the page.
+ * A page the device may have written (held with HMM_PFN_WRITE) is marked
+ * dirty by lkpi_page_dirty_held() before vm_page_unwire(); that function
+ * states the rule.  Every path that unwires a hold comes through here:
+ * lkpi_mni_unhold() for invalidations and removal, and the cleanup of
+ * hmm_range_fault().
  */
 static void
 lkpi_mni_hold_put(struct lkpi_mni_hold *h)
 {
-	vm_object_t object;
-
-	if (h->write) {
-		object = atomic_load_ptr(&h->m->object);
-		if (object != NULL) {
-			VM_OBJECT_WLOCK(object);
-			if (h->m->object == object &&
-			    vm_page_all_valid(h->m))
-				vm_page_dirty(h->m);
-			VM_OBJECT_WUNLOCK(object);
-		}
-	}
+	if (h->write)
+		lkpi_page_dirty_held(h->m);
 	vm_page_unwire(h->m, PQ_ACTIVE);
 	h->m = NULL;
 }

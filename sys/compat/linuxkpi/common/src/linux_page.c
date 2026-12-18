@@ -170,6 +170,151 @@ _linux_free_kmem(vm_offset_t addr, unsigned int order)
 	kmem_free((void *)addr, size);
 }
 
+/*
+ * Rule for user pages wired for a device: a page the device may have
+ * written is marked dirty with vm_page_dirty() before its wiring is
+ * dropped.  The device writes by DMA, which sets no modified bit in any
+ * pmap, and the page may have been cleaned (msync(2), the laundry) while
+ * it was wired; without this its new contents could be dropped as clean.
+ * Linux does the same with unpin_user_pages_dirty_lock().  The holds of
+ * hmm_range_fault() (lkpi_mni_hold_put()) and the writable pins of
+ * get_user_pages() and its variants (lkpi_gup_unpin()) follow it.
+ *
+ * Only a page that is still all valid and in its object is marked dirty.
+ * A wired page stays in its object when the object drops it, for instance
+ * when the file behind a MAP_SHARED mapping is truncated past it:
+ * vm_object_page_remove() then makes it invalid and clean, and nothing
+ * tells the holder.  A page the file no longer has has no contents to
+ * keep, and vm_page_dirty() requires an all-valid page.  The test and the
+ * store are made under the object lock, which vm_object_page_remove()
+ * holds while it invalidates the page; the page is read again under it,
+ * since it may have left the object before the lock was taken.
+ */
+void
+lkpi_page_dirty_held(struct page *page)
+{
+	vm_object_t object;
+	vm_page_t m;
+
+	m = page;
+	object = atomic_load_ptr(&m->object);
+	if (object == NULL)
+		return;
+	VM_OBJECT_WLOCK(object);
+	if (m->object == object && vm_page_all_valid(m))
+		vm_page_dirty(m);
+	VM_OBJECT_WUNLOCK(object);
+}
+
+/*
+ * User pages pinned writable by get_user_pages() and its variants, so that
+ * the pin's release follows the dirty rule above: put_page(),
+ * unpin_user_page(s)() and release_pages() all end in linux_free_pages(),
+ * which also frees kernel pages and cannot tell a pin from another
+ * wiring.  A page is entered when it is pinned writable and stays entered
+ * while it is wired: each release of a wiring while it is entered applies
+ * the rule (a read-only pin released beside a writable one only dirties
+ * the page early), and the entry goes when the page is no longer wired.
+ */
+struct lkpi_gup_wpage {
+	struct hlist_node	link;
+	vm_page_t		m;
+};
+
+#define	LKPI_GUP_HASH_SIZE	256
+
+static struct hlist_head lkpi_gup_hash[LKPI_GUP_HASH_SIZE];
+static struct mtx lkpi_gup_mtx;
+MTX_SYSINIT(lkpi_gup, &lkpi_gup_mtx, "lkpigup", MTX_DEF);
+static MALLOC_DEFINE(M_LKPI_GUP, "lkpigup", "LinuxKPI writable user pins");
+
+static u_int lkpi_gup_wpages;		/* entries; read without the lock */
+SYSCTL_DECL(_compat_linuxkpi);
+SYSCTL_UINT(_compat_linuxkpi, OID_AUTO, gup_write_pages, CTLFLAG_RD,
+    &lkpi_gup_wpages, 0,
+    "Wired pages pinned writable by get_user_pages()");
+
+static u_int
+lkpi_gup_hash_of(vm_page_t m)
+{
+	return (((uintptr_t)m / sizeof(*m)) % LKPI_GUP_HASH_SIZE);
+}
+
+static struct lkpi_gup_wpage *
+lkpi_gup_lookup(vm_page_t m)
+{
+	struct lkpi_gup_wpage *e;
+
+	mtx_assert(&lkpi_gup_mtx, MA_OWNED);
+	hlist_for_each_entry(e, &lkpi_gup_hash[lkpi_gup_hash_of(m)], link) {
+		if (e->m == m)
+			return (e);
+	}
+	return (NULL);
+}
+
+/*
+ * Enter pages[0 .. n - 1], just pinned writable.  With M_NOWAIT a page that
+ * cannot be entered is unwired with the ones after it; return the number
+ * of pages that stay pinned.
+ */
+static int
+lkpi_gup_record(struct page **pages, int n, int mflags)
+{
+	struct lkpi_gup_wpage *e;
+	int i, j;
+
+	for (i = 0; i < n; i++) {
+		e = malloc(sizeof(*e), M_LKPI_GUP, mflags | M_ZERO);
+		if (e == NULL) {
+			for (j = i; j < n; j++)
+				vm_page_unwire(pages[j], PQ_ACTIVE);
+			return (i);
+		}
+		e->m = pages[i];
+		mtx_lock(&lkpi_gup_mtx);
+		if (lkpi_gup_lookup(pages[i]) == NULL) {
+			hlist_add_head(&e->link,
+			    &lkpi_gup_hash[lkpi_gup_hash_of(pages[i])]);
+			lkpi_gup_wpages++;
+			e = NULL;
+		}
+		mtx_unlock(&lkpi_gup_mtx);
+		free(e, M_LKPI_GUP);
+	}
+	return (n);
+}
+
+/* Drop one wiring of a managed page, with the rule if it is entered. */
+static void
+lkpi_gup_unpin(vm_page_t m)
+{
+	struct lkpi_gup_wpage *e;
+
+	mtx_lock(&lkpi_gup_mtx);
+	e = lkpi_gup_lookup(m);
+	mtx_unlock(&lkpi_gup_mtx);
+	if (e == NULL) {
+		vm_page_unwire(m, PQ_ACTIVE);
+		return;
+	}
+	lkpi_page_dirty_held(m);
+	vm_page_unwire(m, PQ_ACTIVE);
+	/*
+	 * A pin taken meanwhile wires the page before it looks the page up,
+	 * so the entry is not removed under it.
+	 */
+	mtx_lock(&lkpi_gup_mtx);
+	e = lkpi_gup_lookup(m);
+	if (e != NULL && !vm_page_wired(m)) {
+		hlist_del(&e->link);
+		lkpi_gup_wpages--;
+	} else
+		e = NULL;
+	mtx_unlock(&lkpi_gup_mtx);
+	free(e, M_LKPI_GUP);
+}
+
 void
 linux_free_pages(struct page *page, unsigned int order)
 {
@@ -193,7 +338,10 @@ linux_free_pages(struct page *page, unsigned int order)
 			 * or not here.
 			 */
 			if ((pgo->oflags & VPO_UNMANAGED) == 0) {
-				vm_page_unwire(pgo, PQ_ACTIVE);
+				if (atomic_load_int(&lkpi_gup_wpages) != 0)
+					lkpi_gup_unpin(pgo);
+				else
+					vm_page_unwire(pgo, PQ_ACTIVE);
 			} else {
 				if (vm_page_unwire_noq(pgo))
 					vm_page_free(pgo);
@@ -259,7 +407,11 @@ linux_get_user_pages_internal(vm_map_t map, unsigned long start, int nr_pages,
 	prot = write ? (VM_PROT_READ | VM_PROT_WRITE) : VM_PROT_READ;
 	len = ptoa((vm_offset_t)nr_pages);
 	count = vm_fault_quick_hold_pages(map, start, len, prot, pages, nr_pages);
-	return (count == -1 ? -EFAULT : nr_pages);
+	if (count == -1)
+		return (-EFAULT);
+	if (write)
+		(void)lkpi_gup_record(pages, nr_pages, M_WAITOK);
+	return (nr_pages);
 }
 
 int
@@ -301,6 +453,9 @@ __get_user_pages_fast(unsigned long start, int nr_pages, int write,
 			 */
 			vm_page_dirty(*mp);
 		}
+		if ((prot & VM_PROT_WRITE) != 0 &&
+		    lkpi_gup_record(mp, 1, M_NOWAIT) == 0)
+			break;
 	}
 	return (count);
 }

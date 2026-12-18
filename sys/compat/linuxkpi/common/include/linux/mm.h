@@ -411,6 +411,13 @@ pin_user_pages_remote(struct task_struct *task, struct mm_struct *mm,
 #define	unpin_user_page(page) put_page(page)
 #define	unpin_user_pages(pages, npages) release_pages(pages, npages)
 
+/*
+ * Mark dirty a user page that a device may have written while it was
+ * wired for the device, if it still holds contents of its object (see
+ * linux_page.c).  Call it before the wiring is dropped.
+ */
+void lkpi_page_dirty_held(struct page *page);
+
 #define	copy_highpage(to, from) pmap_copy_page(from, to)
 
 static inline pgprot_t
