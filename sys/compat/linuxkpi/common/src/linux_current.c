@@ -125,7 +125,34 @@ lkpi_kmm_hash_of(const struct thread *td)
 	return (((uintptr_t)td >> 6) % LKPI_KMM_HASH_SIZE);
 }
 
-/* check if another thread already has a mm_struct */
+/*
+ * Whether mm stood for an address space that is gone: its identity entry
+ * was invalidated by lkpi_mm_invalidate_proc() at exec(2) or exit.
+ */
+static bool
+lkpi_mm_retired(struct mm_struct *mm)
+{
+	struct lkpi_mm_entry *me;
+	bool retired;
+
+	retired = false;
+	mtx_lock(&lkpi_mm_mtx);
+	TAILQ_FOREACH(me, &lkpi_mm_hash[lkpi_mm_hash_of(mm)], link) {
+		if (me->mm == mm) {
+			retired = me->vmspace == NULL;
+			break;
+		}
+	}
+	mtx_unlock(&lkpi_mm_mtx);
+	return (retired);
+}
+
+/*
+ * Check if another thread already has a mm_struct.  At exec(2) the other
+ * threads of the old image keep their tasks, and the old mm, until they
+ * exit in post_execve(); the new image must not be given that mm, whose
+ * MMU notifier subscriptions were released with the old address space.
+ */
 static struct mm_struct *
 find_other_mm(struct proc *p)
 {
@@ -139,7 +166,7 @@ find_other_mm(struct proc *p)
 		if (ts == NULL)
 			continue;
 		mm = ts->mm;
-		if (mm == NULL)
+		if (mm == NULL || lkpi_mm_retired(mm))
 			continue;
 		/* try to share other mm_struct */
 		if (atomic_inc_not_zero(&mm->mm_users))

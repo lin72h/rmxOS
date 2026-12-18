@@ -40,8 +40,11 @@
  * release() methods of the classic notifiers, and drops the reference,
  * as Linux does when exec(2) or exit(2) puts the old mm.  The state is
  * never bound again: after exec(2) the process gets a new mm_struct
- * (linuxkpi_process_exec() drops the exec'ing thread's task), and the old
- * one lives only as long as its notifiers hold it.
+ * (linuxkpi_process_exec() drops the exec'ing thread's task and retires
+ * the old mm, so that no thread that allocates a task later is given it,
+ * see find_other_mm()), and lkpi_mn_subscribe() refuses subscriptions that
+ * were released.  The old mm lives only as long as its notifiers, and the
+ * other threads of the old image until they exit, hold it.
  *
  * Invalidations follow the sequence scheme of Linux mm/mmu_notifier.c:
  * invalidate_seq is odd while at least one invalidation is active.  While
@@ -89,6 +92,7 @@ struct mmu_notifier_subscriptions {
 	struct vm_map_notifier	vmn;
 	struct vmspace		*vm;		/* (l) bound vmspace */
 	bool			binding;	/* (l) */
+	bool			released;	/* (l) never bound again */
 	u_int			active;		/* (l) active invalidations */
 	unsigned long		invalidate_seq;	/* (l) odd while active */
 	struct rb_root_cached	itree;		/* (a) interval notifiers */
@@ -179,6 +183,11 @@ lkpi_mn_subscribe(struct mm_struct *mm,
 		mtx_unlock(&subs->lock);
 		*subsp = subs;
 		return (0);
+	}
+	if (subs->released) {
+		/* The address space of mm was torn down. */
+		mtx_unlock(&subs->lock);
+		return (-EINVAL);
 	}
 	p = curproc;
 	if (current->mm != mm || (p->p_flag & P_SYSTEM) != 0) {
@@ -502,6 +511,7 @@ lkpi_mn_vm_release(struct vm_map_notifier *n, vm_map_t map __unused)
 	};
 	mtx_lock(&subs->lock);
 	subs->vm = NULL;
+	subs->released = true;
 	mtx_unlock(&subs->lock);
 	/*
 	 * As in Linux __mmu_notifier_release(), the interval notifiers are
