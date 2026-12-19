@@ -207,23 +207,25 @@ lkpi_page_dirty_held(struct page *page)
 }
 
 /*
- * User pages pinned writable by get_user_pages() and its variants, so that
- * the pin's release follows the dirty rule above: put_page(),
+ * User pages pinned by get_user_pages() and its variants, so that a writable
+ * pin's release follows the dirty rule above.  put_page(),
  * unpin_user_page(s)() and release_pages() all end in linux_free_pages(),
- * which also frees kernel pages and cannot tell a pin from another
- * wiring.  A page is entered when it is pinned writable, and the entry
- * counts its writable pins: each release of a wiring of an entered page
- * applies the rule and takes one count, and the entry goes at zero, or
- * once the page is no longer wired.  So a page that stays wired another
- * way (mlock(2), hmm_range_fault()) does not keep an entry after its pins
- * (validator1 op-070 F2-070).  Limit: a read-only pin released beside a
- * writable one dirties the page early and takes a count; with one
- * writable pin, that pin's own release then finds no entry.
+ * which also frees kernel pages and cannot tell one pin of a page from
+ * another, a writable one from a read-only one.  So every pin enters its
+ * page, read-only ones included, and the entry counts them; write is set
+ * once any of them is writable and stays set.  Each release of a wiring of
+ * an entered page takes one count and, while write is set, applies the
+ * rule; the entry goes at zero.  The last pin's release therefore dirties
+ * the page whatever the order of the releases, and a pin released early
+ * dirties it early, which is safe (validator1 op-079 F4-079).  A page that
+ * stays wired another way (mlock(2), hmm_range_fault()) keeps no entry
+ * after its pins (op-070 F2-070).
  */
-struct lkpi_gup_wpage {
+struct lkpi_gup_page {
 	struct hlist_node	link;
 	vm_page_t		m;
-	u_int			pins;	/* writable pins */
+	u_int			pins;	/* get_user_pages() pins */
+	bool			write;	/* one of them was writable */
 };
 
 #define	LKPI_GUP_HASH_SIZE	256
@@ -231,9 +233,10 @@ struct lkpi_gup_wpage {
 static struct hlist_head lkpi_gup_hash[LKPI_GUP_HASH_SIZE];
 static struct mtx lkpi_gup_mtx;
 MTX_SYSINIT(lkpi_gup, &lkpi_gup_mtx, "lkpigup", MTX_DEF);
-static MALLOC_DEFINE(M_LKPI_GUP, "lkpigup", "LinuxKPI writable user pins");
+static MALLOC_DEFINE(M_LKPI_GUP, "lkpigup", "LinuxKPI user pins");
 
-static u_int lkpi_gup_wpages;		/* entries; read without the lock */
+static u_int lkpi_gup_pages;		/* entries; read without the lock */
+static u_int lkpi_gup_wpages;		/* entries with write set */
 SYSCTL_DECL(_compat_linuxkpi);
 SYSCTL_UINT(_compat_linuxkpi, OID_AUTO, gup_write_pages, CTLFLAG_RD,
     &lkpi_gup_wpages, 0,
@@ -245,10 +248,10 @@ lkpi_gup_hash_of(vm_page_t m)
 	return (((uintptr_t)m / sizeof(*m)) % LKPI_GUP_HASH_SIZE);
 }
 
-static struct lkpi_gup_wpage *
+static struct lkpi_gup_page *
 lkpi_gup_lookup(vm_page_t m)
 {
-	struct lkpi_gup_wpage *e;
+	struct lkpi_gup_page *e;
 
 	mtx_assert(&lkpi_gup_mtx, MA_OWNED);
 	hlist_for_each_entry(e, &lkpi_gup_hash[lkpi_gup_hash_of(m)], link) {
@@ -259,14 +262,14 @@ lkpi_gup_lookup(vm_page_t m)
 }
 
 /*
- * Enter pages[0 .. n - 1], just pinned writable.  With M_NOWAIT a page that
+ * Enter pages[0 .. n - 1], just pinned.  With M_NOWAIT a page that
  * cannot be entered is unwired with the ones after it; return the number
  * of pages that stay pinned.
  */
 static int
-lkpi_gup_record(struct page **pages, int n, int mflags)
+lkpi_gup_record(struct page **pages, int n, int mflags, bool write)
 {
-	struct lkpi_gup_wpage *e, *f;
+	struct lkpi_gup_page *e, *f;
 	int i, j;
 
 	for (i = 0; i < n; i++) {
@@ -278,15 +281,23 @@ lkpi_gup_record(struct page **pages, int n, int mflags)
 		}
 		e->m = pages[i];
 		e->pins = 1;
+		e->write = write;
 		mtx_lock(&lkpi_gup_mtx);
 		f = lkpi_gup_lookup(pages[i]);
 		if (f == NULL) {
 			hlist_add_head(&e->link,
 			    &lkpi_gup_hash[lkpi_gup_hash_of(pages[i])]);
-			lkpi_gup_wpages++;
+			lkpi_gup_pages++;
+			if (write)
+				lkpi_gup_wpages++;
 			e = NULL;
-		} else
+		} else {
 			f->pins++;
+			if (write && !f->write) {
+				f->write = true;
+				lkpi_gup_wpages++;
+			}
+		}
 		mtx_unlock(&lkpi_gup_mtx);
 		free(e, M_LKPI_GUP);
 	}
@@ -297,32 +308,24 @@ lkpi_gup_record(struct page **pages, int n, int mflags)
 static void
 lkpi_gup_unpin(vm_page_t m)
 {
-	struct lkpi_gup_wpage *e;
+	struct lkpi_gup_page *e;
+	bool dirty;
 
 	mtx_lock(&lkpi_gup_mtx);
 	e = lkpi_gup_lookup(m);
-	mtx_unlock(&lkpi_gup_mtx);
-	if (e == NULL) {
-		vm_page_unwire(m, PQ_ACTIVE);
-		return;
-	}
-	lkpi_page_dirty_held(m);
-	vm_page_unwire(m, PQ_ACTIVE);
-	/*
-	 * A pin taken meanwhile wires the page before it looks the page up,
-	 * so the entry is not removed under it while the page is wired.
-	 */
-	mtx_lock(&lkpi_gup_mtx);
-	e = lkpi_gup_lookup(m);
-	if (e != NULL && e->pins > 0)
-		e->pins--;
-	if (e != NULL && (e->pins == 0 || !vm_page_wired(m))) {
+	dirty = e != NULL && e->write;
+	if (e != NULL && --e->pins == 0) {
 		hlist_del(&e->link);
-		lkpi_gup_wpages--;
+		lkpi_gup_pages--;
+		if (dirty)
+			lkpi_gup_wpages--;
 	} else
 		e = NULL;
 	mtx_unlock(&lkpi_gup_mtx);
 	free(e, M_LKPI_GUP);
+	if (dirty)
+		lkpi_page_dirty_held(m);
+	vm_page_unwire(m, PQ_ACTIVE);
 }
 
 void
@@ -348,7 +351,7 @@ linux_free_pages(struct page *page, unsigned int order)
 			 * or not here.
 			 */
 			if ((pgo->oflags & VPO_UNMANAGED) == 0) {
-				if (atomic_load_int(&lkpi_gup_wpages) != 0)
+				if (atomic_load_int(&lkpi_gup_pages) != 0)
 					lkpi_gup_unpin(pgo);
 				else
 					vm_page_unwire(pgo, PQ_ACTIVE);
@@ -419,8 +422,7 @@ linux_get_user_pages_internal(vm_map_t map, unsigned long start, int nr_pages,
 	count = vm_fault_quick_hold_pages(map, start, len, prot, pages, nr_pages);
 	if (count == -1)
 		return (-EFAULT);
-	if (write)
-		(void)lkpi_gup_record(pages, nr_pages, M_WAITOK);
+	(void)lkpi_gup_record(pages, nr_pages, M_WAITOK, write);
 	return (nr_pages);
 }
 
@@ -463,8 +465,7 @@ __get_user_pages_fast(unsigned long start, int nr_pages, int write,
 			 */
 			vm_page_dirty(*mp);
 		}
-		if ((prot & VM_PROT_WRITE) != 0 &&
-		    lkpi_gup_record(mp, 1, M_NOWAIT) == 0)
+		if (lkpi_gup_record(mp, 1, M_NOWAIT, write) == 0)
 			break;
 	}
 	return (count);
