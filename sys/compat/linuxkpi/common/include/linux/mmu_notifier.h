@@ -180,5 +180,6 @@ mmu_interval_check_retry(struct mmu_interval_notifier *mni, unsigned long seq)
 }
 
 void	linux_mmu_notifier_subscriptions_destroy(struct mm_struct *);
+bool	linux_mmu_notifier_released(struct mm_struct *);
 
 #endif /* _LINUXKPI_LINUX_MMU_NOTIFIER_H_ */

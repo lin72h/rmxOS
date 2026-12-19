@@ -131,7 +131,11 @@ lkpi_kmm_hash_of(const struct thread *td)
 
 /*
  * Whether mm stood for an address space that is gone: its identity entry
- * was invalidated by lkpi_mm_invalidate_proc() at exec(2) or exit.
+ * was invalidated by lkpi_mm_invalidate_proc() at exec(2) or exit, or its
+ * MMU notifier subscriptions were released.  The second covers an mm that
+ * never got an identity entry (its allocation may fail where the thread
+ * cannot sleep), whose release is the fact the entry stands for
+ * (validator1 op-070 F3-070).
  */
 static bool
 lkpi_mm_retired(struct mm_struct *mm)
@@ -148,7 +152,7 @@ lkpi_mm_retired(struct mm_struct *mm)
 		}
 	}
 	mtx_unlock(&lkpi_mm_mtx);
-	return (retired);
+	return (retired || linux_mmu_notifier_released(mm));
 }
 
 /*

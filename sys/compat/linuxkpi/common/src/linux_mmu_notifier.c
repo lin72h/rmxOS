@@ -259,6 +259,26 @@ linux_mm_vmspace_acquire(struct mm_struct *mm)
 	return (vm);
 }
 
+/*
+ * Whether the address space of mm was torn down (its subscriptions were
+ * released at exit or exec), for an mm that has subscriptions.
+ */
+bool
+linux_mmu_notifier_released(struct mm_struct *mm)
+{
+	struct mmu_notifier_subscriptions *subs;
+	bool released;
+
+	subs = (void *)atomic_load_acq_ptr(
+	    (volatile uintptr_t *)&mm->notifier_subscriptions);
+	if (subs == NULL)
+		return (false);
+	mtx_lock(&subs->lock);
+	released = subs->released;
+	mtx_unlock(&subs->lock);
+	return (released);
+}
+
 /* Called from linux_mm_dtor() when the last reference to mm is dropped. */
 void
 linux_mmu_notifier_subscriptions_destroy(struct mm_struct *mm)
