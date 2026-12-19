@@ -47,6 +47,7 @@
 #include <sys/queue.h>
 #include <sys/resourcevar.h>
 #include <sys/sysctl.h>
+#include <sys/taskqueue.h>
 #include <sys/time.h>
 #include <vm/vm.h>
 #include <vm/pmap.h>
@@ -67,6 +68,9 @@ static uma_zone_t linux_current_zone;
 static uma_zone_t linux_mm_zone;
 static uma_zone_t lkpi_mm_entry_zone;
 static uma_zone_t lkpi_kmm_zone;
+
+static MALLOC_DEFINE(M_LKPI_PEEK, "lkpipeek",
+    "LinuxKPI deferred vmspace releases");
 
 /*
  * Side tables for kthread_use_mm() / kthread_unuse_mm().
@@ -599,6 +603,110 @@ lkpi_vmspace_xfer(struct vmspace *vm, vm_offset_t uaddr, void *kaddr,
 		rem -= chunk;
 	}
 	return (0);
+}
+
+/*
+ * lkpi_mm_peek_user_nofault() must not drop the last reference of a
+ * vmspace, because vmspace_dofree() sleeps; that release is deferred to
+ * taskqueue_thread with a record allocated before the reference is taken.
+ */
+struct lkpi_vm_defer {
+	struct task		task;
+	struct vmspace		*vm;
+};
+
+static void
+lkpi_vm_defer_free(void *arg, int pending __unused)
+{
+	struct lkpi_vm_defer *d;
+
+	d = arg;
+	vmspace_free(d->vm);
+	free(d, M_LKPI_PEEK);
+}
+
+/*
+ * Copy len bytes at uaddr in the address space of mm (any process, not
+ * necessarily the caller's) to kaddr without faulting and without
+ * sleeping, as a driver needs under pagefault_disable() (KFD's
+ * read_user_wptr() in hqd_load, run by whichever thread loads the queue).
+ * The vmspace is found through mm's identity entry, without pfind(), and
+ * each page is held through the pmap only if it is mapped there now.
+ *
+ * Returns 0, -EFAULT if a page of the range is not resident (not mapped in
+ * the pmap) or the range is not user memory, -ESRCH if mm no longer stands
+ * for a live address space (exit or exec), or -ENOMEM.
+ */
+int
+lkpi_mm_peek_user_nofault(struct mm_struct *mm, const void *uaddr,
+    void *kaddr, size_t len)
+{
+	struct lkpi_mm_entry *me;
+	struct lkpi_vm_defer *d;
+	struct vmspace *vm;
+	vm_offset_t va, kva;
+	vm_page_t m;
+	uint8_t *kptr;
+	size_t n, off;
+	int error;
+
+	if (len == 0)
+		return (0);
+	va = (vm_offset_t)uaddr;
+	if (mm == NULL || va + len < va || va + len > VM_MAXUSER_ADDRESS)
+		return (-EFAULT);
+	d = malloc(sizeof(*d), M_LKPI_PEEK, M_NOWAIT);
+	if (d == NULL)
+		return (-ENOMEM);
+
+	/*
+	 * vmspaces are type stable (UMA_ZONE_NOFREE), and the entry names
+	 * one only until process_exit or process_exec, which both come
+	 * before the process gives its reference up.
+	 */
+	vm = NULL;
+	mtx_lock(&lkpi_mm_mtx);
+	TAILQ_FOREACH(me, &lkpi_mm_hash[lkpi_mm_hash_of(mm)], link) {
+		if (me->mm == mm) {
+			if (me->vmspace != NULL &&
+			    refcount_acquire_if_not_zero(&me->vmspace->vm_refcnt))
+				vm = me->vmspace;
+			break;
+		}
+	}
+	mtx_unlock(&lkpi_mm_mtx);
+	if (vm == NULL) {
+		free(d, M_LKPI_PEEK);
+		return (-ESRCH);
+	}
+
+	error = 0;
+	kptr = kaddr;
+	while (len > 0) {
+		off = offset_in_page(va);
+		n = MIN(len, (size_t)PAGE_SIZE - off);
+		m = pmap_extract_and_hold(vmspace_pmap(vm), va, VM_PROT_READ);
+		if (m == NULL) {
+			error = -EFAULT;
+			break;
+		}
+		kva = pmap_quick_enter_page(m);
+		memcpy(kptr, (const uint8_t *)kva + off, n);
+		pmap_quick_remove_page(kva);
+		vm_page_unwire(m, PQ_ACTIVE);
+		kptr += n;
+		va += n;
+		len -= n;
+	}
+
+	if (refcount_release_if_not_last(&vm->vm_refcnt)) {
+		free(d, M_LKPI_PEEK);
+	} else {
+		d->vm = vm;
+		TASK_INIT(&d->task, 0, lkpi_vm_defer_free, d);
+		taskqueue_enqueue(taskqueue_thread, &d->task);
+	}
+	return (error);
 }
 
 int

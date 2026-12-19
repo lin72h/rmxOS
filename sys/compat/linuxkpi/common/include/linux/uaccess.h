@@ -70,6 +70,15 @@ extern int lkpi_kthread_copyin(const void *uaddr, void *kaddr, size_t len);
 extern int lkpi_kthread_copyout(const void *kaddr, void *uaddr, size_t len);
 extern size_t lkpi_kthread_clear_user(void *uaddr, size_t len);
 
+struct mm_struct;
+/*
+ * Read another address space without faulting or sleeping (for code under
+ * pagefault_disable()): 0, -EFAULT if a page is not resident, -ESRCH if mm
+ * no longer has an address space, -ENOMEM.
+ */
+extern int lkpi_mm_peek_user_nofault(struct mm_struct *mm, const void *uaddr,
+    void *kaddr, size_t len);
+
 /*
  * NOTE: Each pagefault_disable() call must have a corresponding
  * pagefault_enable() call in the same scope. The former creates a new
