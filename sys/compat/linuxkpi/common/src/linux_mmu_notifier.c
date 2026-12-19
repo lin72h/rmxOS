@@ -54,8 +54,16 @@
  * removals are deferred until the last active invalidation ends, at which
  * point invalidate_seq becomes even again and waiters are woken up.
  *
+ * A release walk ends its interval invalidation before it calls the
+ * release() methods of the classic notifiers, as Linux
+ * __mmu_notifier_release() does: a release() may wait for a thread that
+ * is in mmu_interval_read_begin().  The list of classic notifiers then
+ * stays unmodified, as while an invalidation is active, until the walk
+ * ends (releasing).
+ *
  * Locking: (l) subscription lock.  (a) Only modified with the subscription
- * lock held and no invalidation active.
+ * lock held and no invalidation active; the classic list also not while a
+ * release walk calls release() methods.
  */
 
 #include <sys/param.h>
@@ -103,6 +111,7 @@ struct mmu_notifier_subscriptions {
 	struct vmspace		*vm;		/* (l) bound vmspace */
 	bool			binding;	/* (l) */
 	bool			released;	/* (l) never bound again */
+	bool			releasing;	/* (l) release() methods running */
 	u_int			active;		/* (l) active invalidations */
 	unsigned long		invalidate_seq;	/* (l) odd while active */
 	struct rb_root_cached	itree;		/* (a) interval notifiers */
@@ -259,7 +268,8 @@ linux_mmu_notifier_subscriptions_destroy(struct mm_struct *mm)
 	subs = mm->notifier_subscriptions;
 	if (subs == NULL)
 		return;
-	KASSERT(subs->vm == NULL && !subs->binding && subs->active == 0,
+	KASSERT(subs->vm == NULL && !subs->binding && subs->active == 0 &&
+	    !subs->releasing,
 	    ("%s: subscriptions %p of mm %p in use", __func__, subs, mm));
 	KASSERT(RB_EMPTY_ROOT(&subs->itree.rb_root) &&
 	    hlist_empty(&subs->deferred) && hlist_empty(&subs->list) &&
@@ -374,17 +384,66 @@ lkpi_mn_free_rcu(struct rcu_head *rcu)
 	mmdrop(mm);
 }
 
+/* Whether the list of classic notifiers may change now. */
+static bool
+lkpi_mn_list_busy(struct mmu_notifier_subscriptions *subs)
+{
+	mtx_assert(&subs->lock, MA_OWNED);
+	return (subs->active > 0 || subs->releasing);
+}
+
 /*
- * End an invalidation.  The last active one applies the deferred interval
- * tree changes, removes the classic notifiers that were put (or all of
- * them, for release), and wakes up waiters.
+ * Apply the deferred changes to the list of classic notifiers: remove the
+ * ones that were put (or all of them, once the address space is released)
+ * onto freelist, and list the pending ones.
  */
 static void
-lkpi_mn_invalidate_end(struct mmu_notifier_subscriptions *subs, bool release)
+lkpi_mn_settle_list(struct mmu_notifier_subscriptions *subs,
+    struct hlist_head *freelist)
+{
+	struct mmu_notifier *mn;
+	struct hlist_node *tmp;
+
+	mtx_assert(&subs->lock, MA_OWNED);
+	MPASS(!lkpi_mn_list_busy(subs));
+	hlist_for_each_entry_safe(mn, tmp, &subs->list, hlist) {
+		if (mn->users == 0 || subs->released) {
+			hlist_del_init(&mn->hlist);
+			if (mn->users == 0)
+				hlist_add_head(&mn->hlist, freelist);
+		}
+	}
+	hlist_for_each_entry_safe(mn, tmp, &subs->pending, hlist) {
+		hlist_del(&mn->hlist);
+		if (mn->users == 0)
+			hlist_add_head(&mn->hlist, freelist);
+		else
+			hlist_add_head(&mn->hlist, &subs->list);
+	}
+}
+
+static void
+lkpi_mn_free_list(struct hlist_head *freelist)
+{
+	struct mmu_notifier *mn;
+	struct hlist_node *tmp;
+
+	hlist_for_each_entry_safe(mn, tmp, freelist, hlist) {
+		hlist_del_init(&mn->hlist);
+		call_rcu(&mn->rcu, lkpi_mn_free_rcu);
+	}
+}
+
+/*
+ * End an invalidation.  The last active one applies the deferred interval
+ * tree changes and, unless a release walk is calling release() methods,
+ * those of the classic list, and wakes up waiters.
+ */
+static void
+lkpi_mn_invalidate_end(struct mmu_notifier_subscriptions *subs)
 {
 	HLIST_HEAD(freelist);
 	struct mmu_interval_notifier *mni;
-	struct mmu_notifier *mn;
 	struct hlist_node *tmp;
 
 	mtx_lock(&subs->lock);
@@ -401,28 +460,13 @@ lkpi_mn_invalidate_end(struct mmu_notifier_subscriptions *subs, bool release)
 		mni->lkpi_deferred_op = LKPI_MNI_DEFER_NONE;
 		hlist_del(&mni->deferred_item);
 	}
-	hlist_for_each_entry_safe(mn, tmp, &subs->list, hlist) {
-		if (mn->users == 0 || release) {
-			hlist_del_init(&mn->hlist);
-			if (mn->users == 0)
-				hlist_add_head(&mn->hlist, &freelist);
-		}
-	}
-	hlist_for_each_entry_safe(mn, tmp, &subs->pending, hlist) {
-		hlist_del(&mn->hlist);
-		if (mn->users == 0)
-			hlist_add_head(&mn->hlist, &freelist);
-		else
-			hlist_add_head(&mn->hlist, &subs->list);
-	}
+	if (!subs->releasing)
+		lkpi_mn_settle_list(subs, &freelist);
 	subs->invalidate_seq++;
 	wakeup(subs);
 	mtx_unlock(&subs->lock);
 
-	hlist_for_each_entry_safe(mn, tmp, &freelist, hlist) {
-		hlist_del_init(&mn->hlist);
-		call_rcu(&mn->rcu, lkpi_mn_free_rcu);
-	}
+	lkpi_mn_free_list(&freelist);
 }
 
 static void
@@ -517,7 +561,7 @@ lkpi_mn_vm_invalidate_end(struct vm_map_notifier *n, vm_map_t map __unused,
 			mn->ops->invalidate_range_end(mn, &range);
 	}
 	lkpi_mn_walk_exit(subs, &w);
-	lkpi_mn_invalidate_end(subs, false);
+	lkpi_mn_invalidate_end(subs);
 }
 
 /*
@@ -529,6 +573,7 @@ lkpi_mn_vm_invalidate_end(struct vm_map_notifier *n, vm_map_t map __unused,
 static void
 lkpi_mn_vm_release(struct vm_map_notifier *n, vm_map_t map __unused)
 {
+	HLIST_HEAD(freelist);
 	struct mmu_notifier_subscriptions *subs;
 	struct mmu_notifier_range range;
 	struct lkpi_mn_walker w;
@@ -552,17 +597,33 @@ lkpi_mn_vm_release(struct vm_map_notifier *n, vm_map_t map __unused)
 	/*
 	 * As in Linux __mmu_notifier_release(), the interval notifiers are
 	 * invalidated before the classic notifiers are released, so that
-	 * their owners still exist when the invalidate callbacks run.
+	 * their owners still exist when the invalidate callbacks run, and
+	 * that invalidation ends (mn_itree_release()) before any release()
+	 * runs: a release() may wait for a thread in
+	 * mmu_interval_read_begin(), which sleeps while it is active.
+	 * releasing, set before the end, keeps the classic list as it is.
 	 */
 	seq = lkpi_mn_invalidate_begin(subs);
 	lkpi_mn_walk_enter(subs, &w);
 	lkpi_mn_invalidate_itree(subs, &range, seq);
+	mtx_lock(&subs->lock);
+	subs->releasing = true;
+	mtx_unlock(&subs->lock);
+	lkpi_mn_invalidate_end(subs);
 	hlist_for_each_entry(mn, &subs->list, hlist) {
 		if (mn->ops->release != NULL)
 			mn->ops->release(mn, mm);
 	}
 	lkpi_mn_walk_exit(subs, &w);
-	lkpi_mn_invalidate_end(subs, true);
+
+	/* Unlist them all, unless an invalidation does it at its end. */
+	mtx_lock(&subs->lock);
+	subs->releasing = false;
+	if (!lkpi_mn_list_busy(subs))
+		lkpi_mn_settle_list(subs, &freelist);
+	wakeup(subs);
+	mtx_unlock(&subs->lock);
+	lkpi_mn_free_list(&freelist);
 	mmdrop(mm);
 }
 
@@ -579,7 +640,7 @@ __mmu_notifier_register(struct mmu_notifier *mn, struct mm_struct *mm)
 	mn->users = 1;
 	mmgrab(mm);
 	mtx_lock(&subs->lock);
-	if (subs->active > 0)
+	if (lkpi_mn_list_busy(subs))
 		hlist_add_head(&mn->hlist, &subs->pending);
 	else
 		hlist_add_head(&mn->hlist, &subs->list);
@@ -617,7 +678,6 @@ void
 mmu_notifier_unregister(struct mmu_notifier *mn, struct mm_struct *mm)
 {
 	struct mmu_notifier_subscriptions *subs;
-	unsigned long seq;
 	bool listed;
 
 	subs = lkpi_mn_subscriptions(mm);
@@ -625,11 +685,9 @@ mmu_notifier_unregister(struct mmu_notifier *mn, struct mm_struct *mm)
 	KASSERT(!lkpi_mn_walking(subs),
 	    ("%s: notifier %p of mm %p unregistered from a notifier method",
 	    __func__, mn, mm));
-	while (!hlist_unhashed(&mn->hlist) && subs->active > 0) {
-		seq = subs->invalidate_seq;
-		while (subs->invalidate_seq == seq)
-			mtx_sleep(subs, &subs->lock, 0, "lkpimnu", 0);
-	}
+	/* Woken by the last invalidate end and by the end of a release. */
+	while (!hlist_unhashed(&mn->hlist) && lkpi_mn_list_busy(subs))
+		mtx_sleep(subs, &subs->lock, 0, "lkpimnu", 0);
 	listed = !hlist_unhashed(&mn->hlist);
 	hlist_del_init(&mn->hlist);
 	mtx_unlock(&subs->lock);
@@ -694,8 +752,8 @@ mmu_notifier_put(struct mmu_notifier *mn)
 		return;
 	}
 	if (!hlist_unhashed(&mn->hlist)) {
-		if (subs->active > 0) {
-			/* lkpi_mn_invalidate_end() will free it. */
+		if (lkpi_mn_list_busy(subs)) {
+			/* The end of the walk will free it. */
 			mtx_unlock(&subs->lock);
 			return;
 		}
