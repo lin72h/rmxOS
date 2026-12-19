@@ -211,14 +211,19 @@ lkpi_page_dirty_held(struct page *page)
  * the pin's release follows the dirty rule above: put_page(),
  * unpin_user_page(s)() and release_pages() all end in linux_free_pages(),
  * which also frees kernel pages and cannot tell a pin from another
- * wiring.  A page is entered when it is pinned writable and stays entered
- * while it is wired: each release of a wiring while it is entered applies
- * the rule (a read-only pin released beside a writable one only dirties
- * the page early), and the entry goes when the page is no longer wired.
+ * wiring.  A page is entered when it is pinned writable, and the entry
+ * counts its writable pins: each release of a wiring of an entered page
+ * applies the rule and takes one count, and the entry goes at zero, or
+ * once the page is no longer wired.  So a page that stays wired another
+ * way (mlock(2), hmm_range_fault()) does not keep an entry after its pins
+ * (validator1 op-070 F2-070).  Limit: a read-only pin released beside a
+ * writable one dirties the page early and takes a count; with one
+ * writable pin, that pin's own release then finds no entry.
  */
 struct lkpi_gup_wpage {
 	struct hlist_node	link;
 	vm_page_t		m;
+	u_int			pins;	/* writable pins */
 };
 
 #define	LKPI_GUP_HASH_SIZE	256
@@ -232,7 +237,7 @@ static u_int lkpi_gup_wpages;		/* entries; read without the lock */
 SYSCTL_DECL(_compat_linuxkpi);
 SYSCTL_UINT(_compat_linuxkpi, OID_AUTO, gup_write_pages, CTLFLAG_RD,
     &lkpi_gup_wpages, 0,
-    "Wired pages pinned writable by get_user_pages()");
+    "Pages with writable get_user_pages() pins not yet released");
 
 static u_int
 lkpi_gup_hash_of(vm_page_t m)
@@ -261,7 +266,7 @@ lkpi_gup_lookup(vm_page_t m)
 static int
 lkpi_gup_record(struct page **pages, int n, int mflags)
 {
-	struct lkpi_gup_wpage *e;
+	struct lkpi_gup_wpage *e, *f;
 	int i, j;
 
 	for (i = 0; i < n; i++) {
@@ -272,13 +277,16 @@ lkpi_gup_record(struct page **pages, int n, int mflags)
 			return (i);
 		}
 		e->m = pages[i];
+		e->pins = 1;
 		mtx_lock(&lkpi_gup_mtx);
-		if (lkpi_gup_lookup(pages[i]) == NULL) {
+		f = lkpi_gup_lookup(pages[i]);
+		if (f == NULL) {
 			hlist_add_head(&e->link,
 			    &lkpi_gup_hash[lkpi_gup_hash_of(pages[i])]);
 			lkpi_gup_wpages++;
 			e = NULL;
-		}
+		} else
+			f->pins++;
 		mtx_unlock(&lkpi_gup_mtx);
 		free(e, M_LKPI_GUP);
 	}
@@ -302,11 +310,13 @@ lkpi_gup_unpin(vm_page_t m)
 	vm_page_unwire(m, PQ_ACTIVE);
 	/*
 	 * A pin taken meanwhile wires the page before it looks the page up,
-	 * so the entry is not removed under it.
+	 * so the entry is not removed under it while the page is wired.
 	 */
 	mtx_lock(&lkpi_gup_mtx);
 	e = lkpi_gup_lookup(m);
-	if (e != NULL && !vm_page_wired(m)) {
+	if (e != NULL && e->pins > 0)
+		e->pins--;
+	if (e != NULL && (e->pins == 0 || !vm_page_wired(m))) {
 		hlist_del(&e->link);
 		lkpi_gup_wpages--;
 	} else
