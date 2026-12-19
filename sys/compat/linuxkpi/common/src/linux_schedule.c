@@ -209,6 +209,12 @@ linux_signal_pending_state(long state, struct task_struct *task)
  * goes back to a zone that reuses it.  Look the thread up by task->pid as
  * linux_get_pid_task() does, and send nothing when it is gone or its ID now
  * names a thread of another task.
+ *
+ * linux_alloc_current() gives every task its thread's ID, which is above
+ * PID_MAX, the first thread of a process included: tasks made here take
+ * the first branch.  The second serves a task_struct whose pid a caller
+ * set to a process ID; it signals the process, as Linux's send_sig() does
+ * for a thread group, unless the process is exiting.
  */
 void
 linux_send_sig(int signo, struct task_struct *task)
