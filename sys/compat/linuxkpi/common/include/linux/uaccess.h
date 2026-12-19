@@ -72,9 +72,12 @@ extern size_t lkpi_kthread_clear_user(void *uaddr, size_t len);
 
 struct mm_struct;
 /*
- * Read another address space without faulting or sleeping (for code under
- * pagefault_disable()): 0, -EFAULT if a page is not resident, -ESRCH if mm
- * no longer has an address space, -ENOMEM.
+ * Read another address space, for code under pagefault_disable(): never
+ * calls vm_fault() and takes no vm_map lock and no mmap_sem, but may wait
+ * briefly for LinuxKPI's lkpi_mm_mtx (a sleep mutex), so it must not be
+ * called inside a critical section or with a spin mutex held.  Returns 0,
+ * -EFAULT if a page is not resident, -ESRCH if mm no longer has an address
+ * space, -ENOMEM.
  */
 extern int lkpi_mm_peek_user_nofault(struct mm_struct *mm, const void *uaddr,
     void *kaddr, size_t len);

@@ -699,9 +699,12 @@ lkpi_vm_defer_free(void *arg, int pending __unused)
 
 /*
  * Copy len bytes at uaddr in the address space of mm (any process, not
- * necessarily the caller's) to kaddr without faulting and without
- * sleeping, as a driver needs under pagefault_disable() (KFD's
- * read_user_wptr() in hqd_load, run by whichever thread loads the queue).
+ * necessarily the caller's) to kaddr, as a driver needs under
+ * pagefault_disable() (KFD's read_user_wptr() in hqd_load).  It never calls
+ * vm_fault() and takes no vm_map lock and no mmap_sem.  It may wait for
+ * lkpi_mm_mtx, a sleep mutex whose holders keep it briefly and never sleep
+ * under it, so it must not be called inside a critical section or with a
+ * spin mutex held.
  * The vmspace is found through mm's identity entry, without pfind(), and
  * each page is held through the pmap only if it is mapped there now.
  *
