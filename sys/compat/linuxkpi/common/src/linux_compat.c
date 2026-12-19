@@ -1031,8 +1031,13 @@ lkpi_modref_unload(void *arg __unused, const char *name __unused,
 static void
 lkpi_modref_init(void *arg __unused)
 {
+	/*
+	 * First: other kld_unload_try handlers act as well as answer
+	 * (DTrace's destroys the module's probes), so the open-file veto
+	 * must come before them.
+	 */
 	lkpi_modref_try_tag = EVENTHANDLER_REGISTER(kld_unload_try,
-	    lkpi_modref_unload_try, NULL, EVENTHANDLER_PRI_ANY);
+	    lkpi_modref_unload_try, NULL, EVENTHANDLER_PRI_FIRST);
 	lkpi_modref_cancel_tag = EVENTHANDLER_REGISTER(kld_unload_cancel,
 	    lkpi_modref_unload_cancel, NULL, EVENTHANDLER_PRI_ANY);
 	lkpi_modref_unload_tag = EVENTHANDLER_REGISTER(kld_unload,
