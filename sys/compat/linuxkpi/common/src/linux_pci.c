@@ -1501,13 +1501,23 @@ linuxkpi_pci_enable_atomic_ops_to_root(struct pci_dev *pdev, uint32_t cap_mask)
 
 	/*
 	 * Per PCIe r7.0, sec 6.15, endpoints and root ports may be
-	 * AtomicOp requesters.  Like Linux, only support (legacy) endpoints
-	 * as requesters and root ports as completers.
+	 * AtomicOp requesters.  Like Linux, only support (legacy and root
+	 * complex integrated) endpoints as requesters and root ports as
+	 * completers.
 	 */
 	switch (pci_pcie_type(pdev)) {
 	case PCI_EXP_TYPE_ENDPOINT:
 	case PCI_EXP_TYPE_LEG_END:
 		break;
+	case PCI_EXP_TYPE_RC_END:
+		/*
+		 * A root complex integrated endpoint has no port between it
+		 * and the root complex; Linux's walk starts at the root bus
+		 * and enables the requester without a check.
+		 */
+		pcie_capability_set_word(pdev, PCI_EXP_DEVCTL2,
+		    PCI_EXP_DEVCTL2_ATOMIC_REQ);
+		return (0);
 	default:
 		return (-EINVAL);
 	}

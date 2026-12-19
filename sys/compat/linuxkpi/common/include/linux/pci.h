@@ -151,12 +151,24 @@ MODULE_PNP_INFO("U32:vendor;U32:device;V32:subvendor;V32:subdevice",	\
 #define	PCI_EXP_FLAGS		PCIER_FLAGS			/* Capabilities register */
 #define	PCI_EXP_FLAGS_VERS	PCIEM_FLAGS_VERSION		/* Capability version */
 #define	PCI_EXP_FLAGS_TYPE	PCIEM_FLAGS_TYPE		/* Device/Port type */
-#define	PCI_EXP_TYPE_ROOT_PORT	PCIEM_TYPE_ROOT_PORT		/* Root Port */
-#define	PCI_EXP_TYPE_ENDPOINT	PCIEM_TYPE_ENDPOINT		/* Express Endpoint */
-#define	PCI_EXP_TYPE_LEG_END	PCIEM_TYPE_LEGACY_ENDPOINT	/* Legacy Endpoint */
-#define	PCI_EXP_TYPE_UPSTREAM	PCIEM_TYPE_UPSTREAM_PORT	/* Upstream Port */
-#define	PCI_EXP_TYPE_DOWNSTREAM PCIEM_TYPE_DOWNSTREAM_PORT	/* Downstream Port */
-#define	PCI_EXP_TYPE_RC_EC	PCIEM_TYPE_ROOT_EC		/* Root Complex Event Collector */
+/*
+ * Linux's device/port type values are the field shifted down
+ * ((flags & PCI_EXP_FLAGS_TYPE) >> 4, as pci_pcie_type() returns), while
+ * FreeBSD's PCIEM_TYPE_* are the unshifted register field.  Compare
+ * PCI_EXP_TYPE_* only with pci_pcie_type(); compare a raw flags field or
+ * cfg.pcie.pcie_type only with PCIEM_TYPE_*.
+ */
+#define	PCI_EXP_TYPE_ENDPOINT	(PCIEM_TYPE_ENDPOINT >> 4)	/* Express Endpoint */
+#define	PCI_EXP_TYPE_LEG_END	(PCIEM_TYPE_LEGACY_ENDPOINT >> 4) /* Legacy Endpoint */
+#define	PCI_EXP_TYPE_ROOT_PORT	(PCIEM_TYPE_ROOT_PORT >> 4)	/* Root Port */
+#define	PCI_EXP_TYPE_UPSTREAM	(PCIEM_TYPE_UPSTREAM_PORT >> 4)	/* Upstream Port */
+#define	PCI_EXP_TYPE_DOWNSTREAM	(PCIEM_TYPE_DOWNSTREAM_PORT >> 4) /* Downstream Port */
+#define	PCI_EXP_TYPE_PCI_BRIDGE	(PCIEM_TYPE_PCI_BRIDGE >> 4)	/* PCIe to PCI/PCI-X Bridge */
+#define	PCI_EXP_TYPE_PCIE_BRIDGE (PCIEM_TYPE_PCIE_BRIDGE >> 4)	/* PCI/PCI-X to PCIe Bridge */
+#define	PCI_EXP_TYPE_RC_END	(PCIEM_TYPE_ROOT_INT_EP >> 4)	/* Root Complex Integrated Endpoint */
+#define	PCI_EXP_TYPE_RC_EC	(PCIEM_TYPE_ROOT_EC >> 4)	/* Root Complex Event Collector */
+_Static_assert(PCI_EXP_TYPE_LEG_END == 1 && PCI_EXP_TYPE_ROOT_PORT == 4 &&
+    PCI_EXP_TYPE_RC_END == 9, "PCI_EXP_TYPE_* must take Linux's values");
 #define	PCI_EXP_FLAGS_SLOT	PCIEM_FLAGS_SLOT		/* Slot implemented */
 #define	PCI_EXP_LNKSTA_CLS	PCIEM_LINK_STA_SPEED
 #define	PCI_EXP_LNKSTA_CLS_8_0GB	0x0003	/* Current Link Speed 8.0GT/s */
