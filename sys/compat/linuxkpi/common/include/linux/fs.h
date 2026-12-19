@@ -112,6 +112,12 @@ struct linux_file {
 	struct linux_cdev *f_cdev;
 
 	struct rcu_head	rcu;
+
+	/*
+	 * The module (f_op->owner at open) this file holds a reference on,
+	 * as Linux's fops_get(): kldunload answers EBUSY while it is open.
+	 */
+	struct module	*f_modref;
 };
 
 #define	file		linux_file

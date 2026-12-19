@@ -47,6 +47,7 @@
 #include <sys/fcntl.h>
 #include <sys/file.h>
 #include <sys/filio.h>
+#include <sys/linker.h>
 #include <sys/rwlock.h>
 #include <sys/mman.h>
 #include <sys/stack.h>
@@ -450,6 +451,7 @@ linux_file_free(struct linux_file *filp)
 	if (filp->_file == NULL) {
 		if (filp->f_op != NULL && filp->f_op->release != NULL)
 			filp->f_op->release(filp->f_vnode, filp);
+		linux_file_module_put(filp->f_modref);
 		if (filp->f_shmem != NULL)
 			vm_object_deallocate(filp->f_shmem);
 		kfree_rcu(filp, rcu);
@@ -860,6 +862,200 @@ linux_drop_fop(struct linux_cdev *ldev)
 	__retval;				\
 })
 
+/*
+ * Module references of open LinuxKPI files (Linux's fops_get(), validator1
+ * op-064 F5-064).  THIS_MODULE is the module's linker_file_t.  Each owner
+ * that has open files, or is being unloaded, has an entry under
+ * lkpi_modref_mtx:
+ *  - a kld_unload_try handler answers EBUSY while files are open, and
+ *    otherwise marks the owner going, so that an open arriving before the
+ *    module's exit has destroyed its devices fails instead of outliving
+ *    the module;
+ *  - kld_unload_cancel (a later veto) and kld_unload (done) clear it.
+ * kld_sx is not taken here: kldunload holds it while module_exit() runs
+ * destroy_dev(), which waits for opens in progress.
+ */
+struct lkpi_modref {
+	TAILQ_ENTRY(lkpi_modref) link;
+	linker_file_t		lf;
+	caddr_t			address;	/* lf's, for kld_unload */
+	u_int			files;
+	bool			going;
+};
+
+static MALLOC_DEFINE(M_LKPI_MODREF, "lkpimodref",
+    "LinuxKPI module references of open files");
+static TAILQ_HEAD(, lkpi_modref) lkpi_modrefs =
+    TAILQ_HEAD_INITIALIZER(lkpi_modrefs);
+static struct mtx lkpi_modref_mtx;
+MTX_SYSINIT(lkpi_modref, &lkpi_modref_mtx, "lkpi_modref", MTX_DEF);
+static eventhandler_tag lkpi_modref_try_tag, lkpi_modref_cancel_tag,
+    lkpi_modref_unload_tag;
+
+static u_int lkpi_modref_files;
+SYSCTL_UINT(_compat_linuxkpi, OID_AUTO, module_file_refs, CTLFLAG_RD,
+    &lkpi_modref_files, 0,
+    "Open LinuxKPI files holding a module reference");
+
+static struct lkpi_modref *
+lkpi_modref_lookup(linker_file_t lf)
+{
+	struct lkpi_modref *r;
+
+	mtx_assert(&lkpi_modref_mtx, MA_OWNED);
+	TAILQ_FOREACH(r, &lkpi_modrefs, link) {
+		if (r->lf == lf)
+			return (r);
+	}
+	return (NULL);
+}
+
+bool
+linux_file_module_get(struct module *owner)
+{
+	struct lkpi_modref *r, *nr;
+	linker_file_t lf;
+	bool ok;
+
+	lf = (linker_file_t)owner;
+	if (lf == NULL)
+		return (true);
+	nr = malloc(sizeof(*nr), M_LKPI_MODREF, M_WAITOK | M_ZERO);
+	mtx_lock(&lkpi_modref_mtx);
+	r = lkpi_modref_lookup(lf);
+	if (r == NULL) {
+		r = nr;
+		nr = NULL;
+		r->lf = lf;
+		r->address = lf->address;
+		TAILQ_INSERT_TAIL(&lkpi_modrefs, r, link);
+	}
+	ok = !r->going;
+	if (ok) {
+		r->files++;
+		lkpi_modref_files++;
+	}
+	mtx_unlock(&lkpi_modref_mtx);
+	free(nr, M_LKPI_MODREF);
+	return (ok);
+}
+
+void
+linux_file_module_put(struct module *owner)
+{
+	struct lkpi_modref *r;
+	linker_file_t lf;
+
+	lf = (linker_file_t)owner;
+	if (lf == NULL)
+		return;
+	mtx_lock(&lkpi_modref_mtx);
+	r = lkpi_modref_lookup(lf);
+	KASSERT(r != NULL && r->files > 0,
+	    ("%s: no file reference on %p", __func__, lf));
+	r->files--;
+	lkpi_modref_files--;
+	if (r->files == 0 && !r->going)
+		TAILQ_REMOVE(&lkpi_modrefs, r, link);
+	else
+		r = NULL;
+	mtx_unlock(&lkpi_modref_mtx);
+	free(r, M_LKPI_MODREF);
+}
+
+static void
+lkpi_modref_unload_try(void *arg __unused, linker_file_t lf, int *error)
+{
+	struct lkpi_modref *r, *nr;
+
+	if (*error != 0)
+		return;
+	nr = malloc(sizeof(*nr), M_LKPI_MODREF, M_WAITOK | M_ZERO);
+	mtx_lock(&lkpi_modref_mtx);
+	r = lkpi_modref_lookup(lf);
+	if (r != NULL && r->files > 0) {
+		*error = EBUSY;
+	} else {
+		if (r == NULL) {
+			r = nr;
+			nr = NULL;
+			r->lf = lf;
+			r->address = lf->address;
+			TAILQ_INSERT_TAIL(&lkpi_modrefs, r, link);
+		}
+		r->going = true;
+	}
+	mtx_unlock(&lkpi_modref_mtx);
+	free(nr, M_LKPI_MODREF);
+}
+
+static void
+lkpi_modref_unload_cancel(void *arg __unused, linker_file_t lf)
+{
+	struct lkpi_modref *r;
+
+	mtx_lock(&lkpi_modref_mtx);
+	r = lkpi_modref_lookup(lf);
+	if (r != NULL && r->going) {
+		r->going = false;
+		if (r->files == 0)
+			TAILQ_REMOVE(&lkpi_modrefs, r, link);
+		else
+			r = NULL;
+	} else
+		r = NULL;
+	mtx_unlock(&lkpi_modref_mtx);
+	free(r, M_LKPI_MODREF);
+}
+
+static void
+lkpi_modref_unload(void *arg __unused, const char *name __unused,
+    caddr_t address, size_t size __unused)
+{
+	struct lkpi_modref *r;
+
+	mtx_lock(&lkpi_modref_mtx);
+	TAILQ_FOREACH(r, &lkpi_modrefs, link) {
+		if (r->going && r->address == address)
+			break;
+	}
+	if (r != NULL) {
+		KASSERT(r->files == 0, ("%s: %u files left on %p", __func__,
+		    r->files, r->lf));
+		TAILQ_REMOVE(&lkpi_modrefs, r, link);
+	}
+	mtx_unlock(&lkpi_modref_mtx);
+	free(r, M_LKPI_MODREF);
+}
+
+static void
+lkpi_modref_init(void *arg __unused)
+{
+	lkpi_modref_try_tag = EVENTHANDLER_REGISTER(kld_unload_try,
+	    lkpi_modref_unload_try, NULL, EVENTHANDLER_PRI_ANY);
+	lkpi_modref_cancel_tag = EVENTHANDLER_REGISTER(kld_unload_cancel,
+	    lkpi_modref_unload_cancel, NULL, EVENTHANDLER_PRI_ANY);
+	lkpi_modref_unload_tag = EVENTHANDLER_REGISTER(kld_unload,
+	    lkpi_modref_unload, NULL, EVENTHANDLER_PRI_ANY);
+}
+SYSINIT(lkpi_modref, SI_SUB_DRIVERS, SI_ORDER_SECOND, lkpi_modref_init, NULL);
+
+static void
+lkpi_modref_uninit(void *arg __unused)
+{
+	struct lkpi_modref *r;
+
+	EVENTHANDLER_DEREGISTER(kld_unload, lkpi_modref_unload_tag);
+	EVENTHANDLER_DEREGISTER(kld_unload_cancel, lkpi_modref_cancel_tag);
+	EVENTHANDLER_DEREGISTER(kld_unload_try, lkpi_modref_try_tag);
+	while ((r = TAILQ_FIRST(&lkpi_modrefs)) != NULL) {
+		TAILQ_REMOVE(&lkpi_modrefs, r, link);
+		free(r, M_LKPI_MODREF);
+	}
+}
+SYSUNINIT(lkpi_modref, SI_SUB_DRIVERS, SI_ORDER_SECOND, lkpi_modref_uninit,
+    NULL);
+
 static int
 linux_dev_fdopen(struct cdev *dev, int fflags, struct thread *td,
     struct file *file)
@@ -884,11 +1080,21 @@ linux_dev_fdopen(struct cdev *dev, int fflags, struct thread *td,
 	linux_set_current(td);
 	linux_get_fop(filp, &fop, &ldev);
 
+	/* As Linux's chrdev_open(): fops_get() or ENXIO. */
+	if (!linux_file_module_get(fop->owner)) {
+		linux_drop_fop(ldev);
+		linux_cdev_deref(filp->f_cdev);
+		kfree(filp);
+		return (ENXIO);
+	}
+	filp->f_modref = fop->owner;
+
 	if (fop->open != NULL) {
 		error = -fop->open(file->f_vnode, filp);
 		if (error != 0) {
 			linux_drop_fop(ldev);
 			linux_cdev_deref(filp->f_cdev);
+			linux_file_module_put(filp->f_modref);
 			kfree(filp);
 			return (error);
 		}
@@ -1832,6 +2038,8 @@ linux_file_close(struct file *file, struct thread *td)
 	ldev = filp->f_cdev;
 	if (ldev != NULL)
 		linux_cdev_deref(ldev);
+	/* After release(): it is the module's code. */
+	linux_file_module_put(filp->f_modref);
 	linux_synchronize_rcu(RCU_TYPE_REGULAR);
 	kfree(filp);
 

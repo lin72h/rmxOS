@@ -287,9 +287,12 @@ struct linker_file;
 typedef void (*kld_load_fn)(void *, struct linker_file *);
 typedef void (*kld_unload_fn)(void *, const char *, caddr_t, size_t);
 typedef void (*kld_unload_try_fn)(void *, struct linker_file *, int *);
+typedef void (*kld_unload_cancel_fn)(void *, struct linker_file *);
 EVENTHANDLER_DECLARE(kld_load, kld_load_fn);
 EVENTHANDLER_DECLARE(kld_unload, kld_unload_fn);
 EVENTHANDLER_DECLARE(kld_unload_try, kld_unload_try_fn);
+/* An unload that kld_unload_try let through was vetoed after all. */
+EVENTHANDLER_DECLARE(kld_unload_cancel, kld_unload_cancel_fn);
 
 /* Generic graphics framebuffer interface */
 struct fb_info;

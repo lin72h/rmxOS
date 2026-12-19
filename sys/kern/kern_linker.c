@@ -705,8 +705,10 @@ linker_file_unload(linker_file_t file, int flags)
 	error = 0;
 	if ((file->flags & LINKER_FILE_LINKED) != 0) {
 		EVENTHANDLER_INVOKE(kld_unload_try, file, &error);
-		if (error != 0)
+		if (error != 0) {
+			EVENTHANDLER_INVOKE(kld_unload_cancel, file);
 			return (EBUSY);
+		}
 	}
 
 	KLD_DPF(FILE, ("linker_file_unload: file is unloading,"
@@ -728,6 +730,8 @@ linker_file_unload(linker_file_t file, int flags)
 			 * event?
 			 */
 			MOD_SUNLOCK;
+			if ((file->flags & LINKER_FILE_LINKED) != 0)
+				EVENTHANDLER_INVOKE(kld_unload_cancel, file);
 			return (error);
 		}
 	}
@@ -752,6 +756,8 @@ linker_file_unload(linker_file_t file, int flags)
 			    " failed unload\n", module_getname(mod)));
 			MOD_SUNLOCK;
 #endif
+			if ((file->flags & LINKER_FILE_LINKED) != 0)
+				EVENTHANDLER_INVOKE(kld_unload_cancel, file);
 			return (error);
 		}
 		MOD_XLOCK;

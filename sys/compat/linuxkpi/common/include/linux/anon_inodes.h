@@ -42,7 +42,11 @@ anon_inode_getfile(const char *name __unused,
 {
 	struct file *file;
 
+	/* As Linux: the file holds the module of its operations. */
+	if (!linux_file_module_get(fops->owner))
+		return (ERR_PTR(-ENOENT));
 	file = alloc_file(FMODE_READ, fops);
+	file->f_modref = fops->owner;
 	file->private_data = priv;
 
 	return (file);

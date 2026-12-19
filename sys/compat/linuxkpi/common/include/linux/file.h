@@ -157,6 +157,15 @@ get_unused_fd_flags(int flags)
 
 extern struct linux_file *linux_file_alloc(void);
 
+/*
+ * A reference on the module of a file's operations (Linux's fops_get() and
+ * fops_put()); false once that module is being unloaded.  A NULL owner
+ * (code in the kernel) always succeeds.
+ */
+struct module;
+extern bool linux_file_module_get(struct module *owner);
+extern void linux_file_module_put(struct module *owner);
+
 static inline struct linux_file *
 alloc_file(int mode, const struct file_operations *fops)
 {
