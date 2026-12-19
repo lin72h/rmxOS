@@ -179,6 +179,70 @@ find_other_mm(struct proc *p)
 	return (NULL);
 }
 
+/*
+ * The process's own mm, from its identity entry (same pid, start time and
+ * vmspace; exit and exec invalidate it), with an mm_users reference.  On
+ * Linux the mm is per process; here a thread's task holds it, so once every
+ * thread that held it has exited, find_other_mm() no longer sees it, while
+ * a driver (KFD) still knows the process by it.  Such an mm can be at
+ * mm_users 0 and alive through mm_count: it gets its users back.
+ */
+static struct mm_struct *
+find_proc_mm(struct proc *p)
+{
+	struct lkpi_mm_entry *me;
+	struct mm_struct *mm;
+	struct timeval pstart;
+	int users;
+	u_int i;
+
+	PROC_LOCK_ASSERT(p, MA_OWNED);
+	if ((p->p_flag & (P_KPROC | P_WEXIT)) != 0 || p->p_stats == NULL ||
+	    p->p_vmspace == NULL || p->p_vmspace == &vmspace0)
+		return (NULL);
+	pstart = p->p_stats->p_start;
+
+	mm = NULL;
+	mtx_lock(&lkpi_mm_mtx);
+	for (i = 0; i < LKPI_MM_HASH_SIZE && mm == NULL; i++) {
+		TAILQ_FOREACH(me, &lkpi_mm_hash[i], link) {
+			if (me->vmspace != p->p_vmspace ||
+			    me->pid != p->p_pid ||
+			    !timevalcmp(&me->pstart, &pstart, ==))
+				continue;
+			/*
+			 * linux_mm_dtor() takes lkpi_mm_mtx before it frees
+			 * the mm, so the mm is still there; one at mm_count
+			 * 0 is on its way out.
+			 */
+			if (!atomic_inc_not_zero(&me->mm->mm_count))
+				continue;
+			mm = me->mm;
+			break;
+		}
+	}
+	mtx_unlock(&lkpi_mm_mtx);
+	if (mm == NULL)
+		return (NULL);
+
+	/*
+	 * mm_users > 0 holds one mm_count for all users: keep ours as that
+	 * one when the users come back from 0, else give it back (it cannot
+	 * be the last one, users hold another).
+	 */
+	for (;;) {
+		users = atomic_read(&mm->mm_users);
+		if (users == 0) {
+			if (atomic_cmpxchg(&mm->mm_users, 0, 1) == 0)
+				return (mm);
+		} else if (atomic_cmpxchg(&mm->mm_users, users, users + 1) ==
+		    users) {
+			atomic_dec(&mm->mm_count);
+			return (mm);
+		}
+	}
+}
+
 int
 linux_alloc_current(struct thread *td, int flags)
 {
@@ -215,6 +279,8 @@ linux_alloc_current(struct thread *td, int flags)
 
 	PROC_LOCK(proc);
 	mm_other = find_other_mm(proc);
+	if (mm_other == NULL)
+		mm_other = find_proc_mm(proc);
 
 	/* use allocated mm_struct as a fallback */
 	if (mm_other == NULL) {
@@ -237,6 +303,8 @@ linux_alloc_current(struct thread *td, int flags)
 
 		PROC_LOCK(proc);
 		mm_other = find_other_mm(proc);
+		if (mm_other == NULL)
+			mm_other = find_proc_mm(proc);
 		if (mm_other == NULL) {
 			/* setup new mm_struct */
 			init_rwsem(&mm->mmap_sem);
