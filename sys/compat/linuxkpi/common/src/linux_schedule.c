@@ -203,15 +203,34 @@ linux_signal_pending_state(long state, struct task_struct *task)
 	return (linux_signal_pending(task));
 }
 
+/*
+ * task->task_thread is not followed: a task can outlive its thread (a
+ * driver holds a reference, as KFD's lead_thread does), and a freed thread
+ * goes back to a zone that reuses it.  Look the thread up by task->pid as
+ * linux_get_pid_task() does, and send nothing when it is gone or its ID now
+ * names a thread of another task.
+ */
 void
 linux_send_sig(int signo, struct task_struct *task)
 {
 	struct thread *td;
+	struct proc *p;
 
-	td = task->task_thread;
-	PROC_LOCK(td->td_proc);
-	tdsignal(td, signo);
-	PROC_UNLOCK(td->td_proc);
+	if (task->pid > PID_MAX) {
+		td = tdfind(task->pid, -1);
+		if (td == NULL)
+			return;
+		if (td->td_lkpi_task == task)
+			tdsignal(td, signo);
+		PROC_UNLOCK(td->td_proc);
+	} else {
+		p = pfind(task->pid);
+		if (p == NULL)
+			return;
+		if ((p->p_flag & P_WEXIT) == 0)
+			kern_psignal(p, signo);
+		PROC_UNLOCK(p);
+	}
 }
 
 int
