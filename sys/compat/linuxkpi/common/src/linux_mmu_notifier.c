@@ -69,11 +69,13 @@
  * Lock order: the subscription lock ("lkpimmu") is a leaf among sleep
  * locks.  No other sleep lock is taken while it is held: pages held for
  * devices are given back after it is dropped (lkpi_mni_hold_put() takes the
- * VM object lock).  linux_mmu_notifier_released() does not take it, as
- * find_other_mm() calls it with the process lock held.  Either would close
- * the cycle process lock -> lkpimmu -> vm object -> process lock, whose last
- * edge is vm_object_coalesce() charging swap with racct enabled
- * (swap_reserve_by_cred()).
+ * VM object lock), and lkpi_mn_subscribe() evaluates current, which may
+ * allocate a task and take the process lock, before it takes it.  Nor is it
+ * taken under the process lock: linux_mmu_notifier_released(), which
+ * find_other_mm() calls with that lock held, reads without it.  Otherwise
+ * WITNESS sees the cycle process lock -> lkpimmu -> vm object -> process
+ * lock, whose last edge is vm_object_coalesce() charging swap with racct
+ * enabled (swap_reserve_by_cred()).
  */
 
 #include <sys/param.h>
@@ -183,6 +185,7 @@ lkpi_mn_subscribe(struct mm_struct *mm,
     struct mmu_notifier_subscriptions **subsp)
 {
 	struct mmu_notifier_subscriptions *subs;
+	struct task_struct *task;
 	struct vmspace *vm;
 	struct proc *p;
 
@@ -207,6 +210,12 @@ lkpi_mn_subscribe(struct mm_struct *mm,
 		}
 	}
 
+	/*
+	 * Before the subscription lock: for a thread without a task, current
+	 * allocates one (M_WAITOK) and takes the process lock.
+	 */
+	task = current;
+	p = curproc;
 	mtx_lock(&subs->lock);
 	while (subs->binding)
 		mtx_sleep(&subs->binding, &subs->lock, 0, "lkpimnb", 0);
@@ -220,8 +229,7 @@ lkpi_mn_subscribe(struct mm_struct *mm,
 		mtx_unlock(&subs->lock);
 		return (-EINVAL);
 	}
-	p = curproc;
-	if (current->mm != mm || (p->p_flag & P_SYSTEM) != 0) {
+	if (task->mm != mm || (p->p_flag & P_SYSTEM) != 0) {
 		mtx_unlock(&subs->lock);
 		return (-EINVAL);
 	}
