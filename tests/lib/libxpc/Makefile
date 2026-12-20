@@ -1,14 +1,20 @@
 TESTSDIR= ${TESTSBASE}/lib/libxpc
 KYUAFILE= yes
+# Five programs link the hooks of the XPC_CONSUMER_FIXTURE library
+# (coordination.c, libxpc_fixture.so.5), which the world does not build.
+# Build them only when the caller names that library in XPC_SO.
+.if defined(XPC_SO)
 SCRIPTS+= xpc_receive_test
 SCRIPTS+= receive_pending_test
 SCRIPTS+= raw_drop_test
-SCRIPTS+= object_model_test decode_lifetime_test stage_a_test bsm_header_test
+SCRIPTS+= decode_lifetime_test
+SCRIPTS+= peer_reference_test
+.endif
+SCRIPTS+= object_model_test stage_a_test bsm_header_test
 SCRIPTS+= ool_limit_test
 SCRIPTS+= endpoint_listener_test
 SCRIPTS+= reply_right_test
 SCRIPTS+= pack_release_test
-SCRIPTS+= peer_reference_test
 SCRIPTS+= large_message_test
 SCRIPTS+= endpoint_message_test
 CLEANFILES+= ${SCRIPTS}
