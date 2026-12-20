@@ -63,7 +63,17 @@
  *
  * Locking: (l) subscription lock.  (a) Only modified with the subscription
  * lock held and no invalidation active; the classic list also not while a
- * release walk calls release() methods.
+ * release walk calls release() methods.  (r) Written with the subscription
+ * lock held, read without it.
+ *
+ * Lock order: the subscription lock ("lkpimmu") is a leaf among sleep
+ * locks.  No other sleep lock is taken while it is held: pages held for
+ * devices are given back after it is dropped (lkpi_mni_hold_put() takes the
+ * VM object lock).  linux_mmu_notifier_released() does not take it, as
+ * find_other_mm() calls it with the process lock held.  Either would close
+ * the cycle process lock -> lkpimmu -> vm object -> process lock, whose last
+ * edge is vm_object_coalesce() charging swap with racct enabled
+ * (swap_reserve_by_cred()).
  */
 
 #include <sys/param.h>
@@ -110,7 +120,7 @@ struct mmu_notifier_subscriptions {
 	struct vm_map_notifier	vmn;
 	struct vmspace		*vm;		/* (l) bound vmspace */
 	bool			binding;	/* (l) */
-	bool			released;	/* (l) never bound again */
+	uint8_t			released;	/* (r) never bound again */
 	bool			releasing;	/* (l) release() methods running */
 	u_int			active;		/* (l) active invalidations */
 	unsigned long		invalidate_seq;	/* (l) odd while active */
@@ -261,22 +271,21 @@ linux_mm_vmspace_acquire(struct mm_struct *mm)
 
 /*
  * Whether the address space of mm was torn down (its subscriptions were
- * released at exit or exec), for an mm that has subscriptions.
+ * released at exit or exec), for an mm that has subscriptions.  Without the
+ * subscription lock: find_other_mm() calls this with the process lock held
+ * (see the lock order at the top of this file).  released only goes from 0
+ * to 1, and the subscriptions live as long as mm.
  */
 bool
 linux_mmu_notifier_released(struct mm_struct *mm)
 {
 	struct mmu_notifier_subscriptions *subs;
-	bool released;
 
 	subs = (void *)atomic_load_acq_ptr(
 	    (volatile uintptr_t *)&mm->notifier_subscriptions);
 	if (subs == NULL)
 		return (false);
-	mtx_lock(&subs->lock);
-	released = subs->released;
-	mtx_unlock(&subs->lock);
-	return (released);
+	return (atomic_load_acq_8(&subs->released) != 0);
 }
 
 /* Called from linux_mm_dtor() when the last reference to mm is dropped. */
@@ -306,8 +315,10 @@ linux_mmu_notifier_subscriptions_destroy(struct mm_struct *mm)
  * A page the device may have written (held with HMM_PFN_WRITE) is marked
  * dirty by lkpi_page_dirty_held() before vm_page_unwire(); that function
  * states the rule.  Every path that unwires a hold comes through here:
- * lkpi_mni_unhold() for invalidations and removal, and the cleanup of
- * hmm_range_fault().
+ * lkpi_mni_unhold() for invalidations, mmu_interval_notifier_remove(), and
+ * the cleanup of hmm_range_fault().  It takes the VM object lock, so it is
+ * called without the subscription lock: the holds are taken out of
+ * lkpi_held[] under the lock and put after it is dropped.
  */
 static void
 lkpi_mni_hold_put(struct lkpi_mni_hold *h)
@@ -318,24 +329,49 @@ lkpi_mni_hold_put(struct lkpi_mni_hold *h)
 	h->m = NULL;
 }
 
-/* Drop the pages held by hmm_range_fault() for [start, end) of mni. */
+/* Holds taken out of lkpi_held[] per subscription lock hold. */
+#define	LKPI_MNI_UNHOLD_BATCH	16
+
+/*
+ * Drop the pages held by hmm_range_fault() for [start, end) of mni, for an
+ * invalidation of that range.  Called without the subscription lock; takes
+ * the holds out in batches under it and puts them after each unlock.
+ * lkpi_held[] stays: mmu_interval_notifier_remove() waits for the end of
+ * the invalidation, and hmm_range_fault() publishes no hold in the range,
+ * whose sequence invalidate() changed.
+ */
 static void
 lkpi_mni_unhold(struct mmu_notifier_subscriptions *subs,
     struct mmu_interval_notifier *mni, unsigned long start, unsigned long end)
 {
+	struct lkpi_mni_hold batch[LKPI_MNI_UNHOLD_BATCH];
 	unsigned long base, i, first, last;
+	u_int j, n;
 
-	mtx_assert(&subs->lock, MA_OWNED);
-	if (mni->lkpi_held == NULL)
+	mtx_lock(&subs->lock);
+	if (mni->lkpi_held == NULL) {
+		mtx_unlock(&subs->lock);
 		return;
+	}
 	base = trunc_page(mni->interval_tree.start);
 	first = atop(trunc_page(MAX(start, mni->interval_tree.start)) - base);
 	last = atop(MIN(end - 1, mni->interval_tree.last) - base);
-	for (i = first; i <= last; i++) {
-		if (mni->lkpi_held[i].m != NULL) {
-			lkpi_mni_hold_put(&mni->lkpi_held[i]);
-			atomic_subtract_long(&lkpi_hmm_held, 1);
+	for (i = first;;) {
+		MPASS(mni->lkpi_held != NULL);
+		for (n = 0; i <= last && n < nitems(batch); i++) {
+			if (mni->lkpi_held[i].m != NULL) {
+				batch[n++] = mni->lkpi_held[i];
+				mni->lkpi_held[i].m = NULL;
+			}
 		}
+		mtx_unlock(&subs->lock);
+		for (j = 0; j < n; j++)
+			lkpi_mni_hold_put(&batch[j]);
+		if (n != 0)
+			atomic_subtract_long(&lkpi_hmm_held, n);
+		if (i > last)
+			return;
+		mtx_lock(&subs->lock);
 	}
 }
 
@@ -506,9 +542,7 @@ lkpi_mn_invalidate_itree(struct mmu_notifier_subscriptions *subs,
 		ret = mni->ops->invalidate(mni, range, seq);
 		/* Can only fail for non-blockable ranges. */
 		WARN_ON_ONCE(!ret);
-		mtx_lock(&subs->lock);
 		lkpi_mni_unhold(subs, mni, range->start, range->end);
-		mtx_unlock(&subs->lock);
 	}
 }
 
@@ -612,7 +646,7 @@ lkpi_mn_vm_release(struct vm_map_notifier *n, vm_map_t map __unused)
 	};
 	mtx_lock(&subs->lock);
 	subs->vm = NULL;
-	subs->released = true;
+	atomic_store_rel_8(&subs->released, 1);
 	mtx_unlock(&subs->lock);
 	/*
 	 * As in Linux __mmu_notifier_release(), the interval notifiers are
@@ -847,7 +881,7 @@ mmu_interval_notifier_remove(struct mmu_interval_notifier *mni)
 	struct mmu_notifier_subscriptions *subs;
 	struct mm_struct *mm;
 	struct lkpi_mni_hold *held;
-	unsigned long seq;
+	unsigned long i, n, nheld, seq;
 
 	mm = mni->mm;
 	subs = lkpi_mn_subscriptions(mm);
@@ -864,11 +898,23 @@ mmu_interval_notifier_remove(struct mmu_interval_notifier *mni)
 	} else {
 		interval_tree_remove(&mni->interval_tree, &subs->itree);
 	}
-	lkpi_mni_unhold(subs, mni, mni->interval_tree.start,
-	    mni->interval_tree.last + 1);
 	held = mni->lkpi_held;
 	mni->lkpi_held = NULL;
 	mtx_unlock(&subs->lock);
+
+	/* Not under the subscription lock, see lkpi_mni_hold_put(). */
+	if (held != NULL) {
+		nheld = atop(trunc_page(mni->interval_tree.last) -
+		    trunc_page(mni->interval_tree.start)) + 1;
+		for (i = n = 0; i < nheld; i++) {
+			if (held[i].m != NULL) {
+				lkpi_mni_hold_put(&held[i]);
+				n++;
+			}
+		}
+		if (n != 0)
+			atomic_subtract_long(&lkpi_hmm_held, n);
+	}
 	free(held, M_LKPI_MMU);
 	mmdrop(mm);
 }
