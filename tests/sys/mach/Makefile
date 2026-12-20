@@ -51,7 +51,12 @@ mach_${_test}_test: ${.CURDIR}/mach_${_test}.zig ${.CURDIR}/file_message.zig
 	    -I${SRCTOP}/sys ${ATF_C_ARCHIVE} -femit-bin=${.TARGET}
 .endfor
 
+# A bsd.kmod.mk directory: sys/conf/kmod.mk reads LINKER_TYPE, which the
+# _NO_INCLUDE_COMPILERMK passes of buildworld (obj, cleandir) leave
+# undefined.  Leave it out of those passes; AUTO_OBJ makes its objdir.
+.if !defined(_NO_INCLUDE_COMPILERMK)
 SUBDIR+= translate_fixture
+.endif
 
 mach_identity_test: ${.CURDIR}/mach_identity.zig ${.CURDIR}/file_message.zig
 	${ZIG} build-exe ${.CURDIR}/mach_identity.zig -target x86_64-freebsd -lc \
