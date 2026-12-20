@@ -40,7 +40,7 @@ CFLAGS+= -Wno-error=unused-but-set-variable
 .if ${TARGET} == "amd64" || ${TARGET} == "i386"
 include/machine: ${.CURDIR}/Makefile
 	mkdir -p include
-	ln -sf ${.CURDIR}/../../sys/x86/include include/machine
+	ln -sfn ${.CURDIR}/../../sys/x86/include include/machine
 .endif
 
 .if ${TARGET} == "amd64" || ${TARGET} == "i386"
