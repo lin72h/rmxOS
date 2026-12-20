@@ -6,7 +6,7 @@ SCRIPTSDIR= ${TESTSDIR}
 all: coordination.o libop484_launchd.so
 ZIG?= zig
 ZIG_SYSROOT?= ${SYSROOT}
-ATF_C_ARCHIVE?= /Users/me/wip-mach/rmx-implementer/build/op395/obj/Users/me/wip-mach/rmx-implementer/build/op395/source/amd64.amd64/lib/atf/libatf-c/libprivateatf-c.a
+ATF_C_ARCHIVE?= ${SYSROOT}/usr/lib/libprivateatf-c.a
 MACH_SO?= ${SYSROOT}/usr/lib/libmach.so.5
 
 # This target owns the PID-1 fixture. Its object directory and installation

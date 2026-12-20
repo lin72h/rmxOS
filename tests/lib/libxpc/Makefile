@@ -15,7 +15,7 @@ CLEANFILES+= ${SCRIPTS}
 SCRIPTSDIR= ${TESTSDIR}
 ZIG?= zig
 ZIG_SYSROOT?= ${SYSROOT}
-ATF_C_ARCHIVE?= /Users/me/wip-mach/rmx-implementer/build/op395/obj/Users/me/wip-mach/rmx-implementer/build/op395/source/amd64.amd64/lib/atf/libatf-c/libprivateatf-c.a
+ATF_C_ARCHIVE?= ${SYSROOT}/usr/lib/libprivateatf-c.a
 XPC_SO?= ${SYSROOT}/usr/lib/libxpc.so.5
 XPC_TEST_RPATH?= /usr/tests/lib/libxpc/lib
 # The product library by its soname, for programs with no run path; XPC_SO

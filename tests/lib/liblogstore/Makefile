@@ -5,7 +5,7 @@ SCRIPTS+= asl_input_store_test logd_telemetry_test
 SCRIPTSDIR= ${TESTSDIR}
 ZIG?= zig
 ZIG_SYSROOT?= ${SYSROOT}
-ATF_C_ARCHIVE?= /Users/me/wip-mach/rmx-implementer/build/op395/obj/Users/me/wip-mach/rmx-implementer/build/op395/source/amd64.amd64/lib/atf/libatf-c/libprivateatf-c.a
+ATF_C_ARCHIVE?= ${SYSROOT}/usr/lib/libprivateatf-c.a
 .PATH: ${SRCTOP}/usr.sbin/logd
 INPUT_CFLAGS= -Wno-error -fblocks -DPRIVATE -D__APPLE__ -DLOG_LAUNCHD=192
 INPUT_CFLAGS+= -I${SRCTOP}/usr.sbin/logd -I${SRCTOP}/include/apple -I${SRCTOP}/include -I${SRCTOP}/sys

@@ -4,7 +4,7 @@ SCRIPTS+= launchd_getjob_test
 SCRIPTSDIR= ${TESTSDIR}
 ZIG?= zig
 ZIG_SYSROOT?= ${SYSROOT}
-ATF_C_ARCHIVE?= /Users/me/wip-mach/rmx-implementer/build/op395/obj/Users/me/wip-mach/rmx-implementer/build/op395/source/amd64.amd64/lib/atf/libatf-c/libprivateatf-c.a
+ATF_C_ARCHIVE?= ${SYSROOT}/usr/lib/libprivateatf-c.a
 
 launchd_getjob_test: ${.CURDIR}/launchd_getjob.zig ${.CURDIR}/job_fixture.zig ${.CURDIR}/logging_budget.zig ${.CURDIR}/logging_budget.json
 	${ZIG} build-exe ${.CURDIR}/launchd_getjob.zig -target x86_64-freebsd -lc \
