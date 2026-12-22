@@ -490,13 +490,16 @@ ld2xpc(launch_data_t ld)
 	return (xo);
 }
 
+/*
+ * rmxOS has no code signing, so no process has an entitlement: NULL, as for
+ * an entitlement a process lacks. launchd refuses an attach on it
+ * (xpc_process_attach in sbin/launchd/core.c).
+ */
 xpc_object_t
 xpc_copy_entitlement_for_token(const char *key __unused, audit_token_t *token __unused)
 {
-	xpc_u val;
 
-	val.b = true;
-	return (_xpc_prim_create(_XPC_TYPE_BOOL, val,0));
+	return (NULL);
 }
 
 

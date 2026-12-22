@@ -19,6 +19,7 @@ const O = c.xpc_object_t;
 extern const _xpc_bool_true: u8;
 extern const _xpc_bool_false: u8;
 extern const _xpc_type_bool: u8;
+extern fn xpc_copy_entitlement_for_token([*:0]const u8, *[8]u32) O; // xpc/launchd.h
 const Failure = error{ContractViolation};
 fn check(label: []const u8, ok: bool) Failure!void {
     if (!ok) {
@@ -169,6 +170,17 @@ pub fn booleanConstants() !void {
         c.xpc_release(o);
         try check("constant survives balancing", c.xpc_bool_get_value(constant) == value);
     }
+}
+// rmxOS has no entitlements: NULL for any key and token. launchd's
+// xpc_process_attach refuses a caller whose attach entitlement is NULL
+// (EPERM). Its caller, xpc_process_demux, is itself called by nothing: launchd
+// receives with XPC_PIPE_RECEIVE_MIG_ONLY and drops every XPC request unread,
+// so no client can see that EPERM.
+pub fn noEntitlements() !void {
+    if (builtin.os.tag != .freebsd) return;
+    var token: [8]u32 = @splat(0);
+    try check("no attach entitlement", xpc_copy_entitlement_for_token("XPC service entitlement attach", &token) == null);
+    try check("no entitlement by any key", xpc_copy_entitlement_for_token("org.rmxos.absent", &token) == null);
 }
 // xpc.h:56-58, 398-410, 2002: scalar setters own only the collection ref.
 pub fn temporaryBalance() !void {
@@ -325,6 +337,9 @@ test "stringBufferIndependence ORACLE_REQUIRED" {
 test "booleanConstants ORACLE_REQUIRED" {
     try booleanConstants();
 }
+test "noEntitlements" {
+    try noEntitlements();
+}
 test "temporaryBalance" {
     try temporaryBalance();
 }
@@ -345,8 +360,8 @@ const atf = if (builtin.is_test) struct {} else @cImport({
     @cInclude("atf-c.h");
 });
 extern fn atf_tp_main(c_int, [*c][*c]u8, *const fn ([*c]atf.atf_tp_t) callconv(.c) atf.atf_error_t) c_int;
-const names = [_][*:0]const u8{ "retainedChild", "sharedSlots", "replaceRemove", "inputCopies", "stringBufferIndependence", "booleanConstants", "temporaryBalance", "deepCopy", "valueEquality", "floatingEquality", "resourceCopies" };
-const functions = [_]*const fn () anyerror!void{ &retainedChild, &sharedSlots, &replaceRemove, &inputCopies, &stringBufferIndependence, &booleanConstants, &temporaryBalance, &deepCopy, &valueEquality, &floatingEquality, &resourceCopies };
+const names = [_][*:0]const u8{ "retainedChild", "sharedSlots", "replaceRemove", "inputCopies", "stringBufferIndependence", "booleanConstants", "noEntitlements", "temporaryBalance", "deepCopy", "valueEquality", "floatingEquality", "resourceCopies" };
+const functions = [_]*const fn () anyerror!void{ &retainedChild, &sharedSlots, &replaceRemove, &inputCopies, &stringBufferIndependence, &booleanConstants, &noEntitlements, &temporaryBalance, &deepCopy, &valueEquality, &floatingEquality, &resourceCopies };
 var cases: if (builtin.is_test) void else [names.len]atf.atf_tc_t = undefined;
 fn body(t: [*c]const atf.atf_tc_t) callconv(.c) void {
     _ = c.alarm(15);
