@@ -10,11 +10,12 @@
 //
 // The program links libxpc.so.5 by its soname with no run path, so
 // LD_LIBRARY_PATH selects the library under test; each case prints the path
-// of the libxpc it loaded. A forked child keeps its parent's library.
+// of the libxpc it loaded. A job a case starts uses the same library.
 //
 // Port names on rmxOS are file descriptors (kern.proc.filedesc, KF_TYPE_PORT
 // 17); mach_port_names is not implemented.
 const std = @import("std");
+const job = @import("job.zig");
 const c = @cImport({
     @cInclude("sys/cdefs.h");
     @cInclude("sys/types.h");
@@ -32,6 +33,7 @@ const c = @cImport({
     @cInclude("sys/user.h");
     @cInclude("sys/wait.h");
     @cInclude("dlfcn.h");
+    @cInclude("fcntl.h");
     @cInclude("poll.h");
     @cInclude("semaphore.h");
     @cInclude("signal.h");
@@ -509,34 +511,25 @@ fn unrepliedReleased(_: [*c]const c.atf_tc_t) callconv(.c) void {
 
 // ---- unrepliedRequestInterrupted_exit --------------------------------------
 
-// A named service served from a forked child (stage_a.zig's listeners serve
-// theirs in one process). The child exits holding the first request, before
-// it has sent the client anything.
+// A named service served from a job of its own. It exits holding the first
+// request, before it has sent the client anything.
 //
-// op-775: a forked child's checked-in service port dies with it, and the
-// client's dead-name path then interrupts the connection on any library. So
-// before it exits the child gives the service port's receive right back to
-// the parent, on a channel port the parent checked in. The service port
-// lives on; only the held request's send-once right ends at exit.
+// launchd keeps a declared service's port across the job's exit (op-144; until
+// then a forked child gave its undeclared port's receive right back to this
+// process, op-775). The service port lives on; only the held request's
+// send-once right ends at exit.
 extern var bootstrap_port: u32;
-extern fn bootstrap_check_in(u32, [*:0]const u8, *u32) c_int;
 extern fn bootstrap_look_up(u32, [*:0]const u8, *u32) c_int;
-const PortMessage = extern struct { header: c.mach_msg_header_t, count: u32, port: PortDescriptor, trailer: [128]u8 };
 var child_held: c_int = -1;
-var child_service: u32 = 0;
-var child_back: u32 = 0;
-fn childServer(name: [*:0]const u8, back_name: [*:0]const u8, ready: c_int, held: c_int) noreturn {
+fn exitServer(name: [*:0]const u8, ready_path: [*:0]const u8, held_path: [*:0]const u8) noreturn {
     _ = c.alarm(10);
-    child_held = held;
+    const ready = c.open(ready_path, c.O_WRONLY);
+    child_held = c.open(held_path, c.O_WRONLY);
+    if (ready < 0 or child_held < 0) c._exit(83);
     const l = xpc_connection_create_mach_service(name, dispatch_queue_create("op757.child", null), LISTENER);
     if (l == null) c._exit(80);
     setHandler(l, &childListener, null, null);
     xpc_connection_resume(l);
-    // In one task a send right shares the name of its receive right: the
-    // look-up names the receive right the listener checked in.
-    if (bootstrap_look_up(bootstrap_port, name, &child_service) != 0) c._exit(83);
-    if ((portType(child_service) & c.MACH_PORT_TYPE_RECEIVE) == 0) c._exit(84);
-    if (bootstrap_look_up(bootstrap_port, back_name, &child_back) != 0) c._exit(85);
     var b: u8 = 'r';
     if (c.write(ready, &b, 1) != 1) c._exit(81);
     while (true) _ = c.pause();
@@ -548,17 +541,8 @@ fn childListener(_: ?*anyopaque, _: O, o: O) callconv(.c) void {
 }
 fn childPeer(_: ?*anyopaque, _: O, o: O) callconv(.c) void {
     if (eventCode(o) >= INVALID) return;
-    // Hold the request, give the service port back, say so, and exit with
-    // the request unanswered.
+    // Hold the request, say so, and exit with the request unanswered.
     _ = xpc_retain(o);
-    var m = std.mem.zeroes(PortMessage);
-    m.header.msgh_bits = COMPLEX | c.MACH_MSG_TYPE_COPY_SEND;
-    m.header.msgh_size = @offsetOf(PortMessage, "trailer");
-    m.header.msgh_remote_port = child_back;
-    m.header.msgh_id = 775;
-    m.count = 1;
-    m.port = .{ .name = child_service, .pad1 = 0, .pad2 = 0, .disposition = c.MACH_MSG_TYPE_MOVE_RECEIVE, .kind = c.MACH_MSG_PORT_DESCRIPTOR };
-    if (c.mach_msg(&m.header, c.MACH_SEND_MSG | c.MACH_SEND_TIMEOUT, m.header.msgh_size, 0, 0, 1000, 0) != 0) c._exit(86);
     var b: u8 = 'h';
     if (c.write(child_held, &b, 1) != 1) c._exit(82);
     c._exit(0);
@@ -577,32 +561,22 @@ fn unrepliedExit(_: [*c]const c.atf_tc_t) callconv(.c) void {
     const n = c.snprintf(&buf, buf.len, "org.rmxos.op757.exit.%d", c.getpid());
     need(n > 0 and n < buf.len, "service name");
     const name: [*:0]const u8 = @ptrCast(&buf);
-    var back_buf: [96]u8 = undefined;
-    const bn = c.snprintf(&back_buf, back_buf.len, "org.rmxos.op757.back.%d", c.getpid());
-    need(bn > 0 and bn < back_buf.len, "channel name");
-    const back_name: [*:0]const u8 = @ptrCast(&back_buf);
-    var back: u32 = 0;
-    need(bootstrap_check_in(bootstrap_port, back_name, &back) == 0, "channel check-in");
-    var ready: [2]c_int = undefined;
-    var held: [2]c_int = undefined;
-    need(c.pipe(&ready) == 0 and c.pipe(&held) == 0, "pipes");
-    // Fork before this process uses libdispatch or libxpc.
-    const pid = c.fork();
-    need(pid >= 0, "fork");
-    if (pid == 0) {
-        _ = c.close(ready[0]);
-        _ = c.close(held[0]);
-        childServer(name, back_name, ready[1], held[1]);
-    }
-    _ = c.close(ready[1]);
-    _ = c.close(held[1]);
-    const served = readByte(ready[0], 'r', 3000);
+    const ready = job.fifo(std.mem.span(name), "ready");
+    const held = job.fifo(std.mem.span(name), "held");
+    job.start(.{
+        .label = std.mem.span(name),
+        .services = &.{std.mem.span(name)},
+        .args = &.{ "--exit-server", std.mem.span(name), ready.path, held.path },
+        .at_load = true,
+    });
+    const served = readByte(ready.fd, 'r', 3000);
     fact(case, "child_serving", 1, @intFromBool(served));
     if (!served) {
-        _ = c.kill(pid, c.SIGKILL);
-        _ = c.waitpid(pid, null, 0);
+        _ = job.output();
         conclude(case);
     }
+    var service: u32 = 0;
+    need(bootstrap_look_up(bootstrap_port, name, &service) == 0, "look up the service port");
     const client = &exit_client;
     client.init();
     const conn = xpc_connection_create_mach_service(name, dispatch_queue_create("op757.exit.client", null), 0);
@@ -612,29 +586,17 @@ fn unrepliedExit(_: [*c]const c.atf_tc_t) callconv(.c) void {
     const reply = &exit_reply;
     reply.init();
     sendWithReply(conn, 7, reply);
-    const holding = readByte(held[0], 'h', 3000);
+    const holding = readByte(held.fd, 'h', 3000);
     const t0 = nowMs();
     fact(case, "server_held_request", 1, @intFromBool(holding));
-    // The service port's receive right, back from the child: it outlives it.
-    var m = std.mem.zeroes(PortMessage);
-    const got = c.mach_msg(&m.header, c.MACH_RCV_MSG | c.MACH_RCV_TIMEOUT, 0, @sizeOf(PortMessage), back, 2000, 0);
-    const returned = got == 0 and (m.header.msgh_bits & COMPLEX) != 0 and m.count == 1 and m.port.disposition == c.MACH_MSG_TYPE_PORT_RECEIVE;
-    const service: u32 = if (returned) m.port.name else 0;
-    fact(case, "service_port_returned", 1, @intFromBool(returned));
     const done = reply.waitFor(1, LIMIT_MS);
     const elapsed = if (done) load(&reply.first_ms) -| t0 else nowMs() - t0;
-    _ = c.printf("xpc_b0 case=%s reply_ms_after_hold=%llu service_type=0x%x\n", case, elapsed, if (returned) portType(service) else 0);
-    var status: c_int = -1;
-    var reaped: c_int = 0;
-    const w0 = nowMs();
-    while (reaped == 0 and nowMs() - w0 < 3000) {
-        reaped = c.waitpid(pid, &status, c.WNOHANG);
-        if (reaped == 0) _ = c.usleep(10_000);
-    }
-    if (reaped == 0) {
-        _ = c.kill(pid, c.SIGKILL);
-        _ = c.waitpid(pid, &status, 0);
-    }
+    const status = job.waitExit(std.mem.span(name), 3000);
+    // The service port outlives the server: the name still leads to it.
+    var again: u32 = 0;
+    const found = bootstrap_look_up(bootstrap_port, name, &again) == 0;
+    _ = c.printf("xpc_b0 case=%s reply_ms_after_hold=%llu service_type=0x%x\n", case, elapsed, portType(service));
+    fact(case, "service_port_lives", 1, @intFromBool(found and again == service and portType(service) & c.MACH_PORT_TYPE_SEND != 0));
     // A second completion, or the connection's own interruption, would
     // arrive here; the service port is alive, so the connection has none.
     _ = c.usleep(200_000);
@@ -642,13 +604,11 @@ fn unrepliedExit(_: [*c]const c.atf_tc_t) callconv(.c) void {
     fact(case, "exit_within_limit", 1, @intFromBool(done and elapsed <= LIMIT_MS));
     fact(case, "exit_completions", 1, reply.count());
     fact(case, "connection_events_while_service_lives", 0, client.count());
-    fact(case, "child_exited_zero", 1, @intFromBool(reaped == pid and status == 0));
+    fact(case, "child_exited_zero", 1, @intFromBool(status != null and status.? == 0));
     xpc_connection_cancel(conn);
     xpc_release(conn);
-    if (returned) _ = c.mach_port_mod_refs(c.mach_task_self(), service, c.MACH_PORT_RIGHT_RECEIVE, -1);
-    _ = c.mach_port_mod_refs(c.mach_task_self(), back, c.MACH_PORT_RIGHT_RECEIVE, -1);
-    _ = c.close(ready[0]);
-    _ = c.close(held[0]);
+    _ = c.mach_port_deallocate(c.mach_task_self(), service);
+    if (found) _ = c.mach_port_deallocate(c.mach_task_self(), again);
     finalEvents(case);
     conclude(case);
 }
@@ -1142,54 +1102,16 @@ fn claimedReplyBeforeCancel(_: [*c]const c.atf_tc_t) callconv(.c) void {
 
 // launchd keeps the declared service port across job exit. Use one serial
 // target for both callbacks so the order observed is the application order.
-const service_program = "/usr/tests/lib/libxpc/reply_right_test";
-var job_path = [_:0]u8{0} ** 96;
 var job_name: [96:0]u8 = undefined;
 var job_events: Events = undefined;
 
-fn launchctl(action: [*:0]const u8, system: bool) c_int {
-    const binary = "/bin/launchctl";
-    const pid = c.fork();
-    if (pid < 0) return -1;
-    if (pid == 0) {
-        const args = [_:null]?[*:0]const u8{ binary, action, if (system) "system" else &job_path, if (system) &job_path else null };
-        _ = c.execv(binary, @ptrCast(&args));
-        c._exit(127);
-    }
-    var status: c_int = 0;
-    if (c.waitpid(pid, &status, 0) != pid) return -1;
-    return status;
-}
-fn removeJob() callconv(.c) void {
-    if (job_path[0] == 0) return;
-    _ = launchctl("unload", false);
-    _ = c.unlink(&job_path);
-    job_path[0] = 0;
+fn removeJob() void {
+    job.removeAll();
 }
 fn startJob() void {
     _ = c.snprintf(&job_name, job_name.len, "org.rmxos.op922.declared.%d", c.getpid());
-    _ = c.snprintf(&job_path, job_path.len, "/tmp/%s.plist", &job_name);
-    need(c.atexit(&removeJob) == 0, "register job cleanup");
-    const file = c.fopen(&job_path, "wx") orelse c.atf_tc_fail("create job plist");
-    // The launchd child uses the same library selection as the test process.
-    const base = c.getenv("LD_LIBRARY_PATH");
-    need(c.fprintf(
-        file,
-        "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict>" ++
-            "<key>Label</key><string>%s</string>" ++
-            "<key>LimitLoadToSessionType</key><array><string>System</string></array>" ++
-            "<key>MachServices</key><dict><key>%s</key><true/></dict>" ++
-            "<key>ThrottleInterval</key><integer>0</integer>" ++
-            "<key>ProgramArguments</key><array><string>%s</string><string>--declared-service</string><string>%s</string></array>" ++
-            "<key>EnvironmentVariables</key><dict><key>LD_LIBRARY_PATH</key><string>%s</string></dict>" ++
-            "</dict></plist>\n",
-        &job_name,
-        &job_name,
-        service_program,
-        &job_name,
-        if (base == null) @as([*:0]const u8, "/usr/lib") else base,
-    ) > 0 and c.fclose(file) == 0, "write job plist");
-    need(launchctl("bootstrap", true) == 0, "load declared Mach service");
+    const name = std.mem.sliceTo(&job_name, 0);
+    job.start(.{ .label = name, .services = &.{name}, .args = &.{ "--declared-service", name } });
 }
 const BarrierBlock = extern struct {
     isa: *anyopaque,
@@ -1348,6 +1270,46 @@ fn peerIds(_: [*c]const c.atf_tc_t) callconv(.c) void {
     conclude(case);
 }
 
+// ---- undeclaredListenerInvalid (op-144) ------------------------------------------
+
+// No job declares the name, so the listener's check-in is refused: one INVALID
+// for it and nothing more, and the name leads nowhere for a client either.
+var undeclared_listener: Events = undefined;
+var undeclared_client: Events = undefined;
+fn undeclaredListenerInvalid(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    const case = "undeclaredListenerInvalid";
+    library(case);
+    var buf: [96]u8 = undefined;
+    const n = c.snprintf(&buf, buf.len, "org.rmxos.op144.undeclared.%d", c.getpid());
+    need(n > 0 and n < buf.len, "service name");
+    const name: [*:0]const u8 = @ptrCast(&buf);
+    const listener_events = &undeclared_listener;
+    const client_events = &undeclared_client;
+    listener_events.init();
+    client_events.init();
+    const l = xpc_connection_create_mach_service(name, dispatch_queue_create("op144.undeclared.listener", null), LISTENER);
+    need(l != null, "listener object");
+    setHandler(l, &recordInto, listener_events, newEnd("listener"));
+    xpc_connection_resume(l);
+    const refused = listener_events.waitFor(1, LIMIT_MS);
+    const conn = xpc_connection_create_mach_service(name, dispatch_queue_create("op144.undeclared.client", null), 0);
+    need(conn != null, "client object");
+    setHandler(conn, &recordInto, client_events, newEnd("client"));
+    xpc_connection_resume(conn);
+    const absent = client_events.waitFor(1, LIMIT_MS);
+    _ = c.usleep(200_000);
+    fact(case, "listener_event", INVALID, if (refused) listener_events.first() else NONE);
+    fact(case, "listener_events", 1, listener_events.count());
+    fact(case, "client_event", INVALID, if (absent) client_events.first() else NONE);
+    fact(case, "client_events", 1, client_events.count());
+    xpc_connection_cancel(conn);
+    xpc_release(conn);
+    xpc_connection_cancel(l);
+    xpc_release(l);
+    finalEvents(case);
+    conclude(case);
+}
+
 const QueueReply = struct {
     queue: O,
     done: c.sem_t = undefined,
@@ -1426,12 +1388,12 @@ fn declaredHead(t: [*c]c.atf_tc_t) callconv(.c) void {
     head(t);
     _ = c.atf_tc_set_md_var(t, "require.user", "%s", "root");
 }
-var cases: [11]c.atf_tc_t = undefined;
+var cases: [12]c.atf_tc_t = undefined;
 fn add(tp: [*c]c.atf_tp_t) callconv(.c) c.atf_error_t {
-    const ids = [_][*:0]const u8{ "unrepliedRequestInterrupted_released", "unrepliedRequestInterrupted_exit", "unexpectedDescriptorReleased", "replyPortsReleased", "replyAfterCancel", "claimedReplyBeforeCancel", "declaredServiceExit", "replyThenExit", "replyQueueIsCurrent", "defaultReplyDoesNotHoldTheConnection", "peerIds" };
-    const bodies = [_]*const fn ([*c]const c.atf_tc_t) callconv(.c) void{ &unrepliedReleased, &unrepliedExit, &unexpectedDescriptorReleased, &replyPortsReleased, &replyAfterCancel, &claimedReplyBeforeCancel, &declaredServiceExit, &replyThenExit, &replyQueueIsCurrent, &defaultReplyDoesNotHoldTheConnection, &peerIds };
+    const ids = [_][*:0]const u8{ "unrepliedRequestInterrupted_released", "unrepliedRequestInterrupted_exit", "unexpectedDescriptorReleased", "replyPortsReleased", "replyAfterCancel", "claimedReplyBeforeCancel", "declaredServiceExit", "replyThenExit", "replyQueueIsCurrent", "defaultReplyDoesNotHoldTheConnection", "peerIds", "undeclaredListenerInvalid" };
+    const bodies = [_]*const fn ([*c]const c.atf_tc_t) callconv(.c) void{ &unrepliedReleased, &unrepliedExit, &unexpectedDescriptorReleased, &replyPortsReleased, &replyAfterCancel, &claimedReplyBeforeCancel, &declaredServiceExit, &replyThenExit, &replyQueueIsCurrent, &defaultReplyDoesNotHoldTheConnection, &peerIds, &undeclaredListenerInvalid };
     for (&cases, ids, bodies, 0..) |*tc, id, body, i| {
-        const metadata = if (i < 6) &head else &declaredHead;
+        const metadata = if (i < 6 and i != 1) &head else &declaredHead;
         var err = c.atf_tc_init(tc, id, metadata, body, null, c.atf_tp_get_config(tp));
         if (c.atf_is_error(err)) return err;
         err = c.atf_tp_add_tc(tp, tc);
@@ -1442,5 +1404,7 @@ fn add(tp: [*c]c.atf_tp_t) callconv(.c) c.atf_error_t {
 pub export fn main(argc: c_int, argv: [*c][*c]u8) c_int {
     if (argc == 3 and std.mem.eql(u8, std.mem.span(@as([*:0]const u8, @ptrCast(argv[1]))), "--declared-service"))
         declaredServer(@ptrCast(argv[2]));
+    if (argc == 5 and std.mem.eql(u8, std.mem.span(@as([*:0]const u8, @ptrCast(argv[1]))), "--exit-server"))
+        exitServer(@ptrCast(argv[2]), @ptrCast(argv[3]), @ptrCast(argv[4]));
     return atf_tp_main(argc, argv, &add);
 }

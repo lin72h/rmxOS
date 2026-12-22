@@ -11,7 +11,7 @@
 //
 // The program links libxpc.so.5 by its soname with no run path, so
 // LD_LIBRARY_PATH selects the library under test; each case prints the path
-// of the libxpc it loaded. A forked child keeps its parent's library.
+// of the libxpc it loaded. A job a case starts uses the same library.
 //
 // Port names on rmxOS are file descriptors and mach_port_names is not
 // implemented, so the cases count references on one name with
@@ -40,19 +40,20 @@
 // the endpoints' (COPY_SEND: the kernel copies the file), and the list holds
 // its index among the file descriptors; the receiver's libxpc makes the file
 // it received close-on-exec and gives it to an fd object. fdInMessage: to a
-// forked child; threeFdsWithData: three, beside data and an endpoint, on a
+// child; threeFdsWithData: three, beside data and an endpoint, on a
 // connection made from an endpoint; fdInArray: in an array; fdInReply: in a
 // reply. The cases look up xpc_dictionary_set_fd, xpc_dictionary_dup_fd,
 // xpc_array_set_fd and xpc_array_dup_fd with dlsym, so that a row on the
 // base library reports a result.
 //
 // op-856 adds two. fdInRequest: an fd value in a request made with a reply
-// expected (the send-once reply right first, then the file), to a forked
+// expected (the send-once reply right first, then the file), to that
 // child that writes through it and answers with a plain value.
 // fdAfterInterruptedSend: an fd value in a message whose send waits on a
 // full port and is interrupted once by a signal the sending thread handles;
 // the sender's descriptors are as before the send once it completes.
 const std = @import("std");
+const job = @import("job.zig");
 const c = @cImport({
     @cInclude("sys/cdefs.h");
     @cInclude("sys/types.h");
@@ -391,7 +392,7 @@ fn finalEvents(case: [*:0]const u8) void {
 
 // Blocks ABI (BlocksRuntime runtime.c), as in reply_right.zig. A
 // connection's handler block carries the connection's End (none in the
-// forked server); a reply block carries none.
+// job's server); a reply block carries none.
 const Fn = *const fn (?*anyopaque, O, O) callconv(.c) void;
 const Descriptor = extern struct { reserved: c_ulong, size: c_ulong };
 const Block = extern struct {
@@ -828,7 +829,7 @@ var second_events: [3]Events = undefined;
 
 // ---- endpointInReply -----------------------------------------------------------
 
-// container's shape across two processes. A forked child holds an anonymous
+// container's shape across two processes. A job holds an anonymous
 // listener and a named listener, and answers OP_GIVE on the named one with an
 // endpoint of the anonymous one. The parent asks, gets the endpoint in the
 // reply, lets the reply go, connects from the endpoint, and makes three
@@ -838,8 +839,9 @@ var child_anon: O = null;
 var child_held: O = null;
 var child_held_peer: O = null;
 var child_held_pid: u64 = 0;
-fn childServe(name: [*:0]const u8, ready: c_int) noreturn {
+fn childServe(name: [*:0]const u8, ready_path: [*:0]const u8) noreturn {
     _ = c.alarm(20);
+    const ready = c.open(ready_path, c.O_WRONLY);
     child_anon = xpc_connection_create(null, dispatch_queue_create("op796.child.anonymous", null));
     if (child_anon == null) c._exit(80);
     setHandler(child_anon, &childAnonListener, null, null);
@@ -895,20 +897,6 @@ fn readByte(fd: c_int, want: u8, ms: c_int) bool {
     var b: u8 = 0;
     return c.poll(&ready, 1, ms) == 1 and c.read(fd, &b, 1) == 1 and b == want;
 }
-fn reap(pid: c.pid_t, ms: u64) ?c_int {
-    var status: c_int = -1;
-    const start = nowMs();
-    while (nowMs() - start < ms) {
-        const r = c.waitpid(pid, &status, c.WNOHANG);
-        if (r == pid) return status;
-        _ = c.usleep(10_000);
-    }
-    return null;
-}
-fn stopChild(pid: c.pid_t) void {
-    _ = c.kill(pid, c.SIGKILL);
-    _ = c.waitpid(pid, null, 0);
-}
 fn endpointInReply(_: [*c]const c.atf_tc_t) callconv(.c) void {
     const case = "endpointInReply";
     library(case);
@@ -916,21 +904,13 @@ fn endpointInReply(_: [*c]const c.atf_tc_t) callconv(.c) void {
     const len = c.snprintf(&buf, buf.len, "org.rmxos.op796.reply.%d", c.getpid());
     need(len > 0 and len < buf.len, "service name");
     const name: [*:0]const u8 = @ptrCast(&buf);
-    var ready: [2]c_int = undefined;
-    need(c.pipe(&ready) == 0, "pipe");
-    // Fork before this process uses libdispatch or libxpc.
-    const pid = c.fork();
-    need(pid >= 0, "fork");
-    if (pid == 0) {
-        _ = c.close(ready[0]);
-        childServe(name, ready[1]);
-    }
-    _ = c.close(ready[1]);
-    const served = readByte(ready[0], 'r', 3000);
-    _ = c.close(ready[0]);
+    const label = std.mem.span(name);
+    const ready = job.fifo(label, "ready");
+    job.start(.{ .label = label, .services = &.{label}, .args = &.{ "--endpoint-server", label, ready.path }, .at_load = true });
+    const served = readByte(ready.fd, 'r', 3000);
     fact(case, "server_serving", 1, @intFromBool(served));
     if (!served) {
-        stopChild(pid);
+        _ = job.output();
         conclude(case);
     }
     const dead_start = deadNames();
@@ -953,13 +933,10 @@ fn endpointInReply(_: [*c]const c.atf_tc_t) callconv(.c) void {
     xpc_connection_cancel(named);
     xpc_release(named);
     fact(case, "named_client_invalid", 1, @intFromBool(awaitEnd(named_end, 3000)));
-    if (ask.ep == null) {
-        stopChild(pid);
-        conclude(case);
-    }
+    if (ask.ep == null) conclude(case);
     const e = ask.ep;
     const ename = endpointName(e);
-    _ = c.printf("xpc_b0 case=%s observed endpoint_name=%u type=0x%x server_pid=%d\n", case, ename, portType(ename), pid);
+    _ = c.printf("xpc_b0 case=%s observed endpoint_name=%u type=0x%x\n", case, ename, portType(ename));
     fact(case, "endpoint_names_a_send_right", 1, @intFromBool(ename != 0 and (portType(ename) & c.MACH_PORT_TYPE_SEND) != 0));
     // The reply has gone; the endpoint object alone holds the received right.
     fact(case, "send_refs_endpoint", 1, refs(ename, SEND));
@@ -999,8 +976,7 @@ fn endpointInReply(_: [*c]const c.atf_tc_t) callconv(.c) void {
     // The server exits.
     send(conn, dict(50, OP_EXIT));
     const invalid = events.waitCode(INVALID, 3000);
-    const status = reap(pid, 3000);
-    if (status == null) stopChild(pid);
+    const status = job.waitExit(label, 3000);
     _ = c.usleep(200_000);
     _ = c.printf("xpc_b0 case=%s observed events=%llu invalid=%llu interrupted=%llu last=%llu\n", case, events.count(), events.tally(INVALID), events.tally(INTERRUPTED), events.last());
     fact(case, "server_exited_zero", 1, @intFromBool(status != null and status.? == 0));
@@ -2174,9 +2150,9 @@ fn fdPair(case: [*:0]const u8, tag: [*:0]const u8, port: *u32) struct { s: O, co
 
 // ---- fdInMessage ---------------------------------------------------------------
 //
-// A pipe's write end, with a data value beside it, goes to a forked child.
-// The child closes both ends of the pipe before it serves, so the only write
-// end it can reach is the one in the message. It takes the descriptor with
+// A pipe's write end, with a data value beside it, goes to a server in a
+// job of its own ("the child" below), so the only write end it can reach is
+// the one in the message. It takes the descriptor with
 // xpc_dictionary_dup_fd and writes one byte, which the parent reads from the
 // pipe. The child's copy, the descriptor its libxpc received and gave to the
 // fd object, is close-on-exec; the dup's flags are printed, not checked.
@@ -2185,15 +2161,28 @@ fn fdPair(case: [*:0]const u8, tag: [*:0]const u8, port: *u32) struct { s: O, co
 // message's handler (a request the child answers) to after the second's, the
 // parent's from that reply to after its send. The child reports its check
 // on the ready pipe ('k') before the parent cancels, then exits on 's'.
-const FdChild = struct { pid: c.pid_t, ready: c_int, stop: c_int };
+const FdChild = struct { label: []const u8, ready: c_int, stop: c_int };
 var child_case: [*:0]const u8 = "";
 var child_before: Names = .{};
 var child_warm: u64 = 0;
 var child_messages: u64 = 0;
+// libdispatch makes its second port set when it begins to watch the client's
+// port, on a thread of its own, beside the peer's first message (op-144). The
+// snapshot waits for it: made later it would look like a descriptor left over.
+fn settledNames(s: *Names) void {
+    const start = nowMs();
+    while (true) {
+        names(s);
+        const sets = std.mem.count(c_int, s.kinds[0..s.no], &.{PORT_SET_KIND});
+        if (sets >= 2 or nowMs() - start > 1000) return;
+        _ = c.usleep(5_000);
+    }
+}
+const PORT_SET_KIND: c_int = 18; // KF_TYPE_PORTSET
 fn childFdPeer(_: ?*anyopaque, peer: O, o: O) callconv(.c) void {
     const code = eventCode(o);
     if (code == 61) {
-        names(&child_before);
+        settledNames(&child_before);
         put(&child_warm, 1);
         reply(peer, o, 61, null, 0, 0);
         return;
@@ -2221,8 +2210,10 @@ fn childFdListener(_: ?*anyopaque, _: O, o: O) callconv(.c) void {
     setHandler(o, &childFdPeer, null, null);
     xpc_connection_resume(o);
 }
-fn childFdServe(case: [*:0]const u8, name: [*:0]const u8, ready: c_int, stop: c_int) noreturn {
+fn childFdServe(case: [*:0]const u8, name: [*:0]const u8, ready_path: [*:0]const u8, stop_path: [*:0]const u8) noreturn {
     _ = c.alarm(25);
+    const ready = c.open(ready_path, c.O_WRONLY | c.O_CLOEXEC);
+    const stop = c.open(stop_path, c.O_RDWR | c.O_CLOEXEC);
     child_case = case;
     const l = xpc_connection_create_mach_service(name, dispatch_queue_create("op844.child.named", null), LISTENER);
     if (l == null) c._exit(81);
@@ -2237,21 +2228,24 @@ fn childFdServe(case: [*:0]const u8, name: [*:0]const u8, ready: c_int, stop: c_
     _ = readByte(stop, 's', 15_000);
     c._exit(if (failed) 1 else 0);
 }
-fn forkFdChild(case: [*:0]const u8, name: [*:0]const u8, data: [2]c_int) FdChild {
-    var ready: [2]c_int = undefined;
-    var stop: [2]c_int = undefined;
-    need(c.pipe(&ready) == 0 and c.pipe(&stop) == 0, "control pipes");
-    const pid = c.fork();
-    need(pid >= 0, "fork");
-    if (pid == 0) {
-        _ = c.close(ready[0]);
-        _ = c.close(stop[1]);
-        closePipe(data);
-        childFdServe(case, name, ready[1], stop[0]);
-    }
-    _ = c.close(ready[1]);
-    _ = c.close(stop[0]);
-    return .{ .pid = pid, .ready = ready[0], .stop = stop[1] };
+fn startFdChild(case: [*:0]const u8, label: []const u8) FdChild {
+    const ready = job.fifo(label, "ready");
+    const stop = job.fifo(label, "stop");
+    job.start(.{
+        .label = label,
+        .services = &.{label},
+        .args = &.{ "--fd-server", std.mem.span(case), label, ready.path, stop.path },
+        .at_load = true,
+    });
+    return .{ .label = label, .ready = ready.fd, .stop = stop.fd };
+}
+// Ends the child, prints its facts, and adds its exit status to the case's.
+fn endFdChild(case: [*:0]const u8, child: FdChild) void {
+    const stopped = writeByte(child.stop, 's');
+    const status = job.waitExit(child.label, 4000);
+    _ = job.output();
+    fact(case, "child_stop_sent", 1, @intFromBool(stopped));
+    fact(case, "child_exit_status", 0, if (status) |st| @intCast(st) else NONE);
 }
 fn fdInMessage(_: [*c]const c.atf_tc_t) callconv(.c) void {
     const case = "fdInMessage";
@@ -2259,12 +2253,11 @@ fn fdInMessage(_: [*c]const c.atf_tc_t) callconv(.c) void {
     var buf: [96]u8 = undefined;
     const name = std.fmt.bufPrintZ(&buf, "org.rmxos.op844.fd.{d}", .{c.getpid()}) catch unreachable;
     const data = makePipe();
-    // Fork before this process uses libdispatch or libxpc.
-    const child = forkFdChild(case, name.ptr, data);
+    const child = startFdChild(case, name);
     const served = readByte(child.ready, 'r', 3000);
     fact(case, "child_serving", 1, @intFromBool(served));
     if (!served) {
-        stopChild(child.pid);
+        _ = job.output();
         conclude(case);
     }
     named_events.init();
@@ -2290,13 +2283,7 @@ fn fdInMessage(_: [*c]const c.atf_tc_t) callconv(.c) void {
     fact(case, "send_interrupted", 0, named_events.tally(INTERRUPTED));
     retire(conn);
     finalEvents(case);
-    const stopped = writeByte(child.stop, 's');
-    const status = reap(child.pid, 4000);
-    if (status == null) stopChild(child.pid);
-    fact(case, "child_stop_sent", 1, @intFromBool(stopped));
-    fact(case, "child_exit_status", 0, if (status) |st| @intCast(st) else NONE);
-    _ = c.close(child.ready);
-    _ = c.close(child.stop);
+    endFdChild(case, child);
     closePipe(data);
     conclude(case);
 }
@@ -2434,7 +2421,7 @@ fn fdInReply(_: [*c]const c.atf_tc_t) callconv(.c) void {
 // ---- fdInRequest (op-856) --------------------------------------------------------
 //
 // A request made with a reply expected carries a pipe's write end: its body
-// is the send-once reply right first, then the file. fdInMessage's forked
+// is the send-once reply right first, then the file. fdInMessage's
 // child serves it (code 65): it takes the descriptor with
 // xpc_dictionary_dup_fd, writes one byte, closes its copy and replies with a
 // plain value. The parent reads the byte from the pipe and receives the
@@ -2448,12 +2435,11 @@ fn fdInRequest(_: [*c]const c.atf_tc_t) callconv(.c) void {
     var buf: [96]u8 = undefined;
     const name = std.fmt.bufPrintZ(&buf, "org.rmxos.op856.fdrequest.{d}", .{c.getpid()}) catch unreachable;
     const data = makePipe();
-    // Fork before this process uses libdispatch or libxpc.
-    const child = forkFdChild(case, name.ptr, data);
+    const child = startFdChild(case, name);
     const served = readByte(child.ready, 'r', 3000);
     fact(case, "child_serving", 1, @intFromBool(served));
     if (!served) {
-        stopChild(child.pid);
+        _ = job.output();
         conclude(case);
     }
     named_events.init();
@@ -2481,13 +2467,7 @@ fn fdInRequest(_: [*c]const c.atf_tc_t) callconv(.c) void {
     fact(case, "send_interrupted", 0, named_events.tally(INTERRUPTED));
     retire(conn);
     finalEvents(case);
-    const stopped = writeByte(child.stop, 's');
-    const status = reap(child.pid, 4000);
-    if (status == null) stopChild(child.pid);
-    fact(case, "child_stop_sent", 1, @intFromBool(stopped));
-    fact(case, "child_exit_status", 0, if (status) |st| @intCast(st) else NONE);
-    _ = c.close(child.ready);
-    _ = c.close(child.stop);
+    endFdChild(case, child);
     closePipe(data);
     conclude(case);
 }
@@ -2773,9 +2753,10 @@ fn fdAfterInterruptedSend(_: [*c]const c.atf_tc_t) callconv(.c) void {
 }
 
 extern fn atf_tp_main(c_int, [*c][*c]u8, *const fn ([*c]c.atf_tp_t) callconv(.c) c.atf_error_t) c_int;
-// endpointInReply, fdInMessage and fdInRequest may take 30 s (a forked child), each other 15 s.
+// endpointInReply, fdInMessage and fdInRequest may take 30 s (a job of their own), each other 15 s.
 fn longHead(t: [*c]c.atf_tc_t) callconv(.c) void {
     _ = c.atf_tc_set_md_var(t, "timeout", "%s", "30");
+    _ = c.atf_tc_set_md_var(t, "require.user", "%s", "root");
 }
 fn shortHead(t: [*c]c.atf_tc_t) callconv(.c) void {
     _ = c.atf_tc_set_md_var(t, "timeout", "%s", "15");
@@ -2797,5 +2778,7 @@ pub export fn main(argc: c_int, argv: [*c][*c]u8) c_int {
     // The definition the hook calls: the one libxpc would bind without it.
     const rtld_next: ?*anyopaque = @ptrFromInt(std.math.maxInt(usize)); // RTLD_NEXT
     if (c.dlsym(rtld_next, "mach_msg_send")) |f| next_send = @ptrCast(@alignCast(f));
+    if (argc == 4 and std.mem.eql(u8, std.mem.span(argv[1]), "--endpoint-server")) childServe(argv[2], argv[3]);
+    if (argc == 6 and std.mem.eql(u8, std.mem.span(argv[1]), "--fd-server")) childFdServe(argv[2], argv[3], argv[4], argv[5]);
     return atf_tp_main(argc, argv, &add);
 }

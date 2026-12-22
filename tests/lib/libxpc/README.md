@@ -101,15 +101,16 @@ SONAME can select an already-loaded system `libxpc` before RUNPATH is used.
 
 `stage_a.zig` also holds the stage A connection cases. Listeners check in
 with PID 1 launchd and clients look the name up through it; each case uses
-its own name, `org.rmxos.op246.<case>.<pid>`, and runs as root under the
-guest batch. Handlers are Blocks ABI literals built in Zig, so a handler can
+its own name, `org.rmxos.op246.<case>.<pid>`, runs as a launchd job that
+declares it (`job.zig`, op-144), and runs as root under the guest batch. Handlers are Blocks ABI literals built in Zig, so a handler can
 retain the connection it serves the way a capturing Swift closure does.
 
 - `tokenFields` re-executes the program as a client. The client looks the
   name up as root and then drops to the `tests` user (977:977) before it
   sends: launchd sends a non-root anonymous caller to a per-user bootstrap
   (`sbin/launchd/core.c:9293`). The kernel stamps the audit token at send.
-- `retentionCheckInFails` holds `org.rmxos.logd.retention` itself, loads a
+- `retentionCheckInFails` has a job that declares
+  `org.rmxos.logd.retention` hold it, loads another
   job running logd-retention, and reads the job's `LastExitStatus` from
   `launchctl list <label>`.
 - The base programs under `/usr/tests/op246-base/` bind the 8e9c9656
@@ -189,7 +190,7 @@ right shares its port's name, so the in-process cases count references on the
 target listener's own name (`mach_port_get_refs`); in another task a received
 endpoint's name is read from its description, `(endpoint) <name>`.
 
-- `endpointInReply` (`container`'s shape): a forked child holds an anonymous
+- `endpointInReply` (`container`'s shape): a job holds an anonymous
   and a named listener and answers on the named one with an endpoint of the
   anonymous one. The parent connects from the endpoint after the reply has
   gone and makes three request-and-reply exchanges, the first held while the
@@ -243,8 +244,8 @@ makes each file close-on-exec and gives it to an fd object. The cases look up
 compares its descriptors other than port names from after one plain exchange
 to after its objects are released.
 
-- `fdInMessage`: a pipe's write end, with data beside it, goes to a forked
-  child that holds no end of the pipe; the child writes one byte through its
+- `fdInMessage`: a pipe's write end, with data beside it, goes to a
+  child, a job, that holds no end of the pipe; the child writes one byte through its
   `xpc_dictionary_dup_fd`, and the parent reads it. The child's received
   copy is close-on-exec.
 - `threeFdsWithData`: three descriptors under three keys, with data and an
@@ -259,7 +260,7 @@ to after its objects are released.
 
 - `fdInRequest`: a request made with a reply expected carries a pipe's write
   end (the send-once reply right first, then the file) to `fdInMessage`'s
-  forked child, which writes one byte through its `xpc_dictionary_dup_fd`,
+  child, which writes one byte through its `xpc_dictionary_dup_fd`,
   closes its copy and replies with a plain value. Each side's descriptors
   other than port names are back where they started.
 - `fdAfterInterruptedSend`: a never-resumed listener's port holds five plain
@@ -289,3 +290,14 @@ too: equal and with one hash inside a group, unequal and with two outside it.
 The groups are macOS 27.3.1's answers. A received dictionary equals the one
 sent: the message number libxpc keeps in it is no part of its value.
 `valueEquality` and `floatingEquality` pass since op-144.
+
+# A listener's name is declared (op-144)
+
+`xpc_connection_create_mach_service` with the listener flag checks in only a
+name that the process's launchd job lists under `MachServices`.
+`reply_right_test:undeclaredListenerInvalid`: a listener on any other name gets
+one INVALID, and so does a client of that name.
+
+`job.zig` runs a case's server as such a job (`start`), or the whole case when
+it looks at both ends in one process (`runCase`): the case then has the job's
+result, and prints what the job wrote.

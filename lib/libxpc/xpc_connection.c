@@ -31,6 +31,7 @@
 #include <unistd.h>
 #include <mach/mach.h>
 #include <servers/bootstrap.h>
+#include <bootstrap_priv.h>
 #include <xpc/xpc.h>
 #include <machine/atomic.h>
 #include <Block.h>
@@ -267,8 +268,13 @@ xpc_connection_attach(struct xpc_connection *conn)
 			conn->xc_owns_local_port = false;
 			conn->xc_owns_local_send = false;
 		}
-		kr = bootstrap_check_in(bootstrap_port,
-		    __DECONST(char *, conn->xc_name), &port);
+		/*
+		 * The name has to be declared by this process's launchd job;
+		 * a plain check-in would make launchd create it.
+		 */
+		kr = bootstrap_check_in2(bootstrap_port,
+		    __DECONST(char *, conn->xc_name), &port,
+		    BOOTSTRAP_STRICT_CHECKIN);
 		if (kr != KERN_SUCCESS)
 			return (false);
 		conn->xc_local_port = port;

@@ -4,6 +4,7 @@
 // library without them fails a named check instead of failing to link.
 const std = @import("std");
 const builtin = @import("builtin");
+const job = @import("job.zig");
 const c = @cImport({
     @cDefine("OS_OBJECT_USE_OBJC", "0");
     @cInclude("Availability.h");
@@ -541,8 +542,9 @@ fn listenerEvent(ctx: ?*anyopaque, _: O, o: O) callconv(.c) void {
     }
     _ = c.sem_post(&s.peer_sem);
 }
+// A name of the job this case runs in: declared() lists each case's tags.
 fn serviceName(buf: *[96]u8, tag: []const u8) [*:0]const u8 {
-    const n = c.snprintf(buf, buf.len, "org.rmxos.op246.%.*s.%d", @as(c_int, @intCast(tag.len)), tag.ptr, c.getpid());
+    const n = c.snprintf(buf, buf.len, "org.rmxos.op246.%.*s.%d", @as(c_int, @intCast(tag.len)), tag.ptr, job.casePid());
     std.debug.assert(n > 0 and n < buf.len);
     return @ptrCast(buf);
 }
@@ -1206,8 +1208,17 @@ pub fn tokenFields() !void {
     dispatch_release(q);
 }
 
-// logd-retention's managed server exits non-zero when its check-in fails: this
-// process holds the service name first. The base program runs the parent
+// Holds a declared name for another process's case: an echo listener.
+fn holdRole(name: [*:0]const u8) u8 {
+    _ = c.alarm(15);
+    const s = &sa_server;
+    serverInit(s, .echo);
+    listen(s, name, serialQueue()) catch return 2;
+    while (true) _ = c.pause();
+}
+
+// logd-retention's managed server exits non-zero when its check-in fails: a
+// job that declares the service name holds it first. The base program runs the parent
 // image's logd-retention, staged beside it.
 fn exitStatus(text: []const u8) ?i64 {
     if (std.mem.indexOf(u8, text, "\"PID\"") != null) return null;
@@ -1221,13 +1232,17 @@ fn exitStatus(text: []const u8) ?i64 {
     return if (v == 0) null else v;
 }
 pub fn retentionCheckInFails() !void {
-    const s = &sa_server;
-    serverInit(s, .echo);
+    const service = "org.rmxos.logd.retention";
+    var label: [96]u8 = undefined;
+    job.start(.{
+        .label = std.mem.span(serviceName(&label, "holder")),
+        .services = &.{service},
+        .args = &.{ "--op144-hold", service },
+    });
     const q = serialQueue();
-    try listen(s, "org.rmxos.logd.retention", q);
     const events = &sa_events;
     events.init();
-    const probe = try client("org.rmxos.logd.retention", q, events);
+    const probe = try client(service, q, events);
     xpc_connection_resume(probe);
     try exchange(probe, 9);
     stop(probe);
@@ -1255,7 +1270,6 @@ pub fn retentionCheckInFails() !void {
     _ = c.unlink(plist);
     std.debug.print("stage_a retention program={s} status={?d}\n", .{ program, status });
     try check("logd-retention exits 1 when its check-in fails", status != null and status.? == 256);
-    stop(s.listener);
     try finalEvents();
     dispatch_release(q);
 }
@@ -1283,10 +1297,40 @@ extern fn atf_tp_main(c_int, [*c][*c]u8, *const fn ([*c]atf.atf_tp_t) callconv(.
 const names = [_][*:0]const u8{ "dictionaryCreateEmpty", "dictionaryGetDictionary", "fdLocal", "setValueNullRemoves", "secondArrayInsertRefused", "activateInactive", "absentServiceInvalid", "defaultTargetQueue", "peerHoldsUntilActivated", "peerReleasedAfterInvalid", "cancelNotifiesPeer", "cancelNotifiesPeerChild", "concurrentSends", "cancelWhileHandlerRuns", "handlerSwapWhileActive", "noStdout", "noStderr", "tokenFields", "retentionCheckInFails" };
 const functions = [_]*const fn () anyerror!void{ &dictionaryCreateEmpty, &dictionaryGetDictionary, &fdLocal, &setValueNullRemoves, &secondArrayInsertRefused, &activateInactive, &absentServiceInvalid, &defaultTargetQueue, &peerHoldsUntilActivated, &peerReleasedAfterInvalid, &cancelNotifiesPeer, &cancelNotifiesPeerChild, &concurrentSends, &cancelWhileHandlerRuns, &handlerSwapWhileActive, &noStdout, &noStderr, &tokenFields, &retentionCheckInFails };
 var cases: if (builtin.is_test) void else [names.len]atf.atf_tc_t = undefined;
+// The tags of the names a case listens on. Both ends of such a case are in
+// one process, so the case runs as a launchd job that declares them.
+fn declared(name: []const u8) []const []const u8 {
+    const T = []const []const u8;
+    const map = std.StaticStringMap(T).initComptime(.{
+        .{ "activateInactive", @as(T, &.{"activate"}) },
+        .{ "absentServiceInvalid", @as(T, &.{"taken"}) },
+        .{ "defaultTargetQueue", @as(T, &.{"default"}) },
+        .{ "peerHoldsUntilActivated", @as(T, &.{"hold"}) },
+        .{ "peerReleasedAfterInvalid", @as(T, &.{"release"}) },
+        .{ "cancelNotifiesPeer", @as(T, &.{"cancel"}) },
+        .{ "cancelNotifiesPeerChild", @as(T, &.{"cancelchild"}) },
+        .{ "concurrentSends", @as(T, &.{"concurrent"}) },
+        .{ "cancelWhileHandlerRuns", @as(T, &.{"running"}) },
+        .{ "handlerSwapWhileActive", @as(T, &.{ "swap", "swaprace" }) },
+        .{ "noStdout", @as(T, &.{"stdout"}) },
+        .{ "noStderr", @as(T, &.{"stderr"}) },
+        .{ "tokenFields", @as(T, &.{"token"}) },
+    });
+    return map.get(name) orelse &.{};
+}
 fn body(t: [*c]const atf.atf_tc_t) callconv(.c) void {
     _ = c.alarm(15);
     for (names, functions) |name, f| if (std.mem.eql(u8, std.mem.span(atf.atf_tc_get_ident(t)), std.mem.span(name))) {
         case_name = name;
+        const tags = declared(std.mem.span(name));
+        if (tags.len != 0 and !job.inside()) {
+            var buffers: [3][96]u8 = undefined;
+            var services: [2][]const u8 = undefined;
+            for (tags, 0..) |tag, i| services[i] = std.mem.span(serviceName(&buffers[i], tag));
+            // The case has 15 s of its own, inside the job.
+            _ = c.alarm(25);
+            job.runCase(std.mem.span(name), std.mem.span(serviceName(&buffers[2], "case")), services[0..tags.len], 20_000);
+        }
         f() catch atf.atf_tc_fail("stage A contract failed; see named check");
         return;
     };
@@ -1302,8 +1346,11 @@ fn add(tp: [*c]atf.atf_tp_t) callconv(.c) atf.atf_error_t {
 }
 pub fn main(argc: c_int, argv: [*c][*c]u8) callconv(.c) c_int {
     self_path = @ptrCast(argv[0]);
+    if (argc == 3 and std.mem.eql(u8, std.mem.span(argv[1]), "--op144-hold")) return holdRole(argv[2]);
     if (argc == 3 and std.mem.eql(u8, std.mem.span(argv[1]), "--op246-client")) return clientRole(argv[2]);
     if (argc == 3 and std.mem.eql(u8, std.mem.span(argv[1]), "--op257-cancel")) return cancelRole(argv[2]);
+    // After the roles: a client that a case starts has its job's environment.
+    job.once();
     return atf_tp_main(argc, argv, &add);
 }
 comptime {
