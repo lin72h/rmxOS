@@ -387,6 +387,13 @@ linux_madvise_common(struct thread *td, uintptr_t addr, size_t len, int behav)
 		return (kern_minherit(td, addr, len, INHERIT_ZERO));
 	case LINUX_MADV_KEEPONFORK:
 		return (kern_minherit(td, addr, len, INHERIT_COPY));
+	case LINUX_MADV_POPULATE_READ:
+	case LINUX_MADV_POPULATE_WRITE:
+		/*
+		 * Don't warn - Bun uses them a lot, and has to handle
+		 * EINVAL anyway, as Linux before 5.14 returns it too.
+		 */
+		return (EINVAL);
 	case LINUX_MADV_HWPOISON:
 		linux_msg(curthread, "unsupported madvise MADV_HWPOISON");
 		return (EINVAL);
