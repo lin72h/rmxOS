@@ -1138,21 +1138,24 @@ _Static_assert(sizeof(struct xpc_note) < offsetof(struct xpc_message, data),
     "an older library refuses a note as too short");
 
 /*
- * Send the note id to client. The caller keeps its right. Without room on the
- * client's port this waits timeout milliseconds at most, or for as long as it
- * takes with XPC_PIPE_NOTE_WAIT. False: not sent.
+ * Send the note id to client, with a send right made from local when that is
+ * not null. The caller keeps its rights. Without room on the client's port this
+ * waits timeout milliseconds at most, or for as long as it takes with
+ * XPC_PIPE_NOTE_WAIT. False: not sent.
  */
 __private_extern__ bool
-xpc_pipe_send_note(mach_port_t client, mach_msg_id_t id, uint64_t number,
-    mach_msg_timeout_t timeout)
+xpc_pipe_send_note(mach_port_t client, mach_msg_id_t id, mach_port_t local,
+    uint64_t number, mach_msg_timeout_t timeout)
 {
 	struct xpc_note note;
 	kern_return_t kr;
 
 	memset(&note, 0, sizeof(note));
-	note.header.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0);
+	note.header.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND,
+	    local != MACH_PORT_NULL ? MACH_MSG_TYPE_MAKE_SEND : 0);
 	note.header.msgh_size = sizeof(note);
 	note.header.msgh_remote_port = client;
+	note.header.msgh_local_port = local;
 	note.header.msgh_id = id;
 	note.number = number;
 	kr = mach_msg(&note.header, MACH_SEND_MSG |
@@ -1160,7 +1163,7 @@ xpc_pipe_send_note(mach_port_t client, mach_msg_id_t id, uint64_t number,
 	    sizeof(note), 0, MACH_PORT_NULL, timeout, MACH_PORT_NULL);
 	if (kr == KERN_SUCCESS)
 		return (true);
-	/* The kernel gave it back: its copy of the right is ours to release. */
+	/* The kernel gave it back: the rights in it are ours to release. */
 	if ((kr & ~MACH_MSG_MASK) == MACH_SEND_TIMED_OUT ||
 	    (kr & ~MACH_MSG_MASK) == MACH_SEND_INTERRUPTED)
 		xpc_pipe_release_returned(&note.header, MACH_MSG_TYPE_COPY_SEND,
@@ -1168,7 +1171,10 @@ xpc_pipe_send_note(mach_port_t client, mach_msg_id_t id, uint64_t number,
 	return (false);
 }
 
-/* Whether message is the note id, and its number. */
+/*
+ * Whether message is the note id, and its number. Only the introduction carries
+ * a right, a send right.
+ */
 static bool
 xpc_pipe_is_note(const struct xpc_recv_message *message, mach_msg_id_t id,
     uint64_t *number)
@@ -1178,8 +1184,12 @@ xpc_pipe_is_note(const struct xpc_recv_message *message, mach_msg_id_t id,
 	note = (const void *)message;
 	if (note->header.msgh_id != id ||
 	    note->header.msgh_size != sizeof(*note) ||
-	    (note->header.msgh_bits & MACH_MSGH_BITS_COMPLEX) != 0 ||
-	    note->header.msgh_remote_port != MACH_PORT_NULL)
+	    (note->header.msgh_bits & MACH_MSGH_BITS_COMPLEX) != 0)
+		return (false);
+	if (id == XPC_PIPE_PEER_HERE_ID ?
+	    MACH_MSGH_BITS_REMOTE(note->header.msgh_bits) !=
+	    MACH_MSG_TYPE_PORT_SEND : note->header.msgh_remote_port !=
+	    MACH_PORT_NULL)
 		return (false);
 	*number = note->number;
 	return (true);
@@ -1262,8 +1272,8 @@ xpc_pipe_drop(mach_port_t local)
  * buffer of its own. One that is not read (over the cap, no memory for its
  * buffer, or too large again) is logged, taken off the queue once, and
  * returned as EMSGSIZE or ENOMEM: one message handled, none for the caller.
- * The kernel's no-senders notification is XPC_PIPE_NO_SENDERS, and word that a
- * conversation is over XPC_PIPE_PEER_GONE.
+ * The kernel's no-senders notification is XPC_PIPE_NO_SENDERS, word that a
+ * conversation is over XPC_PIPE_PEER_GONE, and a new peer's XPC_PIPE_PEER_HERE.
  */
 int
 xpc_pipe_receive(mach_port_t local, mach_port_t *remote, xpc_object_t *result,
@@ -1325,9 +1335,11 @@ xpc_pipe_receive(mach_port_t local, mach_port_t *remote, xpc_object_t *result,
 		error = XPC_PIPE_NO_SENDERS;
 	else if (xpc_pipe_is_note(buf, XPC_PIPE_PEER_GONE_ID, id))
 		error = XPC_PIPE_PEER_GONE;
+	else if (xpc_pipe_is_note(buf, XPC_PIPE_PEER_HERE_ID, id))
+		error = XPC_PIPE_PEER_HERE;
 	else
 		error = xpc_pipe_decode(buf, capacity, false, result, id);
-	if (error == 0) {
+	if (error == 0 || error == XPC_PIPE_PEER_HERE) {
 		/* The caller owns this right; a request's send-once right is the object's. */
 		*remote = request->msgh_remote_port;
 	}

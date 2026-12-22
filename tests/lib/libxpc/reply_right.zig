@@ -2679,6 +2679,29 @@ fn serviceEndsUnserved(_: [*c]const c.atf_tc_t) callconv(.c) void {
 }
 
 // The client has had no word from its peer, and a message is queued.
+fn serverKilledWithQueue(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    const case = "serverKilledWithQueue";
+    library(case);
+    const l = life(0, "serves");
+    sendValue(l.conn, HOLD);
+    const p = l.pid(5000);
+    sendValue(l.conn, 200);
+    awaitOut(l.conn);
+    fact(case, "events_before", 0, l.events.count());
+    const start = nowMs();
+    endProcess(p, true);
+    const told = l.events.waitFor(1, 1000);
+    _ = c.printf("xpc_b0 case=%s event_after_ms=%llu\n", case, nowMs() - start);
+    fact(case, "told_within_1s", 1, @intFromBool(told));
+    oneInterruption(case, "client", &l.events, told);
+    ask(l.conn, 4, &l.told[0]);
+    servedAnew(case, "client", &l.told[0], p, 4);
+    fact(case, "events_at_end", 1, l.events.count());
+    retireLives();
+    finalEvents(case);
+    conclude(case);
+}
+
 // The reply is out when the process ends, and another message is queued.
 fn replyThenKilled(_: [*c]const c.atf_tc_t) callconv(.c) void {
     const case = "replyThenKilled";
@@ -2835,10 +2858,10 @@ fn againHead(t: [*c]c.atf_tc_t) callconv(.c) void {
     declaredHead(t);
     _ = c.atf_tc_set_md_var(t, "timeout", "%s", "90");
 }
-var cases: [38]c.atf_tc_t = undefined;
+var cases: [39]c.atf_tc_t = undefined;
 fn add(tp: [*c]c.atf_tp_t) callconv(.c) c.atf_error_t {
-    const ids = [_][*:0]const u8{ "unrepliedRequestInterrupted_released", "unrepliedRequestInterrupted_exit", "unexpectedDescriptorReleased", "replyPortsReleased", "replyAfterCancel", "claimedReplyBeforeCancel", "declaredServiceExit", "replyThenExit", "replyQueueIsCurrent", "defaultReplyDoesNotHoldTheConnection", "peerIds", "undeclaredListenerInvalid", "peerTurnedAway", "peerTurnedAwayRequest", "sendAfterInterrupted", "peerCancelledAfterAnswer", "peerCancelledMessageKept", "messagesBehindCancelledPeer", "sendAfterPeerCancelled", "cancelWhileClientSends", "serverExits", "anonymousServerExits", "backlogLostWithPeer", "refusedSendNewPeer", "cancelWhileListenerHeld", "cancelOnFullPort", "lateGone", "peerSendsWhileCancelled", "sentBeforeCancelArrives", "burstAcrossCancel", "receivedDictionarySentOn", "serviceEndsWithWaiting", "serviceEndsUnserved", "replyThenKilled", "resendFromReplyHandler", "requestRetriedOnce", "olderListener", "olderClient" };
-    const bodies = [_]*const fn ([*c]const c.atf_tc_t) callconv(.c) void{ &unrepliedReleased, &unrepliedExit, &unexpectedDescriptorReleased, &replyPortsReleased, &replyAfterCancel, &claimedReplyBeforeCancel, &declaredServiceExit, &replyThenExit, &replyQueueIsCurrent, &defaultReplyDoesNotHoldTheConnection, &peerIds, &undeclaredListenerInvalid, &peerTurnedAway, &peerTurnedAwayRequest, &sendAfterInterrupted, &peerCancelledAfterAnswer, &peerCancelledMessageKept, &messagesBehindCancelledPeer, &sendAfterPeerCancelled, &cancelWhileClientSends, &serverExits, &anonymousServerExits, &backlogLostWithPeer, &refusedSendNewPeer, &cancelWhileListenerHeld, &cancelOnFullPort, &lateGone, &peerSendsWhileCancelled, &sentBeforeCancelArrives, &burstAcrossCancel, &receivedDictionarySentOn, &serviceEndsWithWaiting, &serviceEndsUnserved, &replyThenKilled, &resendFromReplyHandler, &requestRetriedOnce, &olderListener, &olderClient };
+    const ids = [_][*:0]const u8{ "unrepliedRequestInterrupted_released", "unrepliedRequestInterrupted_exit", "unexpectedDescriptorReleased", "replyPortsReleased", "replyAfterCancel", "claimedReplyBeforeCancel", "declaredServiceExit", "replyThenExit", "replyQueueIsCurrent", "defaultReplyDoesNotHoldTheConnection", "peerIds", "undeclaredListenerInvalid", "peerTurnedAway", "peerTurnedAwayRequest", "sendAfterInterrupted", "peerCancelledAfterAnswer", "peerCancelledMessageKept", "messagesBehindCancelledPeer", "sendAfterPeerCancelled", "cancelWhileClientSends", "serverExits", "anonymousServerExits", "backlogLostWithPeer", "refusedSendNewPeer", "cancelWhileListenerHeld", "cancelOnFullPort", "lateGone", "peerSendsWhileCancelled", "sentBeforeCancelArrives", "burstAcrossCancel", "receivedDictionarySentOn", "serviceEndsWithWaiting", "serviceEndsUnserved", "serverKilledWithQueue", "replyThenKilled", "resendFromReplyHandler", "requestRetriedOnce", "olderListener", "olderClient" };
+    const bodies = [_]*const fn ([*c]const c.atf_tc_t) callconv(.c) void{ &unrepliedReleased, &unrepliedExit, &unexpectedDescriptorReleased, &replyPortsReleased, &replyAfterCancel, &claimedReplyBeforeCancel, &declaredServiceExit, &replyThenExit, &replyQueueIsCurrent, &defaultReplyDoesNotHoldTheConnection, &peerIds, &undeclaredListenerInvalid, &peerTurnedAway, &peerTurnedAwayRequest, &sendAfterInterrupted, &peerCancelledAfterAnswer, &peerCancelledMessageKept, &messagesBehindCancelledPeer, &sendAfterPeerCancelled, &cancelWhileClientSends, &serverExits, &anonymousServerExits, &backlogLostWithPeer, &refusedSendNewPeer, &cancelWhileListenerHeld, &cancelOnFullPort, &lateGone, &peerSendsWhileCancelled, &sentBeforeCancelArrives, &burstAcrossCancel, &receivedDictionarySentOn, &serviceEndsWithWaiting, &serviceEndsUnserved, &serverKilledWithQueue, &replyThenKilled, &resendFromReplyHandler, &requestRetriedOnce, &olderListener, &olderClient };
     for (&cases, ids, bodies, 0..) |*tc, id, body, i| {
         const metadata = if (i < 6 and i != 1) &head else if (i >= 31) &againHead else &declaredHead;
         var err = c.atf_tc_init(tc, id, metadata, body, null, c.atf_tp_get_config(tp));

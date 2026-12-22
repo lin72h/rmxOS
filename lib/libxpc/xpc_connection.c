@@ -1209,6 +1209,8 @@ xpc_connection_handle_reply(struct xpc_pending_call *call, bool take)
 		 * request's handler learns of the loss, and what it sends is
 		 * the next conversation's.
 		 */
+		if (kr == XPC_PIPE_PEER_HERE && MACH_PORT_VALID(remote))
+			(void)mach_port_deallocate(mach_task_self(), remote);
 		if (take && xpc_connection_is_client(conn) &&
 		    !atomic_load_acq_int(&conn->xc_cancelled))
 			xpc_connection_take(conn);
@@ -1633,7 +1635,8 @@ xpc_connection_part(void *context)
 		else
 			timeout = conn->xc_told ? 0 : XPC_PART_TIMEOUT_MS;
 		(void)xpc_pipe_send_note(conn->xc_remote_port,
-		    XPC_PIPE_PEER_GONE_ID, conn->xc_client_number, timeout);
+		    XPC_PIPE_PEER_GONE_ID, MACH_PORT_NULL,
+		    conn->xc_client_number, timeout);
 	}
 	xpc_connection_unlist(conn);
 	xpc_release(conn);
@@ -2236,7 +2239,7 @@ xpc_connection_drop_message(xpc_object_t message, mach_port_t remote,
 
 	if (conversation != 0 && MACH_PORT_VALID(remote))
 		(void)xpc_pipe_send_note(remote, XPC_PIPE_PEER_GONE_ID,
-		    conversation, 0);
+		    MACH_PORT_NULL, conversation, 0);
 	xpc_release(message);
 }
 
@@ -2268,6 +2271,13 @@ xpc_connection_receive_one(struct xpc_connection *conn)
 			xpc_connection_drain_replies(conn);
 			xpc_connection_lost(conn, id & ~XPC_ID_NUMBERED);
 		}
+		return (true);
+	}
+	if (kr == XPC_PIPE_PEER_HERE) {
+		if (xpc_connection_is_client(conn))
+			xpc_connection_arm_peer_source(conn, remote, id);
+		if (MACH_PORT_VALID(remote))
+			(void)mach_port_deallocate(mach_task_self(), remote);
 		return (true);
 	}
 	if (kr != KERN_SUCCESS) {
@@ -2355,6 +2365,17 @@ xpc_connection_receive_one(struct xpc_connection *conn)
 			xpc_connection_release_header(result);
 		xpc_connection_set_credentials(peer,
 		    ((struct xpc_object *)result)->xo_audit_token);
+		/*
+		 * The new peer introduces itself: from here the client watches
+		 * the peer's port, so that it is told when this process is
+		 * killed, whatever is queued. In one process there is nothing to
+		 * watch.
+		 */
+		if (conversation != 0 && peer->xc_owns_remote_port &&
+		    peer->xc_remote_pid != getpid())
+			peer->xc_told = xpc_pipe_send_note(remote,
+			    XPC_PIPE_PEER_HERE_ID, peer->xc_local_port,
+			    conversation, 0);
 
 		/*
 		 * The list holds the peer, and the peer its listener. The listener

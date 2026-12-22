@@ -102,6 +102,8 @@ typedef union {
 #define XPC_PIPE_PEER_PORT_REQUEST_ID	0x58504301
 /* A note to a client (xpc_pipe_send_note): this conversation is over. */
 #define XPC_PIPE_PEER_GONE_ID		0x58504302
+/* A note to a client: it has a peer, whose port the note's right is to. */
+#define XPC_PIPE_PEER_HERE_ID		0x58504303
 
 struct xpc_object {
 	uint8_t			xo_xpc_type;
@@ -315,10 +317,13 @@ __private_extern__ int xpc_pipe_send_reply(xpc_object_t obj, mach_port_t sonce,
 #define XPC_PIPE_NO_SENDERS	(-1)
 /* It read an XPC_PIPE_PEER_GONE_ID note; *id is its number. */
 #define XPC_PIPE_PEER_GONE	(-2)
+/* It read an XPC_PIPE_PEER_HERE_ID note; *remote is the caller's as well. */
+#define XPC_PIPE_PEER_HERE	(-3)
 /* xpc_pipe_send_note()'s timeout for a client that is sure to make room. */
 #define XPC_PIPE_NOTE_WAIT	((mach_msg_timeout_t)-1)
 __private_extern__ bool xpc_pipe_send_note(mach_port_t client,
-    mach_msg_id_t id, uint64_t number, mach_msg_timeout_t timeout);
+    mach_msg_id_t id, mach_port_t local, uint64_t number,
+    mach_msg_timeout_t timeout);
 __private_extern__ int xpc_pipe_receive(mach_port_t local, mach_port_t *remote,
     xpc_object_t *result, uint64_t *id);
 

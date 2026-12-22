@@ -389,6 +389,12 @@ queue (`XPC_PIPE_PEER_GONE_ID`):
   port. The client is told meanwhile (ours).
 - `cancelOnFullPort`: the client's port has no room at the cancel (ours).
 
+A new peer introduces itself to a client in another process
+(`XPC_PIPE_PEER_HERE_ID`), which then watches the peer's port:
+
+- `serverKilledWithQueue` (job): SIGKILL while a message is queued and the client
+  has had no word from the server. It is told within a second.
+
 Known bounds:
 
 - (a) The process is killed right after it took a conversation's first message,
