@@ -36,6 +36,7 @@ const c = @cImport({
     @cInclude("sys/sysctl.h");
     @cInclude("sys/user.h");
     @cInclude("dlfcn.h");
+    @cInclude("pthread.h");
     @cInclude("semaphore.h");
     @cInclude("stdio.h");
     @cInclude("stdlib.h");
@@ -51,6 +52,10 @@ extern fn xpc_connection_set_context(O, ?*anyopaque) void;
 extern fn xpc_connection_set_finalizer_f(O, *const fn (?*anyopaque) callconv(.c) void) void;
 extern fn xpc_connection_resume(O) void;
 extern fn xpc_connection_cancel(O) void;
+extern fn xpc_connection_set_target_queue(O, O) void;
+extern fn xpc_connection_send_barrier(O, ?*anyopaque) void;
+extern fn dispatch_queue_set_specific(O, *const anyopaque, ?*anyopaque, ?*const fn (?*anyopaque) callconv(.c) void) void;
+extern fn dispatch_get_specific(*const anyopaque) ?*anyopaque;
 extern fn xpc_connection_send_message(O, O) void;
 extern fn xpc_connection_send_message_with_reply(O, O, O, ?*anyopaque) void;
 extern fn xpc_dictionary_create(O, O, usize) O;
@@ -852,6 +857,195 @@ fn nullEndpointInvalid(_: [*c]const c.atf_tc_t) callconv(.c) void {
     conclude(case);
 }
 
+// ---- barrierOrder, barrierBeforeActivation, barrierCancelled ----------------
+
+// macOS 27.3.1 (op-128): xpc_connection_send_barrier returns without waiting;
+// its block runs once, on the connection's target queue, after every message
+// sent before it, and no later message goes out while it runs. How many
+// messages the server had when the block started, and whether it had started
+// when the call returned, vary there: neither is a fact here.
+const Barrier = struct {
+    conn: O = null,
+    received: ?*Events = null, // the peer's messages
+    expect: u64 = 0, // the block waits for this many of them
+    issued: u64 = 0, // the call has returned
+    later_sent: u64 = 0, // and the send after it
+    hold: bool = false, // the block runs until later_sent
+    runs: u64 = 0,
+    on_target: u64 = 0,
+    saw_later_sent: u64 = 0,
+    at_end: u64 = 0,
+    ended: c.sem_t = undefined,
+    fn init(b: *Barrier, conn: O) void {
+        b.* = .{ .conn = conn };
+        _ = c.sem_init(&b.ended, 0, 0);
+    }
+};
+const target_key: u8 = 0;
+fn targetQueue(label: [*:0]const u8) O {
+    const q = dispatch_queue_create(label, null);
+    need(q != null, "target queue");
+    dispatch_queue_set_specific(q, &target_key, @ptrCast(@constCast(&target_key)), null);
+    return q;
+}
+fn awaitAtLeast(p: *u64, n: u64, ms: u64) bool {
+    const start = nowMs();
+    while (load(p) < n and nowMs() - start < ms) _ = c.usleep(1_000);
+    return load(p) >= n;
+}
+const BarrierBlock = extern struct {
+    isa: ?*anyopaque,
+    flags: c_int,
+    reserved: c_int,
+    invoke: *const fn (*BarrierBlock) callconv(.c) void,
+    descriptor: *const Descriptor,
+    b: *Barrier,
+};
+const barrier_descriptor = Descriptor{ .reserved = 0, .size = @sizeOf(BarrierBlock) };
+fn barrierInvoke(l: *BarrierBlock) callconv(.c) void {
+    const b = l.b;
+    bump(&b.runs);
+    if (dispatch_get_specific(&target_key) != null) bump(&b.on_target);
+    if (b.hold and awaitAtLeast(&b.later_sent, 1, 2000)) bump(&b.saw_later_sent);
+    if (b.received) |e| {
+        _ = awaitAtLeast(&e.n, b.expect, 2000);
+        // A later message that went out while this block runs arrives now.
+        _ = c.usleep(200_000);
+        @atomicStore(u64, &b.at_end, e.count(), .seq_cst);
+    }
+    _ = c.sem_post(&b.ended);
+}
+// The call on a thread of its own: a library whose call waits for the block
+// then fails a fact instead of the case's time limit.
+fn issue(ctx: ?*anyopaque) callconv(.c) ?*anyopaque {
+    const b: *Barrier = @ptrCast(@alignCast(ctx.?));
+    var literal = BarrierBlock{ .isa = @ptrCast(&_NSConcreteStackBlock), .flags = 0, .reserved = 0, .invoke = &barrierInvoke, .descriptor = &barrier_descriptor, .b = b };
+    xpc_connection_send_barrier(b.conn, @ptrCast(&literal));
+    bump(&b.issued);
+    return null;
+}
+fn issueBarrier(b: *Barrier) bool {
+    var t: c.pthread_t = undefined;
+    need(c.pthread_create(&t, null, &issue, b) == 0, "barrier's calling thread");
+    _ = c.pthread_detach(t);
+    return awaitAtLeast(&b.issued, 1, 1000);
+}
+fn ranOnce(case: [*:0]const u8, b: *Barrier) void {
+    fact(case, "block_ended", 1, @intFromBool(waitMs(&b.ended, 5000)));
+    _ = c.usleep(100_000);
+    fact(case, "block_runs", 1, load(&b.runs));
+    fact(case, "block_on_target_queue", 1, load(&b.on_target));
+}
+// A served listener and a client of it with a target queue; not activated.
+const Served = struct { listener: O, client: O };
+fn servedPair(s: *Listen, client_events: *Events) Served {
+    s.init(.serve);
+    client_events.init();
+    const l = xpc_connection_create(null, dispatch_queue_create("op128.server", null));
+    need(l != null, "listener");
+    setHandler(l, &listenerEvent, s, newEnd("listener"));
+    xpc_connection_resume(l);
+    const e = xpc_endpoint_create(l);
+    need(e != null, "endpoint");
+    const conn = xpc_connection_create_from_endpoint(e);
+    need(conn != null, "client");
+    xpc_release(e);
+    xpc_connection_set_target_queue(conn, targetQueue("op128.target"));
+    setHandler(conn, &recordInto, client_events, newEnd("client"));
+    return .{ .listener = l, .client = conn };
+}
+fn retire(p: Served) void {
+    xpc_connection_cancel(p.client);
+    xpc_release(p.client);
+    xpc_connection_cancel(p.listener);
+    xpc_release(p.listener);
+}
+var barrier_serve: Listen = undefined;
+var barrier_client: Events = undefined;
+var barrier_one: Barrier = undefined;
+var barrier_two: Barrier = undefined;
+fn barrierOrder(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    const case = "barrierOrder";
+    library(case);
+    const p = servedPair(&barrier_serve, &barrier_client);
+    const peer = &barrier_serve.peer_events;
+    const b = &barrier_one;
+    b.init(p.client);
+    b.received = peer;
+    b.expect = 5;
+    b.hold = true;
+    xpc_connection_resume(p.client);
+    for (1..6) |i| sendValue(p.client, i);
+    const returned = issueBarrier(b);
+    sendValue(p.client, 6);
+    bump(&b.later_sent);
+    fact(case, "call_returned", 1, @intFromBool(returned));
+    ranOnce(case, b);
+    fact(case, "sixth_send_returned_before_block_end", 1, load(&b.saw_later_sent));
+    fact(case, "received_at_block_end", 5, load(&b.at_end));
+    fact(case, "received_after", 1, @intFromBool(awaitAtLeast(&peer.n, 6, 3000)));
+    for (0..6) |i| fact(case, "message_in_order", i + 1, peer.log[i]);
+    retire(p);
+    finalEvents(case);
+    conclude(case);
+}
+fn barrierBeforeActivation(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    const case = "barrierBeforeActivation";
+    library(case);
+    const p = servedPair(&barrier_serve, &barrier_client);
+    const peer = &barrier_serve.peer_events;
+    const b = &barrier_one;
+    b.init(p.client);
+    b.received = peer;
+    b.expect = 1;
+    sendValue(p.client, 1);
+    fact(case, "call_returned", 1, @intFromBool(issueBarrier(b)));
+    _ = c.usleep(200_000);
+    fact(case, "block_runs_before_activation", 0, load(&b.runs));
+    xpc_connection_resume(p.client);
+    ranOnce(case, b);
+    fact(case, "received_at_block_end", 1, load(&b.at_end));
+    retire(p);
+    finalEvents(case);
+    conclude(case);
+}
+// The second half is rmxOS's own: on a connection cancelled and never
+// activated, macOS runs the block and gives the INVALID only once it is
+// activated; ours gives both at the cancel, as connection.h says ("invoked as
+// part of the connection's unwinding process").
+fn barrierCancelled(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    const case = "barrierCancelled";
+    library(case);
+    const p = servedPair(&barrier_serve, &barrier_client);
+    const peer = &barrier_serve.peer_events;
+    xpc_connection_resume(p.client);
+    sendValue(p.client, 1);
+    fact(case, "message_received", 1, @intFromBool(awaitAtLeast(&peer.n, 1, 3000)));
+    xpc_connection_cancel(p.client);
+    const b = &barrier_one;
+    b.init(p.client);
+    fact(case, "call_returned", 1, @intFromBool(issueBarrier(b)));
+    ranOnce(case, b);
+
+    const e = xpc_endpoint_create(p.listener);
+    need(e != null, "second endpoint");
+    const idle = xpc_connection_create_from_endpoint(e);
+    need(idle != null, "connection never activated");
+    xpc_release(e);
+    xpc_connection_set_target_queue(idle, targetQueue("op128.idle"));
+    setHandler(idle, &recordInto, &barrier_client, newEnd("idle"));
+    const n = &barrier_two;
+    n.init(idle);
+    fact(case, "idle_call_returned", 1, @intFromBool(issueBarrier(n)));
+    fact(case, "idle_block_runs_before_cancel", 0, load(&n.runs));
+    xpc_connection_cancel(idle);
+    ranOnce(case, n);
+    xpc_release(idle);
+    retire(p);
+    finalEvents(case);
+    conclude(case);
+}
+
 extern fn atf_tp_main(c_int, [*c][*c]u8, *const fn ([*c]c.atf_tp_t) callconv(.c) c.atf_error_t) c_int;
 fn shortHead(t: [*c]c.atf_tc_t) callconv(.c) void {
     _ = c.atf_tc_set_md_var(t, "timeout", "%s", "20");
@@ -859,11 +1053,11 @@ fn shortHead(t: [*c]c.atf_tc_t) callconv(.c) void {
 fn longHead(t: [*c]c.atf_tc_t) callconv(.c) void {
     _ = c.atf_tc_set_md_var(t, "timeout", "%s", "30");
 }
-var cases: [6]c.atf_tc_t = undefined;
+var cases: [9]c.atf_tc_t = undefined;
 fn add(tp: [*c]c.atf_tp_t) callconv(.c) c.atf_error_t {
-    const names = [_][*:0]const u8{ "anonymousListenerPeer", "endpointOwnsRight", "deadEndpointInvalid", "heldConnectionReleases", "cancelledConnectionReleases", "nullEndpointInvalid" };
-    const bodies = [_]*const fn ([*c]const c.atf_tc_t) callconv(.c) void{ &anonymousListenerPeer, &endpointOwnsRight, &deadEndpointInvalid, &heldConnectionReleases, &cancelledConnectionReleases, &nullEndpointInvalid };
-    const heads = [_]*const fn ([*c]c.atf_tc_t) callconv(.c) void{ &shortHead, &shortHead, &shortHead, &longHead, &longHead, &shortHead };
+    const names = [_][*:0]const u8{ "anonymousListenerPeer", "endpointOwnsRight", "deadEndpointInvalid", "heldConnectionReleases", "cancelledConnectionReleases", "nullEndpointInvalid", "barrierOrder", "barrierBeforeActivation", "barrierCancelled" };
+    const bodies = [_]*const fn ([*c]const c.atf_tc_t) callconv(.c) void{ &anonymousListenerPeer, &endpointOwnsRight, &deadEndpointInvalid, &heldConnectionReleases, &cancelledConnectionReleases, &nullEndpointInvalid, &barrierOrder, &barrierBeforeActivation, &barrierCancelled };
+    const heads = [_]*const fn ([*c]c.atf_tc_t) callconv(.c) void{ &shortHead, &shortHead, &shortHead, &longHead, &longHead, &shortHead, &shortHead, &shortHead, &shortHead };
     for (&cases, names, bodies, heads) |*tc, name, body, head| {
         var err = c.atf_tc_init(tc, name, head, body, null, c.atf_tp_get_config(tp));
         if (c.atf_is_error(err)) return err;

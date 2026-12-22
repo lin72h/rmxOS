@@ -238,8 +238,8 @@ fn setHandler(conn: O, f: Fn, ctx: ?*anyopaque, end: *End) void {
     xpc_connection_set_event_handler(conn, b);
     _Block_release(b);
 }
-// A dispatch_block_t for xpc_connection_send_barrier: the queue is empty
-// behind it once it runs.
+// A dispatch_block_t for xpc_connection_send_barrier: every send before it has
+// returned once it runs, on conn's target queue. sendBarrier waits for it.
 const Barrier = extern struct {
     isa: ?*anyopaque,
     flags: c_int,
@@ -247,13 +247,18 @@ const Barrier = extern struct {
     invoke: *const fn (*Barrier) callconv(.c) void,
     descriptor: *const Descriptor,
 };
-fn barrierInvoke(_: *Barrier) callconv(.c) void {}
+var barriers_run: u64 = 0;
+fn barrierInvoke(_: *Barrier) callconv(.c) void {
+    bump(&barriers_run);
+}
 const barrier_descriptor = Descriptor{ .reserved = 0, .size = @sizeOf(Barrier) };
 fn sendBarrier(conn: O) void {
     var literal = Barrier{ .isa = @ptrCast(&_NSConcreteStackBlock), .flags = 0, .reserved = 0, .invoke = &barrierInvoke, .descriptor = &barrier_descriptor };
     const b = _Block_copy(&literal);
+    const before = load(&barriers_run);
     xpc_connection_send_barrier(conn, b);
     _Block_release(b);
+    need(awaitCount(&barriers_run, before + 1, 10_000), "the send barrier's block ran");
 }
 
 // ---- An in-process server ------------------------------------------------------

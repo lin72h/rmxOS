@@ -468,6 +468,10 @@ xpc_connection_send_message(xpc_connection_t connection, xpc_object_t message);
  * barriers, those barriers will be invoked as part of the connection's
  * unwinding process.
  *
+ * This call returns without waiting for the block. The block runs once, on the
+ * connection's target queue. A barrier issued before the connection is
+ * activated runs after its activation or, on rmxOS, when it is canceled.
+ *
  * It is important to note that a barrier block's execution order is not
  * guaranteed with respect to other blocks that have been scheduled on the
  * target queue of the connection. Or said differently,

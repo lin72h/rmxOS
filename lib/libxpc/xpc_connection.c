@@ -615,8 +615,25 @@ xpc_connection_send_barrier(xpc_connection_t xconn, dispatch_block_t barrier)
 {
 	struct xpc_connection *conn;
 
-	conn = xconn;
-	dispatch_sync(conn->xc_send_queue, barrier);
+	/*
+	 * Behind every earlier send the send queue suspends itself, so no later
+	 * send starts, and the block goes to the target queue; its return
+	 * resumes the send queue. No thread waits. The connection, and with it
+	 * the send queue, is held until then.
+	 */
+	conn = xpc_retain(xconn);
+	dispatch_async(conn->xc_send_queue, ^{
+		dispatch_queue_t queue;
+
+		dispatch_suspend(conn->xc_send_queue);
+		queue = xpc_connection_reply_queue(conn);
+		dispatch_async(queue, ^{
+			barrier();
+			dispatch_resume(conn->xc_send_queue);
+			xpc_release(conn);
+			dispatch_release(queue);
+		});
+	});
 }
 
 void

@@ -1558,9 +1558,9 @@ fn observer(case: [*:0]const u8) void {
     _ = c.printf("xpc_b0 case=%s observer=mach_msg_send next=%s\n", case, path);
     _ = c.fflush(null);
 }
-// The barrier runs on conn's send queue (xpc_connection_send_barrier is a
-// dispatch_sync there): when it returns, every send queued before it,
-// xpc_send included, has returned.
+// The barrier's block runs on conn's target queue behind every send queued
+// before it: when barrier returns, each of them, xpc_send included, has
+// returned. Never call it on that queue.
 const BarrierBlock = extern struct {
     isa: ?*anyopaque,
     flags: c_int,
@@ -1568,13 +1568,18 @@ const BarrierBlock = extern struct {
     invoke: *const fn (*BarrierBlock) callconv(.c) void,
     descriptor: *const Descriptor,
 };
-fn barrierInvoke(_: *BarrierBlock) callconv(.c) void {}
+var barriers_run: u64 = 0;
+fn barrierInvoke(_: *BarrierBlock) callconv(.c) void {
+    bump(&barriers_run);
+}
 const barrier_descriptor = Descriptor{ .reserved = 0, .size = @sizeOf(BarrierBlock) };
 fn barrier(conn: O) void {
     var literal = BarrierBlock{ .isa = @ptrCast(&_NSConcreteStackBlock), .flags = 0, .reserved = 0, .invoke = &barrierInvoke, .descriptor = &barrier_descriptor };
     const b = _Block_copy(&literal);
+    const before = load(&barriers_run);
     xpc_connection_send_barrier(conn, b);
     _Block_release(b);
+    need(awaitCount(&barriers_run, before + 1, 10_000), "the send barrier's block ran");
 }
 
 // Names back to the start. Every right these cases test is to a port whose

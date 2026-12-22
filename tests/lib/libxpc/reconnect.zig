@@ -115,8 +115,11 @@ fn release(p: O, _: u32, kind: u32) callconv(.c) void {
 fn final(_: O) callconv(.c) void {
     _ = c.sem_post(&finalized);
 }
+// The barrier's block runs on the target queue, which the event handler and
+// mode 3's own block hold while they send: the case waits for it, not they.
 fn markBarrier(_: O) callconv(.c) void {
     add(&barriers);
+    _ = c.sem_post(&done);
 }
 fn retry(_: O) callconv(.c) void {
     const obj = xpc_dictionary_create(null, null, 0);
@@ -124,7 +127,6 @@ fn retry(_: O) callconv(.c) void {
     xpc_connection_send_message(conn, obj);
     xpc_release(obj);
     op507_barrier(conn, null, &markBarrier);
-    _ = c.sem_post(&done);
 }
 fn thread(_: O) callconv(.c) O {
     retry(null);

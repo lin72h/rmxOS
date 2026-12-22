@@ -1198,7 +1198,11 @@ const BarrierBlock = extern struct {
     descriptor: *const Descriptor,
 };
 const barrier_descriptor = Descriptor{ .reserved = 0, .size = @sizeOf(BarrierBlock) };
-fn sent(_: *const BarrierBlock) callconv(.c) void {}
+// Behind the reply's send. The handler that issues the barrier may hold the
+// queue this block needs, so the block exits, and no one waits for it.
+fn sent(_: *const BarrierBlock) callconv(.c) void {
+    c._exit(0);
+}
 fn declaredRequest(_: ?*anyopaque, peer: O, request: O) callconv(.c) void {
     if (xpc_get_type(request) != @as(?*const anyopaque, @ptrCast(&_xpc_type_dictionary))) return;
     if (xpc_dictionary_get_uint64(request, "exit") == 1) c._exit(0);
@@ -1213,7 +1217,6 @@ fn declaredRequest(_: ?*anyopaque, peer: O, request: O) callconv(.c) void {
     if (xpc_dictionary_get_uint64(request, "replyThenExit") == 1) {
         const barrier = BarrierBlock{ .isa = @ptrCast(&_NSConcreteStackBlock), .invoke = &sent, .descriptor = &barrier_descriptor };
         xpc_connection_send_barrier(peer, &barrier);
-        c._exit(0);
     }
 }
 fn declaredPeer(_: ?*anyopaque, _: O, peer: O) callconv(.c) void {
