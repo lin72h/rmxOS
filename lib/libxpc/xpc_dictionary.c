@@ -840,6 +840,8 @@ xpc_dictionary_get_date(xpc_object_t xdict, const char *key)
 	return (xpc_date_get_value(xo));
 }
 
+static const uint8_t xpc_empty_data;
+
 const void *
 xpc_dictionary_get_data(xpc_object_t xdict, const char *key, size_t *length)
 {
@@ -854,6 +856,9 @@ xpc_dictionary_get_data(xpc_object_t xdict, const char *key, size_t *length)
 
 	if (length != NULL)
 		*length = xpc_data_get_length(xo);
+	/* An empty value is not a missing one: its address has no bytes. */
+	if (xpc_data_get_length(xo) == 0)
+		return (&xpc_empty_data);
 	return (xpc_data_get_bytes_ptr(xo));
 }
 

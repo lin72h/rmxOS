@@ -749,16 +749,14 @@ xpc_data_create(const void *bytes, size_t length);
  * data object.
  *
  * @param ddata
- * The GCD data object containing the bytes which are to be boxed. This object
- * is retained by the data object.
+ * The GCD data object containing the bytes which are to be boxed.
  *
  * @result
  * A new data object. 
  *
  * @discussion
- * The object returned by this method will refer to the buffer returned by
- * dispatch_data_create_map(). The point where XPC will make the call to
- * dispatch_data_create_map() is undefined.
+ * rmxOS copies the bytes, all regions in order, before this method returns:
+ * the new object holds no reference to ddata.
  */
 __OSX_AVAILABLE_STARTING(__MAC_10_7, __IPHONE_5_0)
 XPC_EXPORT XPC_MALLOC XPC_RETURNS_RETAINED XPC_WARN_RESULT XPC_NONNULL1
@@ -2356,7 +2354,8 @@ xpc_dictionary_get_date(xpc_object_t xdict, const char *key);
  * @result
  * The underlying raw data for the specified key. NULL if the value for the
  * specified key is not a data value or if there is no value for the specified
- * key.
+ * key. For an empty data value the result is not NULL, points to no bytes,
+ * and comes with a length of 0.
  */
 __OSX_AVAILABLE_STARTING(__MAC_10_7, __IPHONE_5_0)
 XPC_EXPORT XPC_WARN_RESULT XPC_NONNULL1

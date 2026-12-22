@@ -410,6 +410,10 @@ nvpair_pack_binary(const nvpair_t *nvp, unsigned char *ptr, size_t *leftp)
 	NVPAIR_ASSERT(nvp);
 	PJDLOG_ASSERT(nvp->nvp_type == NV_TYPE_BINARY);
 
+	/* An empty value has no buffer. */
+	if (nvp->nvp_datasize == 0)
+		return (ptr);
+
 	PJDLOG_ASSERT(*leftp >= nvp->nvp_datasize);
 	memcpy(ptr, (const void *)(intptr_t)nvp->nvp_data, nvp->nvp_datasize);
 	ptr += nvp->nvp_datasize;
@@ -695,6 +699,13 @@ nvpair_unpack_binary(bool isbe __unused, nvpair_t *nvp,
 	void *value;
 
 	PJDLOG_ASSERT(nvp->nvp_type == NV_TYPE_BINARY);
+
+	/*
+	 * An empty value: no bytes follow, and its pair holds no buffer. A
+	 * UUID also comes here, and has 16 bytes: an empty one is refused.
+	 */
+	if (nvp->nvp_datasize == 0 && nvp->nvp_type == NV_TYPE_BINARY)
+		return (ptr);
 
 	if (*leftp < nvp->nvp_datasize || nvp->nvp_datasize == 0) {
 		RESTORE_ERRNO(EINVAL);
@@ -1099,15 +1110,19 @@ nvpair_createv_binary(const void *value, size_t size, const char *namefmt,
 	nvpair_t *nvp;
 	void *data;
 
-	if (value == NULL || size == 0) {
+	if (value == NULL && size != 0) {
 		RESTORE_ERRNO(EINVAL);
 		return (NULL);
 	}
 
-	data = nv_malloc(size);
-	if (data == NULL)
-		return (NULL);
-	memcpy(data, value, size);
+	/* An empty value has no buffer. */
+	data = NULL;
+	if (size != 0) {
+		data = nv_malloc(size);
+		if (data == NULL)
+			return (NULL);
+		memcpy(data, value, size);
+	}
 
 	nvp = nvpair_allocv(NV_TYPE_BINARY, (uint64_t)(uintptr_t)data, size,
 	    namefmt, nameap);

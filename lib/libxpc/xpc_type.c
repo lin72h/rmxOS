@@ -375,7 +375,19 @@ xpc_data_create(const void *bytes, size_t length)
 xpc_object_t
 xpc_data_create_with_dispatch_data(dispatch_data_t ddata)
 {
+	dispatch_data_t map;
+	xpc_object_t xo;
+	const void *bytes;
+	size_t length;
 
+	/* The regions as one buffer, which the object then copies. */
+	bytes = NULL;
+	length = 0;
+	if ((map = dispatch_data_create_map(ddata, &bytes, &length)) == NULL)
+		return (NULL);
+	xo = xpc_data_create(bytes, length);
+	dispatch_release(map);
+	return (xo);
 }
 
 size_t

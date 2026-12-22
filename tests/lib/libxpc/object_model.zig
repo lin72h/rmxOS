@@ -59,8 +59,14 @@ extern fn dispatch_semaphore_create(c_long) O;
 extern fn dispatch_semaphore_signal(O) c_long;
 extern fn dispatch_semaphore_wait(O, u64) c_long;
 extern fn dispatch_time(u64, i64) u64;
+extern fn dispatch_data_create(?*const anyopaque, usize, O, O) O;
+extern fn dispatch_data_create_concat(O, O) O;
+extern fn dispatch_release(O) void;
+extern fn xpc_data_create_with_dispatch_data(O) O;
+extern const _dispatch_data_empty: u8;
 extern const _xpc_type_connection: u8;
 extern const _xpc_type_dictionary: u8;
+extern const _xpc_type_data: u8;
 extern var _NSConcreteGlobalBlock: [32]?*anyopaque;
 const Descriptor = extern struct { reserved: c_ulong, size: c_ulong };
 const Block = extern struct {
@@ -275,6 +281,62 @@ pub fn booleanConstants() !void {
     c.xpc_release(d);
     try check("constants survive their containers", c.xpc_bool_get_value(yes) and !c.xpc_bool_get_value(no));
 }
+fn holds(data: O, expected: []const u8) bool {
+    if (data == null or !isType(data, &_xpc_type_data)) return false;
+    if (c.xpc_data_get_length(data) != expected.len) return false;
+    const p: [*]const u8 = @ptrCast(c.xpc_data_get_bytes_ptr(data) orelse return expected.len == 0);
+    return std.mem.eql(u8, p[0..expected.len], expected);
+}
+// macOS 27.3.1 (op-128): an empty data value arrives as data of length 0. Its
+// own bytes pointer is NULL, but xpc_dictionary_get_data is not, so a program
+// can tell an empty value from a missing key.
+pub fn emptyData() !void {
+    const d = c.xpc_dictionary_create(null, null, 0);
+    const from_null = c.xpc_data_create(null, 0);
+    const from_pointer = c.xpc_data_create("x", 0);
+    c.xpc_dictionary_set_value(d, "null", from_null);
+    c.xpc_dictionary_set_value(d, "pointer", from_pointer);
+    c.xpc_dictionary_set_data(d, "set", "x", 0);
+    c.xpc_dictionary_set_data(d, "five", "bytes", 5);
+    c.xpc_release(from_null);
+    c.xpc_release(from_pointer);
+    const r = try transported(d);
+    c.xpc_release(d);
+    for ([_][*:0]const u8{ "null", "pointer", "set" }) |key| {
+        const v = c.xpc_dictionary_get_value(r, key);
+        std.debug.print("object_model emptyData key={s} present={}\n", .{ key, v != null });
+        try check("empty value arrives as data of length 0", holds(v, ""));
+        try check("its bytes pointer is NULL", c.xpc_data_get_bytes_ptr(v) == null);
+        var length: usize = 99;
+        try check("xpc_dictionary_get_data is not NULL", c.xpc_dictionary_get_data(r, key, &length) != null);
+        try check("and its length is 0", length == 0);
+    }
+    var length: usize = 99;
+    try check("an absent key is NULL with length 0", c.xpc_dictionary_get_data(r, "absent", &length) == null and length == 0);
+    try check("the five bytes beside them", holds(c.xpc_dictionary_get_value(r, "five"), "bytes"));
+    c.xpc_release(r);
+}
+// xpc.h:744-762; macOS 27.3.1 (op-128): the bytes of every region, in order.
+pub fn dispatchData() !void {
+    const none = xpc_data_create_with_dispatch_data(@ptrCast(@constCast(&_dispatch_data_empty)));
+    try check("dispatch_data_empty gives data of length 0", holds(none, ""));
+    c.xpc_release(none);
+    const first = dispatch_data_create("first ", 6, null, null);
+    const second = dispatch_data_create("second", 6, null, null);
+    const joined = dispatch_data_create_concat(first, second);
+    const data = xpc_data_create_with_dispatch_data(joined);
+    dispatch_release(joined);
+    dispatch_release(second);
+    dispatch_release(first);
+    try check("two joined regions in order", holds(data, "first second"));
+    const d = c.xpc_dictionary_create(null, null, 0);
+    c.xpc_dictionary_set_value(d, "joined", data);
+    c.xpc_release(data);
+    const r = try transported(d);
+    c.xpc_release(d);
+    try check("and at the receiver", holds(c.xpc_dictionary_get_value(r, "joined"), "first second"));
+    c.xpc_release(r);
+}
 // rmxOS has no entitlements: NULL for any key and token. launchd's
 // xpc_process_attach refuses a caller whose attach entitlement is NULL
 // (EPERM). Its caller, xpc_process_demux, is itself called by nothing: launchd
@@ -441,6 +503,12 @@ test "stringBufferIndependence ORACLE_REQUIRED" {
 test "booleanConstants" {
     try booleanConstants();
 }
+test "emptyData" {
+    try emptyData();
+}
+test "dispatchData" {
+    try dispatchData();
+}
 test "noEntitlements" {
     try noEntitlements();
 }
@@ -464,8 +532,8 @@ const atf = if (builtin.is_test) struct {} else @cImport({
     @cInclude("atf-c.h");
 });
 extern fn atf_tp_main(c_int, [*c][*c]u8, *const fn ([*c]atf.atf_tp_t) callconv(.c) atf.atf_error_t) c_int;
-const names = [_][*:0]const u8{ "retainedChild", "sharedSlots", "replaceRemove", "inputCopies", "stringBufferIndependence", "booleanConstants", "noEntitlements", "temporaryBalance", "deepCopy", "valueEquality", "floatingEquality", "resourceCopies" };
-const functions = [_]*const fn () anyerror!void{ &retainedChild, &sharedSlots, &replaceRemove, &inputCopies, &stringBufferIndependence, &booleanConstants, &noEntitlements, &temporaryBalance, &deepCopy, &valueEquality, &floatingEquality, &resourceCopies };
+const names = [_][*:0]const u8{ "retainedChild", "sharedSlots", "replaceRemove", "inputCopies", "stringBufferIndependence", "booleanConstants", "emptyData", "dispatchData", "noEntitlements", "temporaryBalance", "deepCopy", "valueEquality", "floatingEquality", "resourceCopies" };
+const functions = [_]*const fn () anyerror!void{ &retainedChild, &sharedSlots, &replaceRemove, &inputCopies, &stringBufferIndependence, &booleanConstants, &emptyData, &dispatchData, &noEntitlements, &temporaryBalance, &deepCopy, &valueEquality, &floatingEquality, &resourceCopies };
 var cases: if (builtin.is_test) void else [names.len]atf.atf_tc_t = undefined;
 fn body(t: [*c]const atf.atf_tc_t) callconv(.c) void {
     _ = c.alarm(15);
