@@ -206,7 +206,6 @@ const struct _xpc_bool_s _xpc_bool_false = {
 	},
 };
 
-static size_t xpc_data_hash(const uint8_t *data, size_t length);
 
 static xpc_type_t xpc_typemap[] = {
 	NULL,
@@ -631,63 +630,174 @@ xpc_get_type(xpc_object_t obj)
 	return (xpc_typemap[xo->xo_xpc_type]);
 }
 
+/*
+ * A received dictionary, and a reply, also hold the message's number under
+ * XPC_SEQID. It is ours and no part of the value: a dictionary equals the one
+ * it was sent as.
+ */
+static bool
+xpc_dictionary_equal(struct xpc_object *d1, struct xpc_object *d2)
+{
+	struct xpc_dict_pair *pair;
+	struct xpc_object *other;
+	size_t n1, n2;
+
+	n1 = n2 = 0;
+	TAILQ_FOREACH(pair, &d2->xo_dict, xo_link)
+		if (strcmp(pair->key, XPC_SEQID) != 0)
+			n2++;
+	TAILQ_FOREACH(pair, &d1->xo_dict, xo_link) {
+		if (strcmp(pair->key, XPC_SEQID) == 0)
+			continue;
+		other = xpc_dictionary_get_value(d2, pair->key);
+		if (other == NULL || !xpc_equal(pair->value, other))
+			return (false);
+		n1++;
+	}
+	return (n1 == n2);
+}
+
+static bool
+xpc_array_equal(struct xpc_object *a1, struct xpc_object *a2)
+{
+	struct xpc_object *e1, *e2;
+
+	if (a1->xo_size != a2->xo_size)
+		return (false);
+	e2 = TAILQ_FIRST(&a2->xo_array);
+	TAILQ_FOREACH(e1, &a1->xo_array, xo_link) {
+		if (!xpc_equal(e1, e2))
+			return (false);
+		e2 = TAILQ_NEXT(e2, xo_link);
+	}
+	return (true);
+}
+
+/*
+ * The same type and the same value, all the way down. Nothing is equal for
+ * having one address first: a NaN is not equal to itself, nor is a collection
+ * that holds one. A file descriptor object, a connection, shared memory and
+ * an error are equal only to themselves.
+ */
 bool
 xpc_equal(xpc_object_t x1, xpc_object_t x2)
 {
+	struct xpc_object *xo1 = x1, *xo2 = x2;
 
-	return (x1 == x2);
-}
+	if (xo1->xo_xpc_type != xo2->xo_xpc_type)
+		return (false);
+	switch (xo1->xo_xpc_type) {
+	case _XPC_TYPE_NULL:
+		return (true);
 
-static size_t
-xpc_data_hash(const uint8_t *data, size_t length)
-{
-    size_t hash = 5381;
-
-    while (length--)
-        hash = ((hash << 5) + hash) + data[length];
-
-    return (hash);
-}
-
-size_t
-xpc_hash(xpc_object_t obj)
-{
-	struct xpc_object *xo;
-	__block size_t hash = 0;
-
-	xo = obj;
-	switch (xo->xo_xpc_type) {
 	case _XPC_TYPE_BOOL:
+		return (xo1->xo_bool == xo2->xo_bool);
+
 	case _XPC_TYPE_INT64:
 	case _XPC_TYPE_UINT64:
 	case _XPC_TYPE_DATE:
-	case _XPC_TYPE_ENDPOINT:
-		return ((size_t)xo->xo_u.ui);
+		return (xo1->xo_uint == xo2->xo_uint);
+
+	case _XPC_TYPE_DOUBLE:
+		return (xo1->xo_d == xo2->xo_d);
 
 	case _XPC_TYPE_STRING:
-		return (xpc_data_hash(
-		    xpc_string_get_string_ptr(obj),
-		    xpc_string_get_length(obj)));
-
 	case _XPC_TYPE_DATA:
-		return (xpc_data_hash(
-		    xpc_data_get_bytes_ptr(obj),
-		    xpc_data_get_length(obj)));
+		return (xo1->xo_size == xo2->xo_size && (xo1->xo_size == 0 ||
+		    memcmp((const void *)xo1->xo_ptr,
+		    (const void *)xo2->xo_ptr, xo1->xo_size) == 0));
+
+	case _XPC_TYPE_UUID:
+		return (memcmp(&xo1->xo_uuid, &xo2->xo_uuid,
+		    sizeof(uuid_t)) == 0);
+
+	case _XPC_TYPE_ENDPOINT:
+		/* A task has one name for all its send rights to a port. */
+		return (xo1 == xo2 || (xo1->xo_port == xo2->xo_port &&
+		    MACH_PORT_VALID(xo1->xo_port)));
 
 	case _XPC_TYPE_DICTIONARY:
-		xpc_dictionary_apply(obj, ^(const char *k, xpc_object_t v) {
-			hash ^= xpc_data_hash(k, strlen(k));
-			hash ^= xpc_hash(v);
-			return ((bool)true);
-		});
-		return (hash);
+		return (xpc_dictionary_equal(xo1, xo2));
 
 	case _XPC_TYPE_ARRAY:
-		xpc_array_apply(obj, ^(size_t idx, xpc_object_t v) {
-			hash ^= xpc_hash(v);
-			return ((bool)true);
-		});
+		return (xpc_array_equal(xo1, xo2));
+
+	default:
+		return (xo1 == xo2);
+	}
+}
+
+static size_t
+xpc_hash_bytes(size_t hash, const void *data, size_t length)
+{
+	const uint8_t *bytes = data;
+
+	while (length-- > 0)
+		hash = hash * 33 + *bytes++;
+	return (hash);
+}
+
+/* Equal objects have equal hashes: each case reads what xpc_equal() does. */
+size_t
+xpc_hash(xpc_object_t obj)
+{
+	struct xpc_object *xo = obj, *element;
+	struct xpc_dict_pair *pair;
+	size_t hash, sum;
+	double d;
+
+	hash = 5381 + xo->xo_xpc_type;
+	switch (xo->xo_xpc_type) {
+	case _XPC_TYPE_NULL:
 		return (hash);
+
+	case _XPC_TYPE_BOOL:
+		return (xpc_hash_bytes(hash, &xo->xo_bool,
+		    sizeof(xo->xo_bool)));
+
+	case _XPC_TYPE_INT64:
+	case _XPC_TYPE_UINT64:
+	case _XPC_TYPE_DATE:
+		return (xpc_hash_bytes(hash, &xo->xo_uint,
+		    sizeof(xo->xo_uint)));
+
+	case _XPC_TYPE_DOUBLE:
+		/* 0.0 and -0.0 are equal, and their bytes are not. */
+		d = xo->xo_d == 0 ? 0 : xo->xo_d;
+		return (xpc_hash_bytes(hash, &d, sizeof(d)));
+
+	case _XPC_TYPE_STRING:
+	case _XPC_TYPE_DATA:
+		return (xpc_hash_bytes(hash, (const void *)xo->xo_ptr,
+		    xo->xo_size));
+
+	case _XPC_TYPE_UUID:
+		return (xpc_hash_bytes(hash, &xo->xo_uuid, sizeof(uuid_t)));
+
+	case _XPC_TYPE_ENDPOINT:
+		return (xpc_hash_bytes(hash, &xo->xo_port,
+		    sizeof(xo->xo_port)));
+
+	case _XPC_TYPE_DICTIONARY:
+		/*
+		 * A sum, as the pairs count in any order, of products, so that
+		 * two keys with their values exchanged hash otherwise.
+		 */
+		sum = 0;
+		TAILQ_FOREACH(pair, &xo->xo_dict, xo_link)
+			if (strcmp(pair->key, XPC_SEQID) != 0)
+				sum += xpc_hash_bytes(hash, pair->key,
+				    strlen(pair->key)) *
+				    (2 * xpc_hash(pair->value) + 1);
+		return (hash + sum);
+
+	case _XPC_TYPE_ARRAY:
+		TAILQ_FOREACH(element, &xo->xo_array, xo_link)
+			hash = hash * 33 + xpc_hash(element);
+		return (hash);
+
+	default:
+		return (xpc_hash_bytes(hash, &xo, sizeof(xo)));
 	}
 }
 

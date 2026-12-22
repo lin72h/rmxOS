@@ -138,7 +138,7 @@ nv2xpc_endpoint(const nvpair_t *nvp, struct xpc_port_table *ports)
 	    (ports->xpt_taken & (1ULL << index)) != 0)
 		return (NULL);
 	ports->xpt_taken |= 1ULL << index;
-	/* All 64 bits: xpc_hash and the description read the union whole. */
+	/* All 64 bits: the description reads the union whole. */
 	memset(&val, 0, sizeof(val));
 	if (MACH_PORT_VALID(ports->xpt_names[index]))
 		val.port = ports->xpt_names[index];

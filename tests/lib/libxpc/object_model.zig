@@ -589,6 +589,133 @@ pub fn valueEquality() !void {
     c.xpc_release(b);
     c.xpc_release(u);
 }
+// macOS 27.3.1: the same type and the same value, all the way down. Items of
+// one group are equal, all others are not; a group of 0 is equal to nothing,
+// itself included.
+const Item = struct { name: [*:0]const u8, o: O, group: u32 };
+var items: [96]Item = undefined;
+var item_count: usize = 0;
+var group: u32 = 0;
+fn item(name: [*:0]const u8, o: O) void {
+    items[item_count] = .{ .name = name, .o = o, .group = group };
+    item_count += 1;
+}
+fn next(name: [*:0]const u8, o: O) void {
+    group = items[item_count - 1].group + 1;
+    item(name, o);
+}
+fn arrayOf(values: []const O) O {
+    return c.xpc_array_create(values.ptr, values.len);
+}
+fn dictionaryOf(keys: []const [*c]const u8, values: []const O) O {
+    return c.xpc_dictionary_create(keys.ptr, values.ptr, keys.len);
+}
+fn checkItems() !void {
+    var bad: usize = 0;
+    for (items[0..item_count]) |x| for (items[0..item_count]) |y| {
+        const want = x.group == y.group and x.group != 0;
+        const equal = c.xpc_equal(x.o, y.o);
+        const same_hash = c.xpc_hash(x.o) == c.xpc_hash(y.o);
+        // Values that are not equal to themselves may have one hash.
+        const ok = equal == want and (same_hash == want or x.group + y.group == 0);
+        // The first ten: a thousand lines are too many for a serial console.
+        if (!ok and bad < 10) std.debug.print("object_model equalAndHash {s} / {s}: want={} equal={} same_hash={}\n", .{ x.name, y.name, want, equal, same_hash });
+        bad += @intFromBool(!ok);
+    };
+    std.debug.print("object_model equalAndHash items={d} pairs={d} wrong={d}\n", .{ item_count, item_count * item_count, bad });
+    try check("each pair's answer and hashes", bad == 0);
+}
+pub fn equalAndHash() !void {
+    const n = c.xpc_int64_create;
+    const s = c.xpc_string_create;
+    const nan = std.math.nan(f64);
+    const uuid: [16]u8 = .{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+    const other_uuid: [16]u8 = .{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16 };
+    group = 0;
+    item("NaN", c.xpc_double_create(nan));
+    item("NaN again", c.xpc_double_create(nan));
+    item("[NaN]", arrayOf(&.{c.xpc_double_create(nan)}));
+    item("{a: NaN}", dictionaryOf(&.{"a"}, &.{c.xpc_double_create(nan)}));
+    next("null", c.xpc_null_create());
+    item("null again", c.xpc_null_create());
+    next("true", c.xpc_bool_create(true));
+    next("false", c.xpc_bool_create(false));
+    next("int64 3", n(3));
+    item("int64 3 again", n(3));
+    next("int64 4", n(4));
+    next("uint64 3", c.xpc_uint64_create(3));
+    item("uint64 3 again", c.xpc_uint64_create(3));
+    next("date 3", c.xpc_date_create(3));
+    item("date 3 again", c.xpc_date_create(3));
+    next("double 3", c.xpc_double_create(3));
+    item("double 3 again", c.xpc_double_create(3));
+    next("0.0", c.xpc_double_create(0.0));
+    item("-0.0", c.xpc_double_create(-0.0));
+    next("string 3", s("3"));
+    item("string 3 again", s("3"));
+    next("string 34", s("34"));
+    next("empty string", s(""));
+    next("data 3", c.xpc_data_create("3", 1));
+    item("data 3 again", c.xpc_data_create("3", 1));
+    next("empty data", c.xpc_data_create(null, 0));
+    item("empty data again", c.xpc_data_create("x", 0));
+    next("uuid", c.xpc_uuid_create(&uuid));
+    item("uuid again", c.xpc_uuid_create(&uuid));
+    next("other uuid", c.xpc_uuid_create(&other_uuid));
+    next("[]", arrayOf(&.{}));
+    item("[] again", arrayOf(&.{}));
+    next("[1, 2]", arrayOf(&.{ n(1), n(2) }));
+    item("[1, 2] again", arrayOf(&.{ n(1), n(2) }));
+    next("[2, 1]", arrayOf(&.{ n(2), n(1) }));
+    next("[1]", arrayOf(&.{n(1)}));
+    next("[true, null]", arrayOf(&.{ c.xpc_bool_create(true), c.xpc_null_create() }));
+    item("[true, null] again", arrayOf(&.{ c.xpc_bool_create(true), c.xpc_null_create() }));
+    next("{}", dictionaryOf(&.{}, &.{}));
+    item("{} again", dictionaryOf(&.{}, &.{}));
+    next("{a: 1, b: x}", dictionaryOf(&.{ "a", "b" }, &.{ n(1), s("x") }));
+    item("{b: x, a: 1}", dictionaryOf(&.{ "b", "a" }, &.{ s("x"), n(1) }));
+    next("{a: 1, c: x}", dictionaryOf(&.{ "a", "c" }, &.{ n(1), s("x") }));
+    next("{a: x, b: 1}", dictionaryOf(&.{ "a", "b" }, &.{ s("x"), n(1) }));
+    next("{a: 1}", dictionaryOf(&.{"a"}, &.{n(1)}));
+    next("[{a: 1, b: [x]}]", arrayOf(&.{dictionaryOf(&.{ "a", "b" }, &.{ n(1), arrayOf(&.{s("x")}) })}));
+    item("[{b: [x], a: 1}]", arrayOf(&.{dictionaryOf(&.{ "b", "a" }, &.{ arrayOf(&.{s("x")}), n(1) })}));
+    next("[{a: 1, b: [y]}]", arrayOf(&.{dictionaryOf(&.{ "a", "b" }, &.{ n(1), arrayOf(&.{s("y")}) })}));
+    const raw = c.dlsym(c.RTLD_DEFAULT, "xpc_fd_create");
+    try check("public fd constructor available", raw != null);
+    const fdCreate: *const fn (c_int) callconv(.c) O = @ptrCast(raw);
+    const fd = fdCreate(2);
+    next("fd object", fd);
+    next("another of the same descriptor", fdCreate(2));
+    next("{a: fd object}", dictionaryOf(&.{"a"}, &.{fd}));
+    item("{a: the same fd object}", dictionaryOf(&.{"a"}, &.{fd}));
+    next("{a: another}", dictionaryOf(&.{"a"}, &.{fdCreate(2)}));
+    for ([_][*:0]const u8{ "_xpc_error_connection_invalid", "_xpc_error_connection_interrupted", "_xpc_error_termination_imminent", "_xpc_error_peer_code_signing_requirement" }) |name| {
+        const e: O = c.dlsym(c.RTLD_DEFAULT, name);
+        try check("the error object exists", e != null);
+        next(name, e);
+    }
+    try checkItems();
+
+    // With Mach: endpoints, connections, and a value beside its received copy.
+    const one = xpc_connection_create(null, null);
+    const two = xpc_connection_create(null, null);
+    try check("two listeners", one != null and two != null);
+    next("listener one", one);
+    next("listener two", two);
+    next("endpoint of one", xpc_endpoint_create(one));
+    item("endpoint of one again", xpc_endpoint_create(one));
+    next("endpoint of two", xpc_endpoint_create(two));
+    const keys = [_][*c]const u8{ "null", "double", "uuid", "list" };
+    const values = [_]O{ c.xpc_null_create(), c.xpc_double_create(-0.0), c.xpc_uuid_create(&uuid), arrayOf(&.{ n(1), c.xpc_null_create(), s("x") }) };
+    const sent = dictionaryOf(&keys, &values);
+    next("sent", sent);
+    item("received", try transported(sent));
+    try checkItems();
+    for ([_]O{ one, two }) |l| {
+        xpc_connection_set_event_handler(l, &on_client);
+        xpc_connection_cancel(l);
+    }
+}
 // ORACLE_REQUIRED floating equality: ordinary equal values are documented;
 // signed-zero and NaN outcomes are observations, not guessed expectations.
 pub fn floatingEquality() !void {
@@ -684,6 +811,9 @@ test "deepCopy" {
 test "valueEquality" {
     try valueEquality();
 }
+test "equalAndHash" {
+    try equalAndHash();
+}
 test "floatingEquality ORACLE_REQUIRED" {
     try floatingEquality();
 }
@@ -695,8 +825,8 @@ const atf = if (builtin.is_test) struct {} else @cImport({
     @cInclude("atf-c.h");
 });
 extern fn atf_tp_main(c_int, [*c][*c]u8, *const fn ([*c]atf.atf_tp_t) callconv(.c) atf.atf_error_t) c_int;
-const names = [_][*:0]const u8{ "retainedChild", "sharedSlots", "replaceRemove", "inputCopies", "stringBufferIndependence", "booleanConstants", "emptyData", "uuidArrives", "nullArrives", "dispatchData", "dateFromCurrent", "dataGetBytes", "arrayGetData", "laterNames", "noEntitlements", "temporaryBalance", "deepCopy", "valueEquality", "floatingEquality", "resourceCopies" };
-const functions = [_]*const fn () anyerror!void{ &retainedChild, &sharedSlots, &replaceRemove, &inputCopies, &stringBufferIndependence, &booleanConstants, &emptyData, &uuidArrives, &nullArrives, &dispatchData, &dateFromCurrent, &dataGetBytes, &arrayGetData, &laterNames, &noEntitlements, &temporaryBalance, &deepCopy, &valueEquality, &floatingEquality, &resourceCopies };
+const names = [_][*:0]const u8{ "retainedChild", "sharedSlots", "replaceRemove", "inputCopies", "stringBufferIndependence", "booleanConstants", "emptyData", "uuidArrives", "nullArrives", "dispatchData", "dateFromCurrent", "dataGetBytes", "arrayGetData", "laterNames", "noEntitlements", "temporaryBalance", "deepCopy", "valueEquality", "equalAndHash", "floatingEquality", "resourceCopies" };
+const functions = [_]*const fn () anyerror!void{ &retainedChild, &sharedSlots, &replaceRemove, &inputCopies, &stringBufferIndependence, &booleanConstants, &emptyData, &uuidArrives, &nullArrives, &dispatchData, &dateFromCurrent, &dataGetBytes, &arrayGetData, &laterNames, &noEntitlements, &temporaryBalance, &deepCopy, &valueEquality, &equalAndHash, &floatingEquality, &resourceCopies };
 var cases: if (builtin.is_test) void else [names.len]atf.atf_tc_t = undefined;
 fn body(t: [*c]const atf.atf_tc_t) callconv(.c) void {
     _ = c.alarm(15);

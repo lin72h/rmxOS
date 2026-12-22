@@ -283,3 +283,9 @@ to after its objects are released.
 
 `dateFromCurrent`, `dataGetBytes` and `arrayGetData` call three functions that
 had no body, or wrote through a NULL length, until op-144.
+
+`equalAndHash` compares every pair of a table of objects, each with itself
+too: equal and with one hash inside a group, unequal and with two outside it.
+The groups are macOS 27.3.1's answers. A received dictionary equals the one
+sent: the message number libxpc keeps in it is no part of its value.
+`valueEquality` and `floatingEquality` pass since op-144.
