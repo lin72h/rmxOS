@@ -422,3 +422,16 @@ Known bounds:
 A case that reads a client's messages from the port itself, without a libxpc
 peer, plays the peer's part: it keeps the message's header right for as long as
 the client is to think that its peer is there.
+
+# xpc_main (op-144)
+
+`xpc_main()` serves the one name that its launchd job lists under
+`MachServices`. In `reply_right_test`, whose own program is the service:
+
+- `mainFromShell`: started by a shell, it writes one line and aborts.
+- `mainWithoutOneName`: so it does in a job without a name, and with two.
+- `mainAsJob`: two connections of one client and one of a second process are
+  answered; one that the handler cancels is interrupted; a block the handler
+  sends to the main queue runs there, and the handler itself does not. The fifth
+  connection gets two requests at once and is activated 200 ms after the
+  handler returned: both are answered.

@@ -26,6 +26,8 @@
  */
 
 #include <errno.h>
+#include <stdarg.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -33,6 +35,9 @@
 #include <mach/notify.h>
 #include <servers/bootstrap.h>
 #include <bootstrap_priv.h>
+#include <launch.h>
+#include <vproc.h>
+#include <vproc_priv.h>
 #include <xpc/xpc.h>
 #include <machine/atomic.h>
 #include <Block.h>
@@ -870,10 +875,90 @@ xpc_endpoint_create(xpc_connection_t connection)
 	return (xo);
 }
 
+/* xpc_main() has no caller to report to: say why on one line, and stop. */
+static __dead2 __printflike(1, 2) void
+xpc_main_refuse(const char *fmt, ...)
+{
+	char why[128];
+	va_list ap;
+
+	va_start(ap, fmt);
+	(void)vsnprintf(why, sizeof(why), fmt, ap);
+	va_end(ap);
+	(void)fprintf(stderr, "%s: xpc_main: %s\n", getprogname(), why);
+	abort();
+}
+
+struct xpc_main_service {
+	const char *	xms_name;	/* the answer's own string */
+	mach_port_t	xms_port;
+};
+
+static void
+xpc_main_take(launch_data_t value, const char *name, void *context)
+{
+	struct xpc_main_service *service;
+
+	service = context;
+	service->xms_name = name;
+	if (launch_data_get_type(value) == LAUNCH_DATA_MACHPORT)
+		service->xms_port = launch_data_get_machport(value);
+}
+
+/*
+ * Serve the one name of this process's launchd job. launchd says which it is
+ * in its answer to a check-in, and launch_msg() has checked the name in by the
+ * time it returns: the receive right is in that answer, and a listener that
+ * checked in again would be refused.
+ */
 void
 xpc_main(xpc_connection_handler_t handler)
 {
+	struct xpc_main_service service;
+	struct xpc_connection *conn;
+	launch_data_t request, job, services;
+	int64_t managed;
+	size_t count;
 
+	/* launchd answers any process: one it did not start has a job too. */
+	managed = 0;
+	if (vproc_swap_integer(NULL, VPROC_GSK_IS_MANAGED, NULL,
+	    &managed) != NULL || managed == 0)
+		xpc_main_refuse("this process is not a launchd job");
+	request = launch_data_new_string(LAUNCH_KEY_CHECKIN);
+	job = request != NULL ? launch_msg(request) : NULL;
+	if (job == NULL || launch_data_get_type(job) != LAUNCH_DATA_DICTIONARY)
+		xpc_main_refuse("launchd refused the job's check-in");
+	services = launch_data_dict_lookup(job, LAUNCH_JOBKEY_MACHSERVICES);
+	count = services != NULL &&
+	    launch_data_get_type(services) == LAUNCH_DATA_DICTIONARY ?
+	    launch_data_dict_get_count(services) : 0;
+	if (count != 1)
+		xpc_main_refuse("the launchd job lists %zu names under "
+		    LAUNCH_JOBKEY_MACHSERVICES ", not one", count);
+	service.xms_name = NULL;
+	service.xms_port = MACH_PORT_NULL;
+	launch_data_dict_iterate(services, xpc_main_take, &service);
+	if (service.xms_name == NULL || !MACH_PORT_VALID(service.xms_port))
+		xpc_main_refuse("launchd refused the check-in of the job's name");
+
+	conn = xpc_connection_alloc(service.xms_name, NULL);
+	if (conn == NULL)
+		xpc_main_refuse("no listener: %s", strerror(errno));
+	launch_data_free(job);
+	launch_data_free(request);
+	/* The service's port in place of the one the connection made. */
+	xpc_connection_release_local(conn->xc_local_port,
+	    conn->xc_owns_local_send);
+	conn->xc_local_port = service.xms_port;
+	conn->xc_owns_local_send = false;
+	conn->xc_flags = XPC_CONNECTION_MACH_SERVICE_LISTENER;
+	conn->xc_listener = true;
+	xpc_connection_set_event_handler(conn, ^(xpc_object_t event) {
+		if (xpc_get_type(event) == XPC_TYPE_CONNECTION)
+			handler((xpc_connection_t)event);
+	});
+	xpc_connection_activate(conn);
 	dispatch_main();
 }
 

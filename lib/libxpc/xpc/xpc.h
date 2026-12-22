@@ -2471,14 +2471,27 @@ xpc_dictionary_create_connection(xpc_object_t xdict, const char *key);
 #pragma mark Runtime
 /*!
  * @function xpc_main
- * The springboard into the XPCService runtime. This function will set up your
- * service bundle's listener connection and manage it automatically. After this
- * initial setup, this function will, by default, call dispatch_main(). You may
- * override this behavior by setting the RunLoopType key in your XPC service
- * bundle's Info.plist under the XPCService dictionary.
+ * Serves the Mach service of the calling process's launchd job. Never returns.
  *
  * @param handler
- * The handler with which to accept new connections.
+ * Called once with each new connection, on a queue that is not the main queue.
+ *
+ * @discussion
+ * The job's property list must have exactly one name under MachServices.
+ * xpc_main() checks that name in with launchd, listens on it, and runs
+ * dispatch_main(), so blocks sent to the main queue run.
+ *
+ * The connection that the handler gets is a peer, as a listener's event handler
+ * gets it: give it an event handler and activate it, now or later, or cancel it
+ * to turn the client away. Until it is activated it holds its messages.
+ *
+ * In any other process (one that launchd did not start as a job, or a job with
+ * no name or with several) there is nothing to serve: xpc_main() writes one line
+ * on standard error that says which, and calls abort().
+ *
+ * Any process that can look the name up can connect. If only some clients may
+ * be served, check each connection, for example with
+ * xpc_connection_get_euid(), before activating it.
  */
 __OSX_AVAILABLE_STARTING(__MAC_10_7, __IPHONE_5_0)
 XPC_EXPORT XPC_NORETURN XPC_NONNULL1

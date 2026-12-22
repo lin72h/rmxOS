@@ -175,7 +175,16 @@ pub fn lastExit(label: []const u8) ?i64 {
     while (end < rest.len and (rest[end] == '-' or std.ascii.isDigit(rest[end]))) end += 1;
     return std.fmt.parseInt(i64, rest[0..end], 10) catch null;
 }
-// The same, after waiting up to ms for the job to exit.
+// Until a job that is to fail has done so, or ms.
+pub fn waitFailure(label: []const u8, ms: u64) ?i64 {
+    const from = nowMs();
+    while (nowMs() - from < ms) {
+        if (lastExit(label)) |status| if (status != 0) return status;
+        _ = c.usleep(100_000);
+    }
+    return null;
+}
+// lastExit, after waiting up to ms for a job that has run to exit.
 pub fn waitExit(label: []const u8, ms: u64) ?i64 {
     const from = nowMs();
     while (true) {

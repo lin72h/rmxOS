@@ -29,6 +29,7 @@ const c = @cImport({
     @cInclude("atf-c.h");
     @cInclude("mach/mach.h");
     @cInclude("mach/notify.h");
+    @cInclude("sys/resource.h");
     @cInclude("sys/sysctl.h");
     @cInclude("sys/user.h");
     @cInclude("sys/wait.h");
@@ -1600,6 +1601,241 @@ fn peerCancelledMessageKept(_: [*c]const c.atf_tc_t) callconv(.c) void {
     conclude(case);
 }
 
+// ---- xpc_main (op-144) -------------------------------------------------------------
+//
+// This program is the service: with --main it calls xpc_main(), in a job or
+// not. Its handler takes connections by their number: 0, 1 and 2 are served,
+// 3 is cancelled, and 4 is activated 200 ms after the handler has returned.
+extern fn xpc_main(*const fn (O) callconv(.c) void) noreturn;
+extern fn dispatch_after_f(u64, O, ?*anyopaque, *const fn (?*anyopaque) callconv(.c) void) void;
+extern fn dispatch_time(u64, i64) u64;
+extern fn dispatch_get_global_queue(c_long, c_ulong) O;
+extern var _dispatch_main_q: u8;
+const LATE_MS = 200;
+var main_calls: u64 = 0;
+var main_on_main: u64 = 0;
+var main_block: u64 = 0;
+fn onMainQueue() bool {
+    return dispatch_get_current_queue() == @as(O, @ptrCast(&_dispatch_main_q));
+}
+fn mainBlock(_: ?*anyopaque) callconv(.c) void {
+    if (onMainQueue()) bump(&main_block);
+}
+fn mainPeer(_: ?*anyopaque, peer: O, o: O) callconv(.c) void {
+    const code = eventCode(o);
+    if (code >= INVALID) return;
+    const r = xpc_dictionary_create_reply(o) orelse return;
+    xpc_dictionary_set_uint64(r, "value", code + 1);
+    xpc_dictionary_set_uint64(r, "calls", load(&main_calls));
+    xpc_dictionary_set_uint64(r, "on_main", load(&main_on_main));
+    xpc_dictionary_set_uint64(r, "block", load(&main_block));
+    xpc_connection_send_message(peer, r);
+    xpc_release(r);
+}
+fn activateLate(ctx: ?*anyopaque) callconv(.c) void {
+    setHandler(ctx, &mainPeer, null, null);
+    xpc_connection_resume(ctx);
+    xpc_release(ctx);
+}
+fn mainHandler(peer: O) callconv(.c) void {
+    const n = @atomicRmw(u64, &main_calls, .Add, 1, .seq_cst);
+    if (onMainQueue()) bump(&main_on_main);
+    if (n == 0) dispatch_async_f(@ptrCast(&_dispatch_main_q), null, &mainBlock);
+    switch (n) {
+        3 => xpc_connection_cancel(peer),
+        4 => dispatch_after_f(dispatch_time(0, LATE_MS * 1_000_000), dispatch_get_global_queue(0, 0), xpc_retain(peer), &activateLate),
+        else => {
+            setHandler(peer, &mainPeer, null, null);
+            xpc_connection_resume(peer);
+        },
+    }
+}
+fn mainRole() noreturn {
+    // Two cases want its abort(), and no core file.
+    const none = c.struct_rlimit{ .rlim_cur = 0, .rlim_max = 0 };
+    _ = c.setrlimit(c.RLIMIT_CORE, &none);
+    xpc_main(&mainHandler);
+}
+fn abortedBy(status: ?i64) bool {
+    const s = status orelse return false;
+    return s & 0x7f == c.SIGABRT;
+}
+// One line, and what it is about.
+fn oneLine(case: [*:0]const u8, comptime kind: []const u8, text: []const u8, about: []const u8) void {
+    fact(case, kind ++ "_stderr_lines", 1, std.mem.count(u8, text, "\n"));
+    fact(case, kind ++ "_says_why", 1, @intFromBool(std.mem.indexOf(u8, text, about) != null));
+}
+fn mainFromShell(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    const case = "mainFromShell";
+    library(case);
+    var p: [2]c_int = undefined;
+    need(c.pipe(&p) == 0, "pipe");
+    const self = job.selfPath();
+    const pid = c.fork();
+    need(pid >= 0, "fork");
+    if (pid == 0) {
+        _ = c.dup2(p[1], 2);
+        const argv = [_:null]?[*:0]const u8{ "/bin/sh", "-c", "exec \"$0\" --main", self };
+        _ = c.execv("/bin/sh", @ptrCast(&argv));
+        c._exit(127);
+    }
+    _ = c.close(p[1]);
+    var status: c_int = 0;
+    var reaped: c_int = 0;
+    const start = nowMs();
+    while (reaped == 0 and nowMs() - start < 3000) {
+        reaped = c.waitpid(pid, &status, c.WNOHANG);
+        if (reaped == 0) _ = c.usleep(10_000);
+    }
+    if (reaped == 0) {
+        _ = c.kill(pid, c.SIGKILL);
+        _ = c.waitpid(pid, &status, 0);
+    }
+    var text: [1024]u8 = undefined;
+    const n = c.read(p[0], &text, text.len);
+    const said = text[0..if (n > 0) @intCast(n) else 0];
+    _ = c.printf("xpc_b0 case=%s stderr=%.*s\n", case, @as(c_int, @intCast(said.len)), said.ptr);
+    fact(case, "shell_aborted", 1, @intFromBool(reaped == pid and abortedBy(status)));
+    oneLine(case, "shell", said, "not a launchd job");
+    conclude(case);
+}
+fn mainRefused(case: [*:0]const u8, comptime kind: []const u8, services: []const []const u8, label: []const u8, about: []const u8) void {
+    job.start(.{ .label = label, .services = services, .args = &.{"--main"}, .at_load = true });
+    const status = job.waitFailure(label, 3000);
+    const said = job.output();
+    fact(case, kind ++ "_aborted", 1, @intFromBool(abortedBy(status)));
+    oneLine(case, kind, said, about);
+}
+fn mainWithoutOneName(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    const case = "mainWithoutOneName";
+    library(case);
+    var buffers: [4][96]u8 = undefined;
+    var text: [4][]const u8 = undefined;
+    for (&buffers, &text, [_][]const u8{ "none", "two", "a", "b" }) |*b, *t, tag|
+        t.* = std.fmt.bufPrint(b, "org.rmxos.op144.main.{s}.{d}", .{ tag, c.getpid() }) catch unreachable;
+    mainRefused(case, "none", &.{}, text[0], "lists 0 names under MachServices");
+    mainRefused(case, "two", text[2..4], text[1], "lists 2 names under MachServices");
+    conclude(case);
+}
+const MainReply = struct {
+    done: c.sem_t = undefined,
+    code: u64 = NONE,
+    n: u64 = 0,
+    ms: u64 = 0,
+    calls: u64 = NONE,
+    on_main: u64 = NONE,
+    block: u64 = NONE,
+};
+var main_replies: [7]MainReply = undefined;
+var main_events: [4]Events = undefined;
+var main_name: [96:0]u8 = undefined;
+fn mainReply(ctx: ?*anyopaque, _: O, o: O) callconv(.c) void {
+    const r: *MainReply = @ptrCast(@alignCast(ctx.?));
+    r.code = eventCode(o);
+    r.ms = nowMs();
+    if (r.code < INVALID) {
+        r.calls = xpc_dictionary_get_uint64(o, "calls");
+        r.on_main = xpc_dictionary_get_uint64(o, "on_main");
+        r.block = xpc_dictionary_get_uint64(o, "block");
+    }
+    bump(&r.n);
+    _ = c.sem_post(&r.done);
+}
+fn mainClient(name: [*:0]const u8, i: usize) O {
+    main_events[i].init();
+    const conn = xpc_connection_create_mach_service(name, null, 0);
+    need(conn != null, "client");
+    setHandler(conn, &recordInto, &main_events[i], newEnd("main_client"));
+    xpc_connection_resume(conn);
+    return conn;
+}
+fn mainAsk(conn: O, value: u64, i: usize) *MainReply {
+    const r = &main_replies[i];
+    r.* = .{};
+    need(c.sem_init(&r.done, 0, 0) == 0, "reply semaphore");
+    const m = message(value);
+    const b = block(&mainReply, r, null, null);
+    xpc_connection_send_message_with_reply(conn, m, null, b);
+    _Block_release(b);
+    xpc_release(m);
+    return r;
+}
+fn answer(r: *MainReply) u64 {
+    return if (waitMs(&r.done, 2 * LIMIT_MS)) r.code else NONE;
+}
+// The second client, a process of its own: 0 when its request was answered.
+fn mainClientRole(name: [*:0]const u8) c_int {
+    _ = c.alarm(10);
+    const conn = mainClient(name, 0);
+    const code = answer(mainAsk(conn, 30, 0));
+    xpc_connection_cancel(conn);
+    xpc_release(conn);
+    _ = awaitEnds(2000);
+    return if (code == 31) 0 else 3;
+}
+fn mainAsJob(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    const case = "mainAsJob";
+    library(case);
+    _ = c.snprintf(&main_name, main_name.len, "org.rmxos.op144.main.%d", c.getpid());
+    const name = std.mem.sliceTo(&main_name, 0);
+    job.start(.{ .label = name, .services = &.{name}, .args = &.{"--main"} });
+    // Two connections of this client.
+    const first = mainClient(name, 0);
+    const served = answer(mainAsk(first, 10, 0));
+    fact(case, "first_reply", 11, served);
+    if (served != 11) {
+        xpc_connection_cancel(first);
+        xpc_release(first);
+        _ = job.output();
+        conclude(case);
+    }
+    const second = mainClient(name, 1);
+    fact(case, "second_reply", 21, answer(mainAsk(second, 20, 1)));
+    // A second client.
+    const self = job.selfPath();
+    const pid = c.fork();
+    need(pid >= 0, "fork");
+    if (pid == 0) {
+        const argv = [_:null]?[*:0]const u8{ self, "--main-client", name };
+        _ = c.execv(self, @ptrCast(&argv));
+        c._exit(127);
+    }
+    var status: c_int = -1;
+    need(c.waitpid(pid, &status, 0) == pid, "wait for the second client");
+    fact(case, "second_client_status", 0, @intCast(status));
+    // A connection that the handler cancels.
+    const turned = mainClient(name, 2);
+    const lost = mainAsk(turned, 40, 2);
+    fact(case, "cancelled_reply", INTERRUPTED, answer(lost));
+    const told = main_events[2].waitFor(1, LIMIT_MS);
+    fact(case, "cancelled_event", INTERRUPTED, if (told) main_events[2].first() else NONE);
+    // Two requests at once, on one the handler does not activate itself.
+    const late = mainClient(name, 3);
+    const sent_ms = nowMs();
+    const one = mainAsk(late, 50, 3);
+    const two = mainAsk(late, 60, 4);
+    fact(case, "late_first_reply", 51, answer(one));
+    fact(case, "late_second_reply", 61, answer(two));
+    _ = c.printf("xpc_b0 case=%s late_ms=%llu,%llu\n", case, one.ms -| sent_ms, two.ms -| sent_ms);
+    fact(case, "held_until_activated", 1, @intFromBool(one.ms -| sent_ms >= LATE_MS and two.ms -| sent_ms >= LATE_MS));
+    // What the service counted.
+    const stats = mainAsk(first, 70, 5);
+    fact(case, "last_reply", 71, answer(stats));
+    fact(case, "handler_calls", 5, stats.calls);
+    fact(case, "handler_calls_on_main_queue", 0, stats.on_main);
+    fact(case, "main_queue_block_ran", 1, stats.block);
+    var replies: u64 = 0;
+    for (main_replies[0..6]) |*r| replies += load(&r.n);
+    fact(case, "replies", 6, replies);
+    fact(case, "events", 1, main_events[0].count() + main_events[1].count() + main_events[2].count() + main_events[3].count());
+    for ([_]O{ first, second, turned, late }) |conn| {
+        xpc_connection_cancel(conn);
+        xpc_release(conn);
+    }
+    finalEvents(case);
+    conclude(case);
+}
+
 // ---- What goes with a peer (op-148u, op-154u) ---------------------------------------
 //
 // What the client sent before the cancel is lost with the peer: it makes no
@@ -2885,12 +3121,12 @@ fn againHead(t: [*c]c.atf_tc_t) callconv(.c) void {
     declaredHead(t);
     _ = c.atf_tc_set_md_var(t, "timeout", "%s", "90");
 }
-var cases: [40]c.atf_tc_t = undefined;
+var cases: [43]c.atf_tc_t = undefined;
 fn add(tp: [*c]c.atf_tp_t) callconv(.c) c.atf_error_t {
-    const ids = [_][*:0]const u8{ "unrepliedRequestInterrupted_released", "unrepliedRequestInterrupted_exit", "unexpectedDescriptorReleased", "replyPortsReleased", "replyAfterCancel", "claimedReplyBeforeCancel", "declaredServiceExit", "replyThenExit", "replyQueueIsCurrent", "defaultReplyDoesNotHoldTheConnection", "peerIds", "undeclaredListenerInvalid", "peerTurnedAway", "peerTurnedAwayRequest", "sendAfterInterrupted", "peerCancelledAfterAnswer", "peerCancelledMessageKept", "messagesBehindCancelledPeer", "sendAfterPeerCancelled", "cancelWhileClientSends", "serverExits", "anonymousServerExits", "backlogLostWithPeer", "refusedSendNewPeer", "cancelWhileListenerHeld", "cancelOnFullPort", "lateGone", "peerSendsWhileCancelled", "sentBeforeCancelArrives", "burstAcrossCancel", "receivedDictionarySentOn", "serviceEndsWithWaiting", "serviceEndsUnserved", "serverKilledWithQueue", "replyThenKilled", "resendFromReplyHandler", "requestRetriedOnce", "namedListenerCancelled", "olderListener", "olderClient" };
-    const bodies = [_]*const fn ([*c]const c.atf_tc_t) callconv(.c) void{ &unrepliedReleased, &unrepliedExit, &unexpectedDescriptorReleased, &replyPortsReleased, &replyAfterCancel, &claimedReplyBeforeCancel, &declaredServiceExit, &replyThenExit, &replyQueueIsCurrent, &defaultReplyDoesNotHoldTheConnection, &peerIds, &undeclaredListenerInvalid, &peerTurnedAway, &peerTurnedAwayRequest, &sendAfterInterrupted, &peerCancelledAfterAnswer, &peerCancelledMessageKept, &messagesBehindCancelledPeer, &sendAfterPeerCancelled, &cancelWhileClientSends, &serverExits, &anonymousServerExits, &backlogLostWithPeer, &refusedSendNewPeer, &cancelWhileListenerHeld, &cancelOnFullPort, &lateGone, &peerSendsWhileCancelled, &sentBeforeCancelArrives, &burstAcrossCancel, &receivedDictionarySentOn, &serviceEndsWithWaiting, &serviceEndsUnserved, &serverKilledWithQueue, &replyThenKilled, &resendFromReplyHandler, &requestRetriedOnce, &namedListenerCancelled, &olderListener, &olderClient };
+    const ids = [_][*:0]const u8{ "unrepliedRequestInterrupted_released", "unrepliedRequestInterrupted_exit", "unexpectedDescriptorReleased", "replyPortsReleased", "replyAfterCancel", "claimedReplyBeforeCancel", "declaredServiceExit", "replyThenExit", "replyQueueIsCurrent", "defaultReplyDoesNotHoldTheConnection", "peerIds", "undeclaredListenerInvalid", "peerTurnedAway", "peerTurnedAwayRequest", "sendAfterInterrupted", "peerCancelledAfterAnswer", "peerCancelledMessageKept", "messagesBehindCancelledPeer", "sendAfterPeerCancelled", "cancelWhileClientSends", "serverExits", "anonymousServerExits", "backlogLostWithPeer", "refusedSendNewPeer", "cancelWhileListenerHeld", "cancelOnFullPort", "lateGone", "peerSendsWhileCancelled", "sentBeforeCancelArrives", "burstAcrossCancel", "receivedDictionarySentOn", "serviceEndsWithWaiting", "serviceEndsUnserved", "serverKilledWithQueue", "replyThenKilled", "resendFromReplyHandler", "requestRetriedOnce", "namedListenerCancelled", "olderListener", "olderClient", "mainFromShell", "mainWithoutOneName", "mainAsJob" };
+    const bodies = [_]*const fn ([*c]const c.atf_tc_t) callconv(.c) void{ &unrepliedReleased, &unrepliedExit, &unexpectedDescriptorReleased, &replyPortsReleased, &replyAfterCancel, &claimedReplyBeforeCancel, &declaredServiceExit, &replyThenExit, &replyQueueIsCurrent, &defaultReplyDoesNotHoldTheConnection, &peerIds, &undeclaredListenerInvalid, &peerTurnedAway, &peerTurnedAwayRequest, &sendAfterInterrupted, &peerCancelledAfterAnswer, &peerCancelledMessageKept, &messagesBehindCancelledPeer, &sendAfterPeerCancelled, &cancelWhileClientSends, &serverExits, &anonymousServerExits, &backlogLostWithPeer, &refusedSendNewPeer, &cancelWhileListenerHeld, &cancelOnFullPort, &lateGone, &peerSendsWhileCancelled, &sentBeforeCancelArrives, &burstAcrossCancel, &receivedDictionarySentOn, &serviceEndsWithWaiting, &serviceEndsUnserved, &serverKilledWithQueue, &replyThenKilled, &resendFromReplyHandler, &requestRetriedOnce, &namedListenerCancelled, &olderListener, &olderClient, &mainFromShell, &mainWithoutOneName, &mainAsJob };
     for (&cases, ids, bodies, 0..) |*tc, id, body, i| {
-        const metadata = if (i < 6 and i != 1) &head else if (i >= 31) &againHead else &declaredHead;
+        const metadata = if (i < 6 and i != 1) &head else if (i >= 31 and i < 40) &againHead else &declaredHead;
         var err = c.atf_tc_init(tc, id, metadata, body, null, c.atf_tp_get_config(tp));
         if (c.atf_is_error(err)) return err;
         err = c.atf_tp_add_tc(tp, tc);
@@ -2901,6 +3137,9 @@ fn add(tp: [*c]c.atf_tp_t) callconv(.c) c.atf_error_t {
 pub export fn main(argc: c_int, argv: [*c][*c]u8) c_int {
     if (argc == 3 and std.mem.eql(u8, std.mem.span(@as([*:0]const u8, @ptrCast(argv[1]))), "--declared-service"))
         declaredServer(@ptrCast(argv[2]));
+    if (argc == 2 and std.mem.eql(u8, std.mem.span(@as([*:0]const u8, @ptrCast(argv[1]))), "--main")) mainRole();
+    if (argc == 3 and std.mem.eql(u8, std.mem.span(@as([*:0]const u8, @ptrCast(argv[1]))), "--main-client"))
+        return mainClientRole(@ptrCast(argv[2]));
     if (argc == 3 and std.mem.eql(u8, std.mem.span(@as([*:0]const u8, @ptrCast(argv[1]))), "--turning-server"))
         turningServer(@ptrCast(argv[2]), .{ .away = 1 });
     if (argc == 3 and std.mem.eql(u8, std.mem.span(@as([*:0]const u8, @ptrCast(argv[1]))), "--keeping-server"))
