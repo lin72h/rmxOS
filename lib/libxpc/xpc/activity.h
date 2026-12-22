@@ -6,6 +6,7 @@
 // For HeaderDoc.
 #include <xpc/base.h>
 #endif // __XPC_INDIRECT__ 
+#pragma clang assume_nonnull begin
 
 #ifdef __BLOCKS__
 
@@ -263,7 +264,7 @@ xpc_activity_register(const char *identifier, xpc_object_t criteria,
  */
 __OSX_AVAILABLE_STARTING(__MAC_10_9, __IPHONE_7_0)
 XPC_EXPORT XPC_WARN_RESULT XPC_RETURNS_RETAINED
-xpc_object_t
+xpc_object_t _Nullable
 xpc_activity_copy_criteria(xpc_activity_t activity);
 
 /*!
@@ -423,5 +424,6 @@ __END_DECLS
 
 #endif // __BLOCKS__
 
+#pragma clang assume_nonnull end
 #endif // __XPC_ACTIVITY_H__ 
 

@@ -34,6 +34,8 @@ __BEGIN_DECLS
 
 #include <xpc/base.h>
 
+#pragma clang assume_nonnull begin
+
 #define XPC_API_VERSION 20121012
 
 /* rmxOS xpc-lite level: 1 is the object core (stage A). */
@@ -79,6 +81,12 @@ _xpc_object_validate(xpc_object_t object) {
 	void *isa = *(void * volatile *)(OS_OBJECT_BRIDGE void *)object;
 	(void)isa;
 }
+#elif defined(__swift__)
+struct _xpc_object_s;
+typedef struct _xpc_object_s *xpc_object_t;
+#define XPC_DECL(name) typedef xpc_object_t name##_t
+#define XPC_GLOBAL_OBJECT(object) ((xpc_object_t)&(object))
+#define XPC_RETURNS_RETAINED __attribute__((swift_attr("returns_retained")))
 #else // OS_OBJECT_USE_OBJC
 typedef void * xpc_object_t;
 #define XPC_DECL(name) typedef struct _##name##_s * name##_t
@@ -327,6 +335,7 @@ XPC_EXPORT
 const char *const _xpc_event_key_name;
 
 #ifndef __XPC_BUILDING_XPC__
+#pragma clang assume_nonnull end
 #include <xpc/endpoint.h>
 #include <xpc/debug.h>
 #if __BLOCKS__
@@ -335,6 +344,7 @@ const char *const _xpc_event_key_name;
 #endif // __BLOCKS__
 #undef __XPC_INDIRECT__
 #include <launch.h>
+#pragma clang assume_nonnull begin
 #endif // __XPC_BUILDING_XPC__ 
 
 #pragma mark XPC Object Protocol
@@ -429,7 +439,7 @@ xpc_get_type(xpc_object_t object);
  */
 __OSX_AVAILABLE_STARTING(__MAC_10_7, __IPHONE_5_0)
 XPC_EXPORT XPC_NONNULL_ALL XPC_WARN_RESULT XPC_RETURNS_RETAINED
-xpc_object_t
+xpc_object_t _Nullable
 xpc_copy(xpc_object_t object);
 
 /*!
@@ -739,7 +749,7 @@ xpc_date_get_value(xpc_object_t xdate);
 __OSX_AVAILABLE_STARTING(__MAC_10_7, __IPHONE_5_0)
 XPC_EXPORT XPC_MALLOC XPC_RETURNS_RETAINED XPC_WARN_RESULT
 xpc_object_t
-xpc_data_create(const void *bytes, size_t length);
+xpc_data_create(const void * _Nullable bytes, size_t length);
 
 /*!
  * @function xpc_data_create_with_dispatch_data
@@ -796,7 +806,7 @@ xpc_data_get_length(xpc_object_t xdata);
  */
 __OSX_AVAILABLE_STARTING(__MAC_10_7, __IPHONE_5_0)
 XPC_EXPORT XPC_WARN_RESULT XPC_NONNULL1
-const void *
+const void * _Nullable
 xpc_data_get_bytes_ptr(xpc_object_t xdata);
 
 /*!
@@ -927,7 +937,7 @@ xpc_string_get_length(xpc_object_t xstring);
  */
 __OSX_AVAILABLE_STARTING(__MAC_10_7, __IPHONE_5_0)
 XPC_EXPORT XPC_WARN_RESULT XPC_NONNULL1
-const char *
+const char * _Nullable
 xpc_string_get_string_ptr(xpc_object_t xstring);
 
 #pragma mark UUID
@@ -947,7 +957,7 @@ xpc_string_get_string_ptr(xpc_object_t xstring);
 __OSX_AVAILABLE_STARTING(__MAC_10_7, __IPHONE_5_0)
 XPC_EXPORT XPC_MALLOC XPC_RETURNS_RETAINED XPC_WARN_RESULT
 xpc_object_t
-xpc_uuid_create(const uuid_t uuid);
+xpc_uuid_create(const uuid_t _Nonnull uuid);
 
 /*!
  * @function xpc_uuid_get_bytes
@@ -965,7 +975,7 @@ xpc_uuid_create(const uuid_t uuid);
  */
 __OSX_AVAILABLE_STARTING(__MAC_10_7, __IPHONE_5_0)
 XPC_EXPORT XPC_NONNULL1
-const uint8_t *
+const uint8_t * _Nullable
 xpc_uuid_get_bytes(xpc_object_t xuuid);
 
 #pragma mark File Descriptors
@@ -999,7 +1009,7 @@ xpc_uuid_get_bytes(xpc_object_t xuuid);
  */
 __OSX_AVAILABLE_STARTING(__MAC_10_7, __IPHONE_5_0)
 XPC_EXPORT XPC_MALLOC XPC_RETURNS_RETAINED XPC_WARN_RESULT
-xpc_object_t
+xpc_object_t _Nullable
 xpc_fd_create(int fd);
 
 /*!
@@ -1098,7 +1108,7 @@ xpc_shmem_create(void *region, size_t length);
 __OSX_AVAILABLE_STARTING(__MAC_10_7, __IPHONE_5_0)
 XPC_EXPORT XPC_WARN_RESULT XPC_NONNULL_ALL
 size_t
-xpc_shmem_map(xpc_object_t xshmem, void **region);
+xpc_shmem_map(xpc_object_t xshmem, void * _Nullable * _Nonnull region);
 
 #pragma mark Array
 /*!
@@ -1146,7 +1156,7 @@ typedef bool (^xpc_array_applier_t)(size_t index, xpc_object_t value);
 __OSX_AVAILABLE_STARTING(__MAC_10_7, __IPHONE_5_0)
 XPC_EXPORT XPC_MALLOC XPC_RETURNS_RETAINED XPC_WARN_RESULT
 xpc_object_t
-xpc_array_create(const xpc_object_t *objects, size_t count);
+xpc_array_create(const xpc_object_t _Nonnull * _Nullable objects, size_t count);
 
 /*!
  * @function xpc_array_create_empty
@@ -1433,7 +1443,7 @@ xpc_array_set_date(xpc_object_t xarray, size_t index, int64_t value);
 __OSX_AVAILABLE_STARTING(__MAC_10_7, __IPHONE_5_0)
 XPC_EXPORT XPC_NONNULL1 XPC_NONNULL3
 void
-xpc_array_set_data(xpc_object_t xarray, size_t index, const void *bytes,
+xpc_array_set_data(xpc_object_t xarray, size_t index, const void * _Nullable bytes,
 	size_t length);
 
 /*!
@@ -1484,7 +1494,7 @@ xpc_array_set_string(xpc_object_t xarray, size_t index, const char *string);
 __OSX_AVAILABLE_STARTING(__MAC_10_7, __IPHONE_5_0)
 XPC_EXPORT XPC_NONNULL1
 void
-xpc_array_set_uuid(xpc_object_t xarray, size_t index, const uuid_t uuid);
+xpc_array_set_uuid(xpc_object_t xarray, size_t index, const uuid_t _Nonnull uuid);
 
 /*!
  * @function xpc_array_set_fd
@@ -1677,8 +1687,8 @@ xpc_array_get_date(xpc_object_t xarray, size_t index);
  */
 __OSX_AVAILABLE_STARTING(__MAC_10_7, __IPHONE_5_0)
 XPC_EXPORT XPC_WARN_RESULT XPC_NONNULL1
-const void *
-xpc_array_get_data(xpc_object_t xarray, size_t index, size_t *length);
+const void * _Nullable
+xpc_array_get_data(xpc_object_t xarray, size_t index, size_t * _Nullable length);
 
 /*!
  * @function xpc_array_get_string
@@ -1700,7 +1710,7 @@ xpc_array_get_data(xpc_object_t xarray, size_t index, size_t *length);
  */
 __OSX_AVAILABLE_STARTING(__MAC_10_7, __IPHONE_5_0)
 XPC_EXPORT XPC_WARN_RESULT XPC_NONNULL1
-const char *
+const char * _Nullable
 xpc_array_get_string(xpc_object_t xarray, size_t index);
 
 /*!
@@ -1724,7 +1734,7 @@ xpc_array_get_string(xpc_object_t xarray, size_t index);
  */
 __OSX_AVAILABLE_STARTING(__MAC_10_7, __IPHONE_5_0)
 XPC_EXPORT XPC_WARN_RESULT XPC_NONNULL1
-const uint8_t *
+const uint8_t * _Nullable
 xpc_array_get_uuid(xpc_object_t xarray, size_t index);
 
 /*!
@@ -1776,7 +1786,7 @@ xpc_array_dup_fd(xpc_object_t xarray, size_t index);
  */
 __OSX_AVAILABLE_STARTING(__MAC_10_7, __IPHONE_5_0)
 XPC_EXPORT XPC_MALLOC XPC_RETURNS_RETAINED XPC_WARN_RESULT XPC_NONNULL1
-xpc_connection_t
+xpc_connection_t _Nullable
 xpc_array_create_connection(xpc_object_t xarray, size_t index);
 
 #pragma mark Dictionary
@@ -1830,7 +1840,8 @@ typedef bool (^xpc_dictionary_applier_t)(const char *key, xpc_object_t value);
 __OSX_AVAILABLE_STARTING(__MAC_10_7, __IPHONE_5_0)
 XPC_EXPORT XPC_MALLOC XPC_RETURNS_RETAINED XPC_WARN_RESULT
 xpc_object_t
-xpc_dictionary_create(const char * const *keys, const xpc_object_t *values,
+xpc_dictionary_create(const char * _Nonnull const * _Nullable keys,
+    const xpc_object_t _Nullable * _Nullable values,
 	size_t count);
 
 /*!
@@ -1872,7 +1883,7 @@ xpc_dictionary_create_empty(void);
  */
 __OSX_AVAILABLE_STARTING(__MAC_10_7, __IPHONE_5_0)
 XPC_EXPORT XPC_MALLOC XPC_RETURNS_RETAINED XPC_WARN_RESULT XPC_NONNULL_ALL
-xpc_object_t
+xpc_object_t _Nullable
 xpc_dictionary_create_reply(xpc_object_t original);
 
 /*!
@@ -1897,7 +1908,7 @@ __OSX_AVAILABLE_STARTING(__MAC_10_7, __IPHONE_5_0)
 XPC_EXPORT XPC_NONNULL1 XPC_NONNULL2
 void
 xpc_dictionary_set_value(xpc_object_t xdict, const char *key,
-	xpc_object_t value);
+	xpc_object_t _Nullable value);
 
 /*!
  * @function xpc_dictionary_get_value
@@ -1922,7 +1933,7 @@ xpc_dictionary_set_value(xpc_object_t xdict, const char *key,
  */
 __OSX_AVAILABLE_STARTING(__MAC_10_7, __IPHONE_5_0)
 XPC_EXPORT XPC_WARN_RESULT XPC_NONNULL1 XPC_NONNULL2
-xpc_object_t
+xpc_object_t _Nullable
 xpc_dictionary_get_value(xpc_object_t xdict, const char *key);
 
 /*!
@@ -1934,11 +1945,11 @@ xpc_dictionary_get_value(xpc_object_t xdict, const char *key);
  *
  * @discussion
  * This method does not grant the caller a reference to the underlying object.
- * macOS declares it __OSX_AVAILABLE_STARTING(__MAC_10_11, __IPHONE_9_0) with a
- * _Nullable result; this header carries neither.
+ * macOS declares it __OSX_AVAILABLE_STARTING(__MAC_10_11, __IPHONE_9_0); this
+ * header does not.
  */
 XPC_EXPORT XPC_WARN_RESULT XPC_NONNULL_ALL
-xpc_object_t
+xpc_object_t _Nullable
 xpc_dictionary_get_dictionary(xpc_object_t xdict, const char *key);
 
 /*!
@@ -2006,7 +2017,7 @@ xpc_dictionary_apply(xpc_object_t xdict, xpc_dictionary_applier_t applier);
  */
 __OSX_AVAILABLE_STARTING(__MAC_10_7, __IPHONE_5_0)
 XPC_EXPORT XPC_WARN_RESULT XPC_NONNULL_ALL
-xpc_connection_t
+xpc_connection_t _Nullable
 xpc_dictionary_get_remote_connection(xpc_object_t xdict);
 
 #pragma mark Dictionary Primitive Setters
@@ -2143,7 +2154,7 @@ xpc_dictionary_set_date(xpc_object_t xdict, const char *key, int64_t value);
 __OSX_AVAILABLE_STARTING(__MAC_10_7, __IPHONE_5_0)
 XPC_EXPORT XPC_NONNULL1 XPC_NONNULL2
 void
-xpc_dictionary_set_data(xpc_object_t xdict, const char *key, const void *bytes,
+xpc_dictionary_set_data(xpc_object_t xdict, const char *key, const void * _Nullable bytes,
 	size_t length);
 
 /*!
@@ -2189,7 +2200,7 @@ xpc_dictionary_set_string(xpc_object_t xdict, const char *key,
 __OSX_AVAILABLE_STARTING(__MAC_10_7, __IPHONE_5_0)
 XPC_EXPORT XPC_NONNULL1 XPC_NONNULL2
 void
-xpc_dictionary_set_uuid(xpc_object_t xdict, const char *key, const uuid_t uuid);
+xpc_dictionary_set_uuid(xpc_object_t xdict, const char *key, const uuid_t _Nonnull uuid);
 
 /*!
  * @function xpc_dictionary_set_fd
@@ -2372,8 +2383,8 @@ xpc_dictionary_get_date(xpc_object_t xdict, const char *key);
  */
 __OSX_AVAILABLE_STARTING(__MAC_10_7, __IPHONE_5_0)
 XPC_EXPORT XPC_WARN_RESULT XPC_NONNULL1
-const void *
-xpc_dictionary_get_data(xpc_object_t xdict, const char *key, size_t *length);
+const void * _Nullable
+xpc_dictionary_get_data(xpc_object_t xdict, const char *key, size_t * _Nullable length);
 
 /*!
  * @function xpc_dictionary_get_string
@@ -2394,7 +2405,7 @@ xpc_dictionary_get_data(xpc_object_t xdict, const char *key, size_t *length);
  */
 __OSX_AVAILABLE_STARTING(__MAC_10_7, __IPHONE_5_0)
 XPC_EXPORT XPC_WARN_RESULT XPC_NONNULL_ALL
-const char *
+const char * _Nullable
 xpc_dictionary_get_string(xpc_object_t xdict, const char *key);
 
 /*!
@@ -2416,7 +2427,7 @@ xpc_dictionary_get_string(xpc_object_t xdict, const char *key);
  */
 __OSX_AVAILABLE_STARTING(__MAC_10_7, __IPHONE_5_0)
 XPC_EXPORT XPC_WARN_RESULT XPC_NONNULL1 XPC_NONNULL2
-const uint8_t *
+const uint8_t * _Nullable
 xpc_dictionary_get_uuid(xpc_object_t xdict, const char *key);
 
 /*!
@@ -2465,7 +2476,7 @@ xpc_dictionary_dup_fd(xpc_object_t xdict, const char *key);
  */
 __OSX_AVAILABLE_STARTING(__MAC_10_7, __IPHONE_5_0)
 XPC_EXPORT XPC_MALLOC XPC_RETURNS_RETAINED XPC_WARN_RESULT XPC_NONNULL_ALL
-xpc_connection_t
+xpc_connection_t _Nullable
 xpc_dictionary_create_connection(xpc_object_t xdict, const char *key);
 
 #pragma mark Runtime
@@ -2578,10 +2589,11 @@ xpc_transaction_end(void);
 __OSX_AVAILABLE_STARTING(__MAC_10_7, __IPHONE_5_0)
 XPC_EXPORT XPC_NONNULL1 XPC_NONNULL3
 void
-xpc_set_event_stream_handler(const char *stream, dispatch_queue_t targetq,
+xpc_set_event_stream_handler(const char *stream, dispatch_queue_t _Nullable targetq,
 	xpc_handler_t handler);
 #endif // __BLOCKS__ 
 
 __END_DECLS
 
+#pragma clang assume_nonnull end
 #endif // __XPC_H__ 

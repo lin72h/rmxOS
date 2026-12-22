@@ -1,6 +1,8 @@
 #ifndef __XPC_ENDPOINT_H__
 #define __XPC_ENDPOINT_H__
 
+#pragma clang assume_nonnull begin
+
 /*!
  * @function xpc_endpoint_create
  * Creates a new endpoint from a connection that is suitable for embedding into
@@ -19,4 +21,5 @@ XPC_EXPORT XPC_MALLOC XPC_RETURNS_RETAINED XPC_WARN_RESULT XPC_NONNULL1
 xpc_endpoint_t
 xpc_endpoint_create(xpc_connection_t connection);
 
+#pragma clang assume_nonnull end
 #endif // __XPC_ENDPOINT_H__ 

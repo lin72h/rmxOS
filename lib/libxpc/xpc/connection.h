@@ -6,6 +6,7 @@
 // For HeaderDoc. 
 #include <xpc/base.h>
 #endif // __XPC_INDIRECT__ 
+#pragma clang assume_nonnull begin
 
 #ifndef __BLOCKS__
 #error "XPC connections require Blocks support."
@@ -160,7 +161,7 @@ typedef void (*xpc_finalizer_t)(void *value);
 __OSX_AVAILABLE_STARTING(__MAC_10_7, __IPHONE_5_0)
 XPC_EXPORT XPC_MALLOC XPC_RETURNS_RETAINED XPC_WARN_RESULT
 xpc_connection_t
-xpc_connection_create(const char *name, dispatch_queue_t targetq);
+xpc_connection_create(const char * _Nullable name, dispatch_queue_t _Nullable targetq);
 
 /*!
  * @function xpc_connection_create_mach_service
@@ -198,7 +199,7 @@ xpc_connection_create(const char *name, dispatch_queue_t targetq);
 __OSX_AVAILABLE_STARTING(__MAC_10_7, __IPHONE_5_0)
 XPC_EXPORT XPC_MALLOC XPC_RETURNS_RETAINED XPC_WARN_RESULT XPC_NONNULL1
 xpc_connection_t
-xpc_connection_create_mach_service(const char *name, dispatch_queue_t targetq,
+xpc_connection_create_mach_service(const char *name, dispatch_queue_t _Nullable targetq,
 	uint64_t flags);
 
 /*!
@@ -264,7 +265,7 @@ __OSX_AVAILABLE_STARTING(__MAC_10_7, __IPHONE_5_0)
 XPC_EXPORT XPC_NONNULL1
 void
 xpc_connection_set_target_queue(xpc_connection_t connection,
-	dispatch_queue_t targetq);
+	dispatch_queue_t _Nullable targetq);
 
 /*!
  * @function xpc_connection_set_event_handler
@@ -535,7 +536,7 @@ __OSX_AVAILABLE_STARTING(__MAC_10_7, __IPHONE_5_0)
 XPC_EXPORT XPC_NONNULL1 XPC_NONNULL2 XPC_NONNULL4
 void
 xpc_connection_send_message_with_reply(xpc_connection_t connection,
-	xpc_object_t message, dispatch_queue_t replyq, xpc_handler_t handler);
+	xpc_object_t message, dispatch_queue_t _Nullable replyq, xpc_handler_t handler);
 
 /*!
  * @function xpc_connection_send_message_with_reply_sync
@@ -615,7 +616,7 @@ xpc_connection_cancel(xpc_connection_t connection);
  */
 __OSX_AVAILABLE_STARTING(__MAC_10_7, __IPHONE_5_0)
 XPC_EXPORT XPC_NONNULL_ALL XPC_WARN_RESULT
-const char *
+const char * _Nullable
 xpc_connection_get_name(xpc_connection_t connection);
 
 /*!
@@ -712,7 +713,7 @@ xpc_connection_get_asid(xpc_connection_t connection);
 __OSX_AVAILABLE_STARTING(__MAC_10_7, __IPHONE_5_0)
 XPC_EXPORT XPC_NONNULL1
 void
-xpc_connection_set_context(xpc_connection_t connection, void *context);
+xpc_connection_set_context(xpc_connection_t connection, void * _Nullable context);
 
 /*!
  * @function xpc_connection_get_context
@@ -727,7 +728,7 @@ xpc_connection_set_context(xpc_connection_t connection, void *context);
  */
 __OSX_AVAILABLE_STARTING(__MAC_10_7, __IPHONE_5_0)
 XPC_EXPORT XPC_NONNULL_ALL XPC_WARN_RESULT
-void *
+void * _Nullable
 xpc_connection_get_context(xpc_connection_t connection);
 
 /*!
@@ -754,7 +755,7 @@ __OSX_AVAILABLE_STARTING(__MAC_10_7, __IPHONE_5_0)
 XPC_EXPORT XPC_NONNULL1
 void
 xpc_connection_set_finalizer_f(xpc_connection_t connection,
-	xpc_finalizer_t finalizer);
+	xpc_finalizer_t _Nullable finalizer);
 
 /*!
  * @group Peer requirements
@@ -796,12 +797,12 @@ xpc_connection_set_peer_entitlement_matches_value_requirement(
 XPC_EXPORT XPC_NONNULL1 XPC_WARN_RESULT
 int
 xpc_connection_set_peer_team_identity_requirement(
-	xpc_connection_t connection, const char *signing_identifier);
+	xpc_connection_t connection, const char * _Nullable signing_identifier);
 
 XPC_EXPORT XPC_NONNULL1 XPC_WARN_RESULT
 int
 xpc_connection_set_peer_platform_identity_requirement(
-	xpc_connection_t connection, const char *signing_identifier);
+	xpc_connection_t connection, const char * _Nullable signing_identifier);
 
 XPC_EXPORT XPC_NONNULL_ALL XPC_WARN_RESULT
 int
@@ -810,4 +811,5 @@ xpc_connection_set_peer_lightweight_code_requirement(
 
 __END_DECLS
 
+#pragma clang assume_nonnull end
 #endif // __XPC_CONNECTION_H__ 
