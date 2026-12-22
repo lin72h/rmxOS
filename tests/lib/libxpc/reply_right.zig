@@ -35,6 +35,7 @@ const c = @cImport({
     @cInclude("dlfcn.h");
     @cInclude("fcntl.h");
     @cInclude("poll.h");
+    @cInclude("pthread.h");
     @cInclude("semaphore.h");
     @cInclude("signal.h");
     @cInclude("stdio.h");
@@ -597,13 +598,15 @@ fn unrepliedExit(_: [*c]const c.atf_tc_t) callconv(.c) void {
     const found = bootstrap_look_up(bootstrap_port, name, &again) == 0;
     _ = c.printf("xpc_b0 case=%s reply_ms_after_hold=%llu service_type=0x%x\n", case, elapsed, portType(service));
     fact(case, "service_port_lives", 1, @intFromBool(found and again == service and portType(service) & c.MACH_PORT_TYPE_SEND != 0));
-    // A second completion, or the connection's own interruption, would
-    // arrive here; the service port is alive, so the connection has none.
+    // A second completion would arrive here. The connection is interrupted
+    // once: the service port is alive, but the peer went with its process
+    // (op-144; until then nothing told the connection).
     _ = c.usleep(200_000);
     fact(case, "exit_reply", INTERRUPTED, if (done) reply.first() else NONE);
     fact(case, "exit_within_limit", 1, @intFromBool(done and elapsed <= LIMIT_MS));
     fact(case, "exit_completions", 1, reply.count());
-    fact(case, "connection_events_while_service_lives", 0, client.count());
+    fact(case, "connection_events_while_service_lives", 1, client.count());
+    fact(case, "connection_event", INTERRUPTED, client.first());
     fact(case, "child_exited_zero", 1, @intFromBool(status != null and status.? == 0));
     xpc_connection_cancel(conn);
     xpc_release(conn);
@@ -682,7 +685,7 @@ fn capture(case: [*:0]const u8, out: *[1024]u8) usize {
     const client_end = newEnd("capture_client");
     setHandler(conn, &recordInto, client_events, client_end);
     xpc_connection_resume(conn);
-    sendValue(conn, 9);
+    sendValue(conn, 8);
     var bytes: [8192]u8 align(8) = @splat(0);
     const h: *c.mach_msg_header_t = @ptrCast(&bytes);
     need(c.mach_msg(h, c.MACH_RCV_MSG | c.MACH_RCV_TIMEOUT, 0, bytes.len, port, 3000, 0) == 0, "captured message");
@@ -798,6 +801,14 @@ fn unexpectedDescriptorReleased(_: [*c]const c.atf_tc_t) callconv(.c) void {
     fact(case, "receive_right_destroyed", 1, @intFromBool((portType(given) & c.MACH_PORT_TYPE_DEAD_NAME) != 0));
     fact(case, "listener_peers", 1, s.listener_events.count());
     fact(case, "peer_events", 1, s.peer_events.count());
+    // The same bytes with one send-once right are a request. Its reply carries
+    // the request's number, here one of an older client (op-171).
+    fact(case, "request_sent", 0, @bitCast(@as(i64, sendBad(port, client_port, &.{.{ .name = notices, .pad1 = 0, .pad2 = 0, .disposition = SO, .kind = c.MACH_MSG_PORT_DESCRIPTOR }}, payload[0..len]))));
+    var answer_bytes: [4096]u8 align(8) = @splat(0);
+    fact(case, "request_answered", 0, @bitCast(@as(i64, c.mach_msg(@ptrCast(&answer_bytes), c.MACH_RCV_MSG | c.MACH_RCV_TIMEOUT, 0, answer_bytes.len, notices, @intCast(LIMIT_MS), 0))));
+    const answer_header: *c.mach_msg_header_t = @ptrCast(&answer_bytes);
+    fact(case, "reply_number", 757, std.mem.readInt(u64, answer_bytes[32..40], .little));
+    c.mach_msg_destroy(answer_header);
     xpc_connection_cancel(conn);
     xpc_release(conn);
     xpc_connection_cancel(l);
@@ -1276,6 +1287,20 @@ fn peerIds(_: [*c]const c.atf_tc_t) callconv(.c) void {
 // for it and nothing more, and the name leads nowhere for a client either.
 var undeclared_listener: Events = undefined;
 var undeclared_client: Events = undefined;
+// The same in a job that declares another name: it exits with REFUSED when the
+// listener for name had one INVALID, with 1 when it had something else, or
+// nothing. Not 0, which launchctl shows for a job that has not run, too.
+const REFUSED = 7;
+fn undeclaredServer(name: [*:0]const u8) noreturn {
+    const e = &undeclared_listener;
+    e.init();
+    const l = xpc_connection_create_mach_service(name, null, LISTENER) orelse c._exit(80);
+    setHandler(l, &recordInto, e, null);
+    xpc_connection_resume(l);
+    const refused = e.waitFor(1, LIMIT_MS) and e.first() == INVALID;
+    _ = c.usleep(200_000);
+    c._exit(if (refused and e.count() == 1) REFUSED else 1);
+}
 fn undeclaredListenerInvalid(_: [*c]const c.atf_tc_t) callconv(.c) void {
     const case = "undeclaredListenerInvalid";
     library(case);
@@ -1306,6 +1331,617 @@ fn undeclaredListenerInvalid(_: [*c]const c.atf_tc_t) callconv(.c) void {
     xpc_release(conn);
     xpc_connection_cancel(l);
     xpc_release(l);
+    var declared: [96]u8 = undefined;
+    const label = std.fmt.bufPrint(&declared, "org.rmxos.op171.declared.{d}", .{c.getpid()}) catch unreachable;
+    job.start(.{ .label = label, .services = &.{label}, .args = &.{ "--undeclared-server", std.mem.span(name) }, .at_load = true });
+    var status: i64 = 0;
+    const from = nowMs();
+    while (status == 0 and nowMs() - from < 5000) {
+        _ = c.usleep(100_000);
+        status = job.lastExit(label) orelse 0;
+    }
+    _ = job.output();
+    fact(case, "listener_in_a_job_refused", REFUSED << 8, @bitCast(status));
+    finalEvents(case);
+    conclude(case);
+}
+
+// ---- A client whose peer is cancelled (op-144) -----------------------------------
+//
+// The client gets one INTERRUPTED at the cancel and nothing more, no INVALID;
+// a request that waits gets INTERRUPTED too; the next message makes a new peer.
+// Which of the two comes first is not checked. Each case has an anonymous
+// listener in this process; three have a named service in a job as well.
+
+// Turns away the first peers, then accepts. An accepted peer keeps its first
+// message, or answers an even value with value + 1 and an odd one not at all.
+const Turn = struct {
+    away: u64 = 0,
+    keep: bool = false,
+    cancel_at_keep: bool = false, // keep KEEP's message and cancel its peer
+    hold: ?*Gate = null, // held in the listener's handler before a cancel
+    peers: u64 = 0,
+    served: u64 = 0, // messages that reached a peer's handler
+    end: ?*End = null, // the last accepted peer's
+    accepted: [2]O = .{ null, null },
+    kept: O = null,
+    got: c.sem_t = undefined,
+};
+var turn: Turn = .{};
+const KEEP = 5;
+fn turnPeer(ctx: ?*anyopaque, peer: O, o: O) callconv(.c) void {
+    const s: *Turn = @ptrCast(@alignCast(ctx.?));
+    const code = eventCode(o);
+    if (code >= INVALID) return;
+    bump(&s.served);
+    if (s.cancel_at_keep and code == KEEP) {
+        s.kept = xpc_retain(o);
+        xpc_connection_cancel(peer);
+    } else if (s.keep) {
+        if (s.kept == null) s.kept = xpc_retain(o);
+        _ = c.sem_post(&s.got);
+    } else if (code % 2 == 0) {
+        const r = xpc_dictionary_create_reply(o) orelse return;
+        xpc_dictionary_set_uint64(r, "value", code + 1);
+        xpc_connection_send_message(peer, r);
+        xpc_release(r);
+    }
+}
+fn turnListener(ctx: ?*anyopaque, _: O, o: O) callconv(.c) void {
+    const s: *Turn = @ptrCast(@alignCast(ctx.?));
+    if (eventCode(o) != PEER) return;
+    const n = @atomicRmw(u64, &s.peers, .Add, 1, .seq_cst);
+    if (n < s.away) {
+        if (s.hold) |g| blockQueue(g);
+        xpc_connection_cancel(o);
+        return;
+    }
+    const i: usize = @intCast(n - s.away);
+    if (i < s.accepted.len) s.accepted[i] = xpc_retain(o);
+    s.end = newEnd("peer");
+    setHandler(o, &turnPeer, s, s.end);
+    xpc_connection_resume(o);
+}
+fn turningServer(name: [*:0]const u8, how: Turn) noreturn {
+    turn = how;
+    const l = xpc_connection_create_mach_service(name, dispatch_queue_create("op144.turning", null), LISTENER) orelse c._exit(92);
+    setHandler(l, &turnListener, &turn, null);
+    xpc_connection_resume(l);
+    while (true) _ = c.pause();
+}
+var turned_target: O = null; // the anonymous client's target queue
+var turned_listener_queue: O = null;
+const Turned = struct { listener: O, client: O, port: u32 = 0 };
+var turned_events: [2]Events = undefined;
+var turned_replies: [2]Events = undefined;
+fn turnedAnonymous(case: [*:0]const u8, away: u64, keep: bool) Turned {
+    turn = .{ .away = away, .keep = keep };
+    need(c.sem_init(&turn.got, 0, 0) == 0, "message semaphore");
+    turned_listener_queue = dispatch_queue_create("op144.listener", null);
+    const l = xpc_connection_create(null, turned_listener_queue);
+    need(l != null, "listener");
+    setHandler(l, &turnListener, &turn, newEnd("listener"));
+    const e = xpc_endpoint_create(l);
+    need(e != null, "listener's endpoint");
+    names(&capture_before);
+    const conn = xpc_connection_create_from_endpoint(e);
+    names(&capture_after);
+    need(conn != null, "client from the endpoint");
+    // Only when nothing else came or went meanwhile; else 0.
+    const port = onlyNew(&capture_before, &capture_after) orelse 0;
+    _ = c.printf("xpc_b0 case=%s client_port=%u\n", case, port);
+    xpc_release(e);
+    turned_events[0].init();
+    turned_replies[0].init();
+    setHandler(conn, &recordInto, &turned_events[0], newEnd("anonymous_client"));
+    if (turned_target != null) xpc_connection_set_target_queue(conn, turned_target);
+    xpc_connection_resume(l);
+    xpc_connection_resume(conn);
+    return .{ .listener = l, .client = conn, .port = port };
+}
+var turned_name: [96:0]u8 = undefined;
+fn turnedNamed() Turned {
+    return turnedNamedAs("--turning-server");
+}
+fn turnedNamedAs(role: []const u8) Turned {
+    _ = c.snprintf(&turned_name, turned_name.len, "org.rmxos.op144.turning.%d", c.getpid());
+    const name = std.mem.sliceTo(&turned_name, 0);
+    job.start(.{ .label = name, .services = &.{name}, .args = &.{ role, name } });
+    turned_events[1].init();
+    turned_replies[1].init();
+    const conn = xpc_connection_create_mach_service(&turned_name, dispatch_queue_create("op144.named", null), 0);
+    need(conn != null, "client of the service");
+    setHandler(conn, &recordInto, &turned_events[1], newEnd("named_client"));
+    xpc_connection_resume(conn);
+    return .{ .listener = null, .client = conn };
+}
+fn retireTurned(p: Turned) void {
+    xpc_connection_cancel(p.client);
+    xpc_release(p.client);
+    if (p.listener == null) return;
+    for (&turn.accepted) |*x| if (x.* != null) {
+        xpc_connection_cancel(x.*);
+        xpc_release(x.*);
+        x.* = null;
+    };
+    xpc_connection_cancel(p.listener);
+    xpc_release(p.listener);
+}
+const QUIET_AFTER = 300;
+// The client's one event, and nothing after it for a while.
+fn oneInterruption(case: [*:0]const u8, comptime kind: []const u8, e: *Events, told: bool) void {
+    _ = c.usleep(QUIET_AFTER * 1000);
+    fact(case, kind ++ "_event", INTERRUPTED, if (told) e.first() else NONE);
+    fact(case, kind ++ "_events", 1, e.count());
+}
+fn turnedPlain(case: [*:0]const u8, comptime kind: []const u8, i: usize, conn: O) void {
+    sendValue(conn, 1);
+    oneInterruption(case, kind, &turned_events[i], turned_events[i].waitFor(1, 2 * LIMIT_MS));
+}
+fn peerTurnedAway(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    const case = "peerTurnedAway";
+    library(case);
+    const a = turnedAnonymous(case, 1, false);
+    turnedPlain(case, "anonymous", 0, a.client);
+    retireTurned(a);
+    const n = turnedNamed();
+    turnedPlain(case, "named", 1, n.client);
+    retireTurned(n);
+    finalEvents(case);
+    conclude(case);
+}
+fn turnedRequest(case: [*:0]const u8, comptime kind: []const u8, i: usize, conn: O) void {
+    const replies = &turned_replies[i];
+    sendWithReply(conn, 2, replies);
+    const done = replies.waitFor(1, 2 * LIMIT_MS);
+    const told = turned_events[i].waitFor(1, LIMIT_MS);
+    oneInterruption(case, kind, &turned_events[i], told);
+    fact(case, kind ++ "_reply", INTERRUPTED, if (done) replies.first() else NONE);
+    fact(case, kind ++ "_replies", 1, replies.count());
+}
+fn peerTurnedAwayRequest(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    const case = "peerTurnedAwayRequest";
+    library(case);
+    const a = turnedAnonymous(case, 1, false);
+    turnedRequest(case, "anonymous", 0, a.client);
+    retireTurned(a);
+    const n = turnedNamed();
+    turnedRequest(case, "named", 1, n.client);
+    retireTurned(n);
+    finalEvents(case);
+    conclude(case);
+}
+// After the INTERRUPTED, the next message on the same connection reaches the
+// listener as a new peer, which answers it.
+fn turnedAgain(case: [*:0]const u8, comptime kind: []const u8, i: usize, conn: O) void {
+    const replies = &turned_replies[i];
+    sendValue(conn, 1);
+    const told = turned_events[i].waitFor(1, 2 * LIMIT_MS);
+    sendWithReply(conn, 4, replies);
+    const done = replies.waitFor(1, LIMIT_MS);
+    oneInterruption(case, kind, &turned_events[i], told);
+    fact(case, kind ++ "_next_reply", 5, if (done) replies.first() else NONE);
+    fact(case, kind ++ "_next_replies", 1, replies.count());
+}
+fn sendAfterInterrupted(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    const case = "sendAfterInterrupted";
+    library(case);
+    const a = turnedAnonymous(case, 1, false);
+    turnedAgain(case, "anonymous", 0, a.client);
+    fact(case, "anonymous_peers", 2, load(&turn.peers));
+    retireTurned(a);
+    const n = turnedNamed();
+    turnedAgain(case, "named", 1, n.client);
+    retireTurned(n);
+    finalEvents(case);
+    conclude(case);
+}
+// Anyone with a right to the client's port can send it the notification's ID.
+// Only the kernel's counts: this one, from the case, says nothing.
+fn forgeNotice(port: u32) c_int {
+    var n = std.mem.zeroes(c.mach_no_senders_notification_t);
+    n.not_header.msgh_bits = c.MACH_MSGH_BITS(c.MACH_MSG_TYPE_MAKE_SEND, 0);
+    n.not_header.msgh_size = @offsetOf(c.mach_no_senders_notification_t, "trailer");
+    n.not_header.msgh_remote_port = port;
+    n.not_header.msgh_id = c.MACH_NOTIFY_NO_SENDERS;
+    n.not_count = 1000;
+    return c.mach_msg(&n.not_header, c.MACH_SEND_MSG | c.MACH_SEND_TIMEOUT, n.not_header.msgh_size, 0, 0, 1000, 0);
+}
+fn peerCancelledAfterAnswer(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    const case = "peerCancelledAfterAnswer";
+    library(case);
+    const a = turnedAnonymous(case, 0, false);
+    const e = &turned_events[0];
+    const replies = &turned_replies[0];
+    sendWithReply(a.client, 2, replies);
+    fact(case, "answer", 3, if (replies.waitFor(1, LIMIT_MS)) replies.first() else NONE);
+    need(a.port != 0, "the client's port");
+    fact(case, "forged_notice_sent", 0, @bitCast(@as(i64, forgeNotice(a.port))));
+    _ = c.usleep(QUIET_AFTER * 1000);
+    fact(case, "events_before_cancel", 0, e.count());
+    need(turn.accepted[0] != null, "the server's peer");
+    xpc_connection_cancel(turn.accepted[0]);
+    oneInterruption(case, "anonymous", e, e.waitFor(1, LIMIT_MS));
+    sendWithReply(a.client, 4, replies);
+    const again = replies.waitFor(1, LIMIT_MS);
+    fact(case, "next_answer", 5, if (again) replies.log[1] else NONE);
+    _ = c.usleep(QUIET_AFTER * 1000);
+    fact(case, "answers", 2, replies.count());
+    fact(case, "events_at_end", 1, e.count());
+    fact(case, "peers", 2, load(&turn.peers));
+    retireTurned(a);
+    finalEvents(case);
+    conclude(case);
+}
+// The server still holds the request when it cancels the peer.
+fn peerCancelledMessageKept(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    const case = "peerCancelledMessageKept";
+    library(case);
+    const a = turnedAnonymous(case, 0, true);
+    const e = &turned_events[0];
+    const replies = &turned_replies[0];
+    sendWithReply(a.client, 2, replies);
+    need(waitMs(&turn.got, LIMIT_MS), "the server has the request");
+    _ = c.usleep(QUIET_AFTER * 1000);
+    fact(case, "events_before_cancel", 0, e.count() + replies.count());
+    xpc_connection_cancel(turn.accepted[0]);
+    const told = e.waitFor(1, LIMIT_MS);
+    const done = replies.waitFor(1, LIMIT_MS);
+    oneInterruption(case, "anonymous", e, told);
+    fact(case, "reply", INTERRUPTED, if (done) replies.first() else NONE);
+    fact(case, "replies", 1, replies.count());
+    fact(case, "message_kept", 2, xpc_dictionary_get_uint64(turn.kept, "value"));
+    // Its release brings nothing more.
+    xpc_release(turn.kept);
+    _ = c.usleep(QUIET_AFTER * 1000);
+    fact(case, "events_at_end", 2, e.count() + replies.count());
+    retireTurned(a);
+    finalEvents(case);
+    conclude(case);
+}
+
+// ---- What goes with a peer (op-148u, op-154u) ---------------------------------------
+//
+// What the client sent before the cancel is lost with the peer: it makes no
+// second peer and is not delivered. The listener's handler holds its queue
+// until a second message is on its port, and only then cancels the peer.
+extern fn xpc_dictionary_set_value(O, [*:0]const u8, O) void;
+extern fn xpc_dictionary_get_value(O, [*:0]const u8) O;
+const OutBlock = extern struct {
+    isa: *anyopaque,
+    flags: c_int = 0,
+    reserved: c_int = 0,
+    invoke: *const fn (*const OutBlock) callconv(.c) void,
+    descriptor: *const Descriptor,
+    done: *c.sem_t,
+};
+const out_descriptor = Descriptor{ .reserved = 0, .size = @sizeOf(OutBlock) };
+fn outInvoke(b: *const OutBlock) callconv(.c) void {
+    _ = c.sem_post(b.done);
+}
+var out_done: c.sem_t = undefined;
+// Until every message sent so far on conn is with the kernel.
+fn awaitOut(conn: O) void {
+    need(c.sem_init(&out_done, 0, 0) == 0, "barrier semaphore");
+    const b = OutBlock{ .isa = @ptrCast(&_NSConcreteStackBlock), .invoke = &outInvoke, .descriptor = &out_descriptor, .done = &out_done };
+    xpc_connection_send_barrier(conn, @ptrCast(&b));
+    need(waitMs(&out_done, LIMIT_MS), "the messages went out");
+}
+fn initGate(g: *Gate) void {
+    g.* = .{};
+    need(c.sem_init(&g.entered, 0, 0) == 0 and c.sem_init(&g.release, 0, 0) == 0, "gate");
+}
+var behind_gate: Gate = .{};
+var behind_next: [2]Events = undefined;
+fn behindCancelled(case: [*:0]const u8, comptime kind: []const u8, comptime requests: bool) void {
+    const a = turnedAnonymous(case, 1, false);
+    const next = &behind_next[@intFromBool(requests)];
+    next.init();
+    turned_replies[1].init();
+    initGate(&behind_gate);
+    turn.hold = &behind_gate;
+    if (requests) sendWithReply(a.client, 2, &turned_replies[0]) else sendValue(a.client, 2);
+    need(waitMs(&behind_gate.entered, LIMIT_MS), "the listener has the first message");
+    if (requests) sendWithReply(a.client, 4, &turned_replies[1]) else sendValue(a.client, 4);
+    awaitOut(a.client);
+    _ = c.sem_post(&behind_gate.release);
+    const e = &turned_events[0];
+    oneInterruption(case, kind, e, e.waitFor(1, LIMIT_MS));
+    fact(case, kind ++ "_peers", 1, load(&turn.peers));
+    fact(case, kind ++ "_delivered", 0, load(&turn.served));
+    if (requests) for (&turned_replies) |*r| {
+        fact(case, kind ++ "_reply", INTERRUPTED, r.first());
+        fact(case, kind ++ "_replies", 1, r.count());
+    };
+    // The connection goes on with a new peer.
+    sendWithReply(a.client, 6, next);
+    fact(case, kind ++ "_next_reply", 7, if (next.waitFor(1, LIMIT_MS)) next.first() else NONE);
+    fact(case, kind ++ "_peers_after", 2, load(&turn.peers));
+    fact(case, kind ++ "_events_at_end", 1, e.count());
+    retireTurned(a);
+    _ = awaitEnds(LIMIT_MS);
+}
+fn messagesBehindCancelledPeer(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    const case = "messagesBehindCancelledPeer";
+    library(case);
+    behindCancelled(case, "messages", false);
+    behindCancelled(case, "requests", true);
+    finalEvents(case);
+    conclude(case);
+}
+
+// A message and a request sent after the cancel, while the client's target
+// queue keeps the news of it waiting. Both are lost with the old peer, as on
+// macOS: the client gets one INTERRUPTED and so does the request, and neither
+// makes a new peer. Which of the two comes first is not checked.
+var late_gate: Gate = .{};
+var late_reply: Events = undefined;
+var late_next: Events = undefined;
+fn sendAfterPeerCancelled(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    const case = "sendAfterPeerCancelled";
+    library(case);
+    late_reply.init();
+    late_next.init();
+    turned_target = dispatch_queue_create("op144.late", null);
+    const a = turnedAnonymous(case, 0, false);
+    const e = &turned_events[0];
+    sendWithReply(a.client, 2, &turned_replies[0]);
+    fact(case, "answer", 3, if (turned_replies[0].waitFor(1, LIMIT_MS)) turned_replies[0].first() else NONE);
+    initGate(&late_gate);
+    dispatch_async_f(turned_target, &late_gate, &blockQueue);
+    need(waitMs(&late_gate.entered, LIMIT_MS), "the target queue is held");
+    xpc_connection_cancel(turn.accepted[0]);
+    // The peer's rights go on a queue of its own.
+    _ = c.usleep(100_000);
+    sendValue(a.client, 1);
+    sendWithReply(a.client, 4, &late_reply);
+    _ = c.usleep(200_000);
+    fact(case, "events_while_held", 0, e.count() + late_reply.count());
+    _ = c.sem_post(&late_gate.release);
+    oneInterruption(case, "client", e, e.waitFor(1, LIMIT_MS));
+
+    const code = late_reply.first();
+    _ = c.printf("xpc_b0 case=%s request_outcome=%llu peers=%llu delivered=%llu\n", case, code, load(&turn.peers), load(&turn.served));
+    fact(case, "request_outcomes", 1, late_reply.count());
+    fact(case, "request_error", INTERRUPTED, code);
+    fact(case, "peers_then", 1, load(&turn.peers));
+    fact(case, "delivered_then", 1, load(&turn.served));
+    sendWithReply(a.client, 6, &late_next);
+    fact(case, "next_reply", 7, if (late_next.waitFor(1, LIMIT_MS)) late_next.first() else NONE);
+    _ = c.usleep(QUIET_AFTER * 1000);
+    fact(case, "events_at_end", 1, e.count());
+    fact(case, "request_outcomes_at_end", 1, late_reply.count());
+    retireTurned(a);
+    finalEvents(case);
+    conclude(case);
+}
+
+// A thread of the client sends without a pause, so a right to the client's
+// port is always on its way and the kernel never reports the cancel. The
+// server answers one request, keeps a second one and cancels the peer.
+const Sender = struct {
+    conn: O,
+    stop: u64 = 0,
+    sent: u64 = 0,
+    thread: c.pthread_t = undefined,
+};
+const DEEP = 512;
+// Each message that waits on the send queue holds a reference on its object
+// (struct xpc_object's xo_refcnt), so the thread can keep some there without a
+// barrier, which would pause the sending.
+fn unsent(m: O) u32 {
+    const words: [*]const u32 = @ptrCast(@alignCast(m.?));
+    return @atomicLoad(u32, &words[1], .seq_cst) - 1;
+}
+fn sendWithoutPause(ctx: ?*anyopaque) callconv(.c) ?*anyopaque {
+    const s: *Sender = @ptrCast(@alignCast(ctx.?));
+    const m = message(1);
+    while (load(&s.stop) == 0) {
+        if (unsent(m) >= DEEP) {
+            _ = c.usleep(100);
+            continue;
+        }
+        xpc_connection_send_message(s.conn, m);
+        bump(&s.sent);
+    }
+    xpc_release(m);
+    return null;
+}
+const Busy = struct { answer: Events = undefined, kept: Events = undefined, next: Events = undefined, sender: Sender = undefined };
+var busy: [2]Busy = undefined;
+fn cancelBusy(case: [*:0]const u8, comptime kind: []const u8, x: *Busy, p: Turned, e: *Events) void {
+    x.answer.init();
+    x.kept.init();
+    x.next.init();
+    x.sender = .{ .conn = p.client };
+    const s = &x.sender;
+    sendWithReply(p.client, 2, &x.answer);
+    fact(case, kind ++ "_answer", 3, if (x.answer.waitFor(1, 2 * LIMIT_MS)) x.answer.first() else NONE);
+    need(c.pthread_create(&s.thread, null, &sendWithoutPause, s) == 0, "sending thread");
+    while (load(&s.sent) < 2 * DEEP) _ = c.usleep(1_000);
+    fact(case, kind ++ "_events_before", 0, e.count());
+    sendWithReply(p.client, KEEP, &x.kept);
+    const start = nowMs();
+    const told = e.waitFor(1, 2000);
+    const took = nowMs() - start;
+    const sent_then = load(&s.sent);
+    fact(case, kind ++ "_event_within_2s", 1, @intFromBool(told));
+    fact(case, kind ++ "_kept_error", INTERRUPTED, if (x.kept.waitFor(1, LIMIT_MS)) x.kept.first() else NONE);
+    sendWithReply(p.client, 6, &x.next);
+    fact(case, kind ++ "_next_reply", 7, if (x.next.waitFor(1, LIMIT_MS)) x.next.first() else NONE);
+    oneInterruption(case, kind, e, told);
+    fact(case, kind ++ "_still_sending", 1, @intFromBool(load(&s.sent) > sent_then));
+    @atomicStore(u64, &s.stop, 1, .seq_cst);
+    need(c.pthread_join(s.thread, null) == 0, "sending thread's end");
+    _ = c.usleep(QUIET_AFTER * 1000);
+    fact(case, kind ++ "_events_at_end", 1, e.count());
+    fact(case, kind ++ "_kept_outcomes", 1, x.kept.count());
+    fact(case, kind ++ "_next_outcomes", 1, x.next.count());
+    _ = c.printf("xpc_b0 case=%s %s sent=%llu event_after_ms=%llu\n", case, @as([*:0]const u8, kind ++ ""), load(&s.sent), took);
+}
+fn cancelWhileClientSends(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    const case = "cancelWhileClientSends";
+    library(case);
+    const a = turnedAnonymous(case, 0, false);
+    turn.cancel_at_keep = true;
+    cancelBusy(case, "anonymous", &busy[0], a, &turned_events[0]);
+    fact(case, "anonymous_peers", 2, load(&turn.peers));
+    xpc_release(turn.kept);
+    retireTurned(a);
+    const n = turnedNamedAs("--keeping-server");
+    cancelBusy(case, "named", &busy[1], n, &turned_events[1]);
+    retireTurned(n);
+    finalEvents(case);
+    conclude(case);
+}
+
+// The server's process: answers an even value, keeps an odd one, hands out
+// its anonymous listener's endpoint for ENDPOINT, and exits on EXIT.
+const ENDPOINT = 8;
+const EXIT = 100;
+var exiting_anonymous: O = null;
+fn exitingPeer(_: ?*anyopaque, peer: O, o: O) callconv(.c) void {
+    const code = eventCode(o);
+    if (code >= INVALID) return;
+    if (code == EXIT) c._exit(0);
+    if (code % 2 != 0) {
+        _ = xpc_retain(o);
+        return;
+    }
+    const r = xpc_dictionary_create_reply(o) orelse return;
+    xpc_dictionary_set_uint64(r, "value", code + 1);
+    if (code == ENDPOINT) {
+        const e = xpc_endpoint_create(exiting_anonymous);
+        xpc_dictionary_set_value(r, "ep", e);
+        xpc_release(e);
+    }
+    xpc_connection_send_message(peer, r);
+    xpc_release(r);
+}
+fn exitingListener(_: ?*anyopaque, _: O, o: O) callconv(.c) void {
+    if (eventCode(o) != PEER) return;
+    setHandler(o, &exitingPeer, null, null);
+    xpc_connection_resume(o);
+}
+fn exitingServer(name: [*:0]const u8) noreturn {
+    _ = c.alarm(20);
+    exiting_anonymous = xpc_connection_create(null, null) orelse c._exit(91);
+    setHandler(exiting_anonymous, &exitingListener, null, null);
+    xpc_connection_resume(exiting_anonymous);
+    const l = xpc_connection_create_mach_service(name, null, LISTENER) orelse c._exit(92);
+    setHandler(l, &exitingListener, null, null);
+    xpc_connection_resume(l);
+    while (true) _ = c.pause();
+}
+const Exiting = struct { events: Events = undefined, warm: Events = undefined, reply: Events = undefined };
+var exiting: [4]Exiting = undefined;
+var exiting_names: [2][96:0]u8 = undefined;
+fn exitingClient(i: usize) O {
+    const name = std.fmt.bufPrintZ(&exiting_names[i], "org.rmxos.op144.exiting.{d}.{d}", .{ i, c.getpid() }) catch unreachable;
+    job.start(.{ .label = name, .services = &.{name}, .args = &.{ "--exiting-server", name } });
+    const conn = xpc_connection_create_mach_service(name.ptr, null, 0);
+    need(conn != null, "client of the service");
+    return conn;
+}
+fn startExiting(x: *Exiting, conn: O, label: [*:0]const u8) void {
+    x.events.init();
+    x.warm.init();
+    x.reply.init();
+    setHandler(conn, &recordInto, &x.events, newEnd(label));
+    xpc_connection_resume(conn);
+}
+// One answer, a request that waits or none, and the server's end.
+fn endServer(case: [*:0]const u8, comptime kind: []const u8, x: *Exiting, conn: O, waiting: bool) void {
+    sendWithReply(conn, 2, &x.warm);
+    fact(case, kind ++ "_answer", 3, if (x.warm.waitFor(1, 2 * LIMIT_MS)) x.warm.first() else NONE);
+    if (waiting) sendWithReply(conn, 3, &x.reply);
+    sendValue(conn, EXIT);
+}
+fn serverExits(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    const case = "serverExits";
+    library(case);
+    inline for (.{ "idle", "waiting" }, 0..) |kind, i| {
+        const x = &exiting[i];
+        const conn = exitingClient(i);
+        startExiting(x, conn, "named_client");
+        endServer(case, kind, x, conn, i == 1);
+        const told = x.events.waitFor(1, 2 * LIMIT_MS);
+        if (i == 1) _ = x.reply.waitFor(1, LIMIT_MS);
+        oneInterruption(case, kind, &x.events, told);
+        fact(case, kind ++ "_errors", i, x.reply.count());
+        if (i == 1) fact(case, kind ++ "_error", INTERRUPTED, x.reply.first());
+        xpc_connection_cancel(conn);
+        xpc_release(conn);
+    }
+    finalEvents(case);
+    conclude(case);
+}
+// INVALID comes without a send and is the last event. One INTERRUPTED may
+// come before it; the request that waits gets one error, either of the two.
+fn lastInvalid(case: [*:0]const u8, comptime kind: []const u8, e: *Events, reply: ?*Events) void {
+    const start = nowMs();
+    while (nowMs() - start < 2 * LIMIT_MS) {
+        const n: usize = @intCast(e.count());
+        if (n > 0 and n <= e.log.len and e.log[n - 1] == INVALID) break;
+        _ = c.usleep(5_000);
+    }
+    if (reply) |r| _ = r.waitFor(1, LIMIT_MS);
+    _ = c.usleep(QUIET_AFTER * 1000);
+    const n: usize = @intCast(@min(e.count(), e.log.len));
+    fact(case, kind ++ "_last_event", INVALID, if (n > 0) e.log[n - 1] else NONE);
+    fact(case, kind ++ "_one_before_it_at_most", 1, @intFromBool(n == 1 or (n == 2 and e.log[0] == INTERRUPTED)));
+    _ = c.printf("xpc_b0 case=%s %s events=%llu\n", case, @as([*:0]const u8, kind ++ ""), @as(u64, n));
+    const r = reply orelse return;
+    fact(case, kind ++ "_errors", 1, r.count());
+    fact(case, kind ++ "_error_is_one_of_two", 1, @intFromBool(r.first() == INVALID or r.first() == INTERRUPTED));
+}
+const EndpointReply = struct { done: c.sem_t = undefined, conn: O = null };
+fn takeEndpoint(ctx: ?*anyopaque, _: O, o: O) callconv(.c) void {
+    const r: *EndpointReply = @ptrCast(@alignCast(ctx.?));
+    if (eventCode(o) == ENDPOINT + 1) r.conn = xpc_connection_create_from_endpoint(xpc_dictionary_get_value(o, "ep"));
+    _ = c.sem_post(&r.done);
+}
+var endpoint_replies: [2]EndpointReply = undefined;
+fn anonymousServerExits(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    const case = "anonymousServerExits";
+    library(case);
+    inline for (.{ "idle", "waiting" }, 0..) |kind, i| {
+        const named = exitingClient(i);
+        startExiting(&exiting[2 + i], named, "named_client");
+        const r = &endpoint_replies[i];
+        r.* = .{};
+        need(c.sem_init(&r.done, 0, 0) == 0, "endpoint semaphore");
+        const m = message(ENDPOINT);
+        const b = block(&takeEndpoint, r, null, null);
+        xpc_connection_send_message_with_reply(named, m, null, b);
+        _Block_release(b);
+        xpc_release(m);
+        need(waitMs(&r.done, 2 * LIMIT_MS) and r.conn != null, "the other process's endpoint");
+        const x = &exiting[i];
+        startExiting(x, r.conn, "endpoint_client");
+        endServer(case, kind, x, r.conn, i == 1);
+        lastInvalid(case, kind, &x.events, if (i == 1) &x.reply else null);
+        for ([_]O{ named, r.conn }) |conn| {
+            xpc_connection_cancel(conn);
+            xpc_release(conn);
+        }
+    }
+    // The same when the listener is cancelled while its peer lives; the peer
+    // ends too.
+    inline for (.{ "listener_cancelled_idle", "listener_cancelled_waiting" }, 0..) |kind, i| {
+        const a = turnedAnonymous(case, 0, i == 1);
+        const replies = &turned_replies[0];
+        sendWithReply(a.client, 2, replies);
+        if (i == 1) {
+            need(waitMs(&turn.got, LIMIT_MS), "the server has the request");
+        } else fact(case, kind ++ "_answer", 3, if (replies.waitFor(1, LIMIT_MS)) replies.first() else NONE);
+        xpc_connection_cancel(a.listener);
+        lastInvalid(case, kind, &turned_events[0], if (i == 1) replies else null);
+        fact(case, kind ++ "_peer_ended", 1, @intFromBool(awaitEnd(turn.end.?, LIMIT_MS)));
+        if (i == 1) xpc_release(turn.kept);
+        retireTurned(a);
+        _ = awaitEnds(LIMIT_MS);
+    }
     finalEvents(case);
     conclude(case);
 }
@@ -1381,6 +2017,693 @@ fn defaultReplyDoesNotHoldTheConnection(_: [*c]const c.atf_tc_t) callconv(.c) vo
 }
 
 extern fn atf_tp_main(c_int, [*c][*c]u8, *const fn ([*c]c.atf_tp_t) callconv(.c) c.atf_error_t) c_int;
+// ---- Conversations (op-171) ------------------------------------------------------
+//
+// A client numbers its conversations; each message carries the number that was
+// current when the program sent it. README.md has the rule and what each of
+// these cases proves of it. macOS's part was measured in op-131 to op-166.
+extern fn xpc_dictionary_set_data(O, [*:0]const u8, *const anyopaque, usize) void;
+extern fn xpc_dictionary_set_int64(O, [*:0]const u8, i64) void;
+extern fn xpc_dictionary_get_int64(O, [*:0]const u8) i64;
+const OVER_CAP = 1 << 20; // XPC_MAX_MESSAGE, without the header
+fn overCap() O {
+    const m = message(1);
+    const bytes = c.calloc(1, OVER_CAP) orelse c.atf_tc_fail("setup: a large buffer");
+    xpc_dictionary_set_data(m, "large", bytes, OVER_CAP);
+    c.free(bytes);
+    return m;
+}
+
+// ---- with a listener in this process --------------------------------------------
+
+var backlog_gate: Gate = .{};
+var backlog_replies: [3]Events = undefined;
+var backlog_next: Events = undefined;
+fn backlogLostWithPeer(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    const case = "backlogLostWithPeer";
+    library(case);
+    const a = turnedAnonymous(case, 1, false);
+    const e = &turned_events[0];
+    initGate(&backlog_gate);
+    turn.hold = &backlog_gate;
+    for (0..20) |i| sendValue(a.client, 200 + i);
+    for (&backlog_replies, 0..) |*r, i| {
+        r.init();
+        sendWithReply(a.client, 300 + 2 * i, r);
+    }
+    need(waitMs(&backlog_gate.entered, LIMIT_MS), "the listener has the first message");
+    // The listener's port is full by now, and the rest waits at the client.
+    _ = c.usleep(100_000);
+    _ = c.sem_post(&backlog_gate.release);
+    oneInterruption(case, "client", e, e.waitFor(1, LIMIT_MS));
+    for (&backlog_replies) |*r| {
+        fact(case, "request_outcomes", 1, r.count());
+        fact(case, "request_error", INTERRUPTED, r.first());
+    }
+    fact(case, "peers", 1, load(&turn.peers));
+    fact(case, "delivered", 0, load(&turn.served));
+    backlog_next.init();
+    sendWithReply(a.client, 6, &backlog_next);
+    fact(case, "next_reply", 7, if (backlog_next.waitFor(1, LIMIT_MS)) backlog_next.first() else NONE);
+    fact(case, "peers_after", 2, load(&turn.peers));
+    fact(case, "delivered_after", 1, load(&turn.served));
+    fact(case, "events_at_end", 1, e.count());
+    retireTurned(a);
+    finalEvents(case);
+    conclude(case);
+}
+
+// A message over the cap goes nowhere, and the peer lives. The client is told,
+// and its next message ends that peer and makes a new one.
+fn refusedSendNewPeer(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    const case = "refusedSendNewPeer";
+    library(case);
+    const a = turnedAnonymous(case, 0, false);
+    const e = &turned_events[0];
+    const replies = &turned_replies[0];
+    sendWithReply(a.client, 2, replies);
+    fact(case, "answer", 3, if (replies.waitFor(1, LIMIT_MS)) replies.first() else NONE);
+    const old = turn.end.?;
+    const big = overCap();
+    xpc_connection_send_message(a.client, big);
+    xpc_release(big);
+    const told = e.waitFor(1, 2 * LIMIT_MS);
+    fact(case, "old_peer_lives", 0, load(&old.invalid));
+    sendWithReply(a.client, 4, replies);
+    fact(case, "next_answer", 5, if (replies.waitFor(1, LIMIT_MS)) replies.log[1] else NONE);
+    oneInterruption(case, "client", e, told);
+    fact(case, "peers", 2, load(&turn.peers));
+    fact(case, "old_peer_invalid", 1, @intFromBool(awaitEnd(old, LIMIT_MS)));
+    retireTurned(a);
+    finalEvents(case);
+    conclude(case);
+}
+
+// The cancel comes from another thread while the listener takes nothing.
+var held_gate: Gate = .{};
+// The client's port has no room when its peer is cancelled.
+var full_gate: Gate = .{};
+// Word about a conversation that is over says nothing about the next one. The
+// case sends it by hand; for the current one the same message counts.
+const PEER_GONE_ID = 0x58504302; // XPC_PIPE_PEER_GONE_ID
+const NUMBERED: u64 = 1 << 63; // XPC_ID_NUMBERED
+fn sayGone(port: u32, number: u64) u64 {
+    const Note = extern struct { header: c.mach_msg_header_t, number: u64 };
+    var n = std.mem.zeroes(Note);
+    n.header.msgh_bits = c.MACH_MSGH_BITS(c.MACH_MSG_TYPE_MAKE_SEND, 0);
+    n.header.msgh_size = @sizeOf(Note);
+    n.header.msgh_remote_port = port;
+    n.header.msgh_id = PEER_GONE_ID;
+    n.number = NUMBERED | number;
+    return @bitCast(@as(i64, c.mach_msg(&n.header, c.MACH_SEND_MSG | c.MACH_SEND_TIMEOUT, n.header.msgh_size, 0, 0, 1000, 0)));
+}
+fn lateGone(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    const case = "lateGone";
+    library(case);
+    const a = turnedAnonymous(case, 0, false);
+    const e = &turned_events[0];
+    const replies = &turned_replies[0];
+    need(a.port != 0, "the client's port");
+    sendWithReply(a.client, 2, replies);
+    fact(case, "answer", 3, if (replies.waitFor(1, LIMIT_MS)) replies.first() else NONE);
+    xpc_connection_cancel(turn.accepted[0]);
+    oneInterruption(case, "client", e, e.waitFor(1, LIMIT_MS));
+    sendWithReply(a.client, 4, replies);
+    fact(case, "next_answer", 5, if (replies.waitFor(1, LIMIT_MS)) replies.log[1] else NONE);
+    fact(case, "late_sent", 0, sayGone(a.port, 1));
+    _ = c.usleep(QUIET_AFTER * 1000);
+    fact(case, "events_after_the_late_one", 1, e.count());
+    fact(case, "current_sent", 0, sayGone(a.port, 2));
+    fact(case, "current_one_counts", 1, @intFromBool(e.waitFor(1, LIMIT_MS)));
+    retireTurned(a);
+    finalEvents(case);
+    conclude(case);
+}
+
+// One thread sends on the peer while another cancels it.
+const Heard = struct { messages: u64 = 0, interrupted: u64 = 0, invalid: u64 = 0, after: u64 = 0 };
+var heard: Heard = .{};
+fn hear(_: ?*anyopaque, _: O, o: O) callconv(.c) void {
+    switch (eventCode(o)) {
+        INTERRUPTED => bump(&heard.interrupted),
+        INVALID => bump(&heard.invalid),
+        else => {
+            bump(&heard.messages);
+            if (load(&heard.interrupted) != 0) bump(&heard.after);
+        },
+    }
+}
+var peer_sender: Sender = undefined;
+// What a server sent before it cancelled the peer arrives, all of it: ten
+// messages and the reply, and then the cancel, in one handler.
+var farewell: O = null;
+fn farewellPeer(_: ?*anyopaque, peer: O, o: O) callconv(.c) void {
+    if (eventCode(o) != 2) return;
+    for (0..10) |i| sendValue(peer, 200 + i);
+    const r = xpc_dictionary_create_reply(o);
+    xpc_dictionary_set_uint64(r, "value", 3);
+    xpc_connection_send_message(peer, r);
+    xpc_release(r);
+    xpc_connection_cancel(peer);
+}
+fn farewellListener(_: ?*anyopaque, _: O, o: O) callconv(.c) void {
+    if (eventCode(o) != PEER) return;
+    setHandler(o, &farewellPeer, null, newEnd("farewell_peer"));
+    xpc_connection_resume(o);
+}
+// A thread sends 1, 2, 3 and on for half a second; its first peer is cancelled
+// after a fifth of that. One gap, cut where the client's event handler starts.
+const Burst = struct {
+    conn: O = null,
+    next: u64 = 1, // the number that is sent next
+    noted: u64 = 0,
+    interrupted: u64 = 0,
+    peers: u64 = 0,
+    first: [2]u64 = .{ 0, 0 },
+    last: [2]u64 = .{ 0, 0 },
+    gaps: u64 = 0,
+    peer: [2]O = .{ null, null },
+};
+var across: Burst = .{};
+fn acrossClient(_: ?*anyopaque, _: O, o: O) callconv(.c) void {
+    if (eventCode(o) != INTERRUPTED) return;
+    if (load(&across.interrupted) == 0) @atomicStore(u64, &across.noted, load(&across.next), .seq_cst);
+    bump(&across.interrupted);
+}
+fn acrossPeer(ctx: ?*anyopaque, _: O, o: O) callconv(.c) void {
+    const n = eventCode(o);
+    if (n >= INVALID) return;
+    const i = @intFromPtr(ctx) - 1;
+    if (across.first[i] == 0) across.first[i] = n else if (n != load(&across.last[i]) + 1) bump(&across.gaps);
+    @atomicStore(u64, &across.last[i], n, .seq_cst);
+}
+fn acrossListener(_: ?*anyopaque, _: O, o: O) callconv(.c) void {
+    if (eventCode(o) != PEER) return;
+    const n: usize = @intCast(@atomicRmw(u64, &across.peers, .Add, 1, .seq_cst));
+    if (n > 1) return xpc_connection_cancel(o);
+    across.peer[n] = xpc_retain(o);
+    setHandler(o, &acrossPeer, @ptrFromInt(n + 1), newEnd("peer"));
+    xpc_connection_resume(o);
+}
+fn burstAcrossCancel(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    const case = "burstAcrossCancel";
+    library(case);
+    across = .{};
+    const l = xpc_connection_create(null, dispatch_queue_create("op171.across", null));
+    setHandler(l, &acrossListener, null, newEnd("listener"));
+    xpc_connection_resume(l);
+    const ep = xpc_endpoint_create(l);
+    across.conn = xpc_connection_create_from_endpoint(ep);
+    xpc_release(ep);
+    setHandler(across.conn, &acrossClient, null, newEnd("client"));
+    xpc_connection_resume(across.conn);
+    // The last DEEP messages: one is reused when it has gone out, so that no
+    // more than those wait at the client.
+    var ring: [DEEP]O = @splat(null);
+    const start = nowMs();
+    var cancelled = false;
+    while (nowMs() - start < 500) {
+        const n = load(&across.next);
+        const slot = &ring[@intCast(n % DEEP)];
+        if (slot.* != null) {
+            while (unsent(slot.*) != 0) _ = c.usleep(50);
+            xpc_release(slot.*);
+        }
+        slot.* = message(n);
+        xpc_connection_send_message(across.conn, slot.*);
+        @atomicStore(u64, &across.next, n + 1, .seq_cst);
+        if (!cancelled and nowMs() - start >= 100 and across.peer[0] != null) {
+            cancelled = true;
+            xpc_connection_cancel(across.peer[0]);
+        }
+    }
+    const last = load(&across.next) - 1;
+    _ = awaitCount(&across.last[1], last, 2 * LIMIT_MS);
+    for (ring) |m| if (m != null) xpc_release(m);
+    _ = c.printf("xpc_b0 case=%s sent=%llu first_peer=%llu..%llu noted=%llu second_peer=%llu..%llu\n", case, last, across.first[0], load(&across.last[0]), across.noted, across.first[1], load(&across.last[1]));
+    fact(case, "events", 1, load(&across.interrupted));
+    fact(case, "peers", 2, load(&across.peers));
+    fact(case, "first_peer_from", 1, across.first[0]);
+    fact(case, "gaps_within_a_peer", 0, load(&across.gaps));
+    fact(case, "second_peer_to", last, load(&across.last[1]));
+    const off = @as(i64, @intCast(across.first[1])) - @as(i64, @intCast(across.noted));
+    fact(case, "cut_within_two_of_the_handler", 1, @intFromBool(off >= -2 and off <= 2));
+    xpc_connection_cancel(across.conn);
+    xpc_release(across.conn);
+    for (across.peer) |p| if (p != null) {
+        xpc_connection_cancel(p);
+        xpc_release(p);
+    };
+    xpc_connection_cancel(l);
+    xpc_release(l);
+    finalEvents(case);
+    conclude(case);
+}
+
+// A server passes on a dictionary it received, as its first message to another
+// listener. The number in it is another connection's.
+var onward_server: Server = undefined;
+var onward_client: Events = undefined;
+fn receivedDictionarySentOn(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    const case = "receivedDictionarySentOn";
+    library(case);
+    // Two conversations end first, so that the message is of the third.
+    const a = turnedAnonymous(case, 2, true);
+    for (0..2) |_| {
+        sendValue(a.client, 1);
+        need(turned_events[0].waitFor(1, LIMIT_MS), "the client was turned away");
+    }
+    // Odd: the other listener's peer answers an even one, with an event here.
+    sendValue(a.client, 11);
+    need(waitMs(&turn.got, LIMIT_MS), "the server has the message");
+    onward_server.init();
+    onward_client.init();
+    const p = pair(&onward_server, &onward_client, "op171.onward");
+    xpc_connection_send_message(p.client, turn.kept);
+    const came = onward_server.peer_events.waitFor(1, LIMIT_MS);
+    fact(case, "delivered", 11, if (came) onward_server.peer_events.first() else NONE);
+    fact(case, "events", 0, onward_client.count());
+    xpc_release(turn.kept);
+    retire(p);
+    retireTurned(a);
+    finalEvents(case);
+    conclude(case);
+}
+
+// ---- with a service in a job ------------------------------------------------------
+//
+// One queue, held or not, is the target of the listener and of every peer. The
+// server answers an even value with value + 1 and what this process has seen,
+// keeps an odd one, and does what these ask for besides.
+const HOLD = 7; // takes nothing more
+const PUSH = 20; // sends PUSHED as well
+const PUSHED = 1000;
+const DROP_PEER = 25; // cancels this peer, holding the request
+const DROP_LISTENER = 26; // cancels the listener after the reply
+const LAST_REPLY = 102; // ends when the reply is out
+var life_queue: O = null;
+var life_listener: O = null;
+var life_fifo: c_int = -1;
+var life_peers: u64 = 0;
+var life_served: u64 = 0;
+var life_first: u64 = 0;
+fn lifeTell() void {
+    const pid = c.getpid();
+    _ = c.write(life_fifo, &pid, @sizeOf(c.pid_t));
+}
+fn lifeSay(comptime format: []const u8, args: anytype) void {
+    var buffer: [128]u8 = undefined;
+    const line = std.fmt.bufPrint(&buffer, format ++ " pid={d}\n", args ++ .{c.getpid()}) catch return;
+    _ = c.write(1, line.ptr, line.len);
+}
+fn lifeEnd(_: *const OutBlock) callconv(.c) void {
+    c._exit(0);
+}
+fn lifePeer(_: ?*anyopaque, peer: O, o: O) callconv(.c) void {
+    const code = eventCode(o);
+    if (code == INVALID) lifeSay("life peer INVALID", .{});
+    if (code >= INVALID) return;
+    lifeSay("life served={d}", .{code});
+    bump(&life_served);
+    if (life_first == 0) life_first = code;
+    if (code % 2 != 0) {
+        _ = xpc_retain(o);
+        if (code == DROP_PEER) return xpc_connection_cancel(peer);
+        lifeTell();
+        if (code == HOLD) while (true) {
+            _ = c.pause();
+        };
+        return;
+    }
+    if (code == PUSH) sendValue(peer, PUSHED);
+    const r = xpc_dictionary_create_reply(o) orelse return;
+    xpc_dictionary_set_uint64(r, "value", code + 1);
+    xpc_dictionary_set_int64(r, "pid", c.getpid());
+    xpc_dictionary_set_uint64(r, "peers", load(&life_peers));
+    xpc_dictionary_set_uint64(r, "served", load(&life_served));
+    xpc_dictionary_set_uint64(r, "first", life_first);
+    xpc_connection_send_message(peer, r);
+    xpc_release(r);
+    if (code == DROP_LISTENER) xpc_connection_cancel(life_listener);
+    if (code == LAST_REPLY) {
+        const b = OutBlock{ .isa = @ptrCast(&_NSConcreteStackBlock), .invoke = &lifeEnd, .descriptor = &out_descriptor, .done = &out_done };
+        xpc_connection_send_barrier(peer, @ptrCast(&b));
+    }
+}
+fn lifeListener(_: ?*anyopaque, _: O, o: O) callconv(.c) void {
+    if (eventCode(o) == INVALID) lifeSay("life listener INVALID", .{});
+    if (eventCode(o) != PEER) return;
+    bump(&life_peers);
+    xpc_connection_set_target_queue(o, life_queue);
+    setHandler(o, &lifePeer, null, null);
+    xpc_connection_resume(o);
+}
+fn lifeSignal(_: c_int) callconv(.c) void {
+    c._exit(0);
+}
+fn lifeHeld(_: ?*anyopaque) callconv(.c) void {
+    lifeTell();
+    while (true) _ = c.pause();
+}
+// how: "serves"; the first process only, "held": takes nothing from the start,
+// or "inactive": never activates its listener.
+fn lifeServer(name: [*:0]const u8, how: []const u8, fifo_path: [*:0]const u8) noreturn {
+    _ = c.alarm(60);
+    _ = c.signal(c.SIGUSR1, &lifeSignal);
+    life_fifo = c.open(fifo_path, c.O_WRONLY | c.O_CLOEXEC);
+    if (life_fifo < 0) c._exit(83);
+    lifeSay("life start", .{});
+    var path: [160:0]u8 = undefined;
+    const marker = std.fmt.bufPrintZ(&path, "/tmp/{s}.once", .{std.mem.span(name)}) catch c._exit(84);
+    const fd = c.open(marker, c.O_CREAT | c.O_EXCL | c.O_WRONLY | c.O_CLOEXEC, @as(c_int, 0o600));
+    const first = fd >= 0;
+    if (first) _ = c.close(fd);
+    life_queue = dispatch_queue_create("server.all", null);
+    life_listener = xpc_connection_create_mach_service(name, life_queue, LISTENER) orelse c._exit(80);
+    setHandler(life_listener, &lifeListener, null, null);
+    if (first and !std.mem.eql(u8, how, "serves")) dispatch_async_f(life_queue, null, &lifeHeld);
+    if (!first or !std.mem.eql(u8, how, "inactive")) xpc_connection_resume(life_listener);
+    while (true) _ = c.pause();
+}
+// A reply, with what the server's process had seen.
+const Told = struct {
+    done: c.sem_t = undefined,
+    code: u64 = NONE,
+    n: u64 = 0,
+    order: u64 = 0,
+    pid: i64 = 0,
+    peers: u64 = 0,
+    served: u64 = 0,
+    first: u64 = 0,
+};
+var order: u64 = 0;
+fn toldBy(ctx: ?*anyopaque, _: O, o: O) callconv(.c) void {
+    const t: *Told = @ptrCast(@alignCast(ctx.?));
+    const code = eventCode(o);
+    if (code < INVALID) {
+        t.pid = xpc_dictionary_get_int64(o, "pid");
+        t.peers = xpc_dictionary_get_uint64(o, "peers");
+        t.served = xpc_dictionary_get_uint64(o, "served");
+        t.first = xpc_dictionary_get_uint64(o, "first");
+    }
+    t.order = @atomicRmw(u64, &order, .Add, 1, .seq_cst) + 1;
+    t.code = code;
+    bump(&t.n);
+    _ = c.sem_post(&t.done);
+}
+fn ask(conn: O, value: u64, t: *Told) void {
+    t.* = .{};
+    need(c.sem_init(&t.done, 0, 0) == 0, "reply semaphore");
+    askBy(conn, value, t, &toldBy);
+}
+fn askBy(conn: O, value: u64, t: *Told, f: Fn) void {
+    const m = message(value);
+    const b = block(f, t, conn, null);
+    xpc_connection_send_message_with_reply(conn, m, null, b);
+    _Block_release(b);
+    xpc_release(m);
+}
+fn outcome(t: *Told, ms: u64) u64 {
+    return if (waitMs(&t.done, ms)) t.code else NONE;
+}
+const Life = struct {
+    name: [96:0]u8 = undefined,
+    fifo: job.Fifo = undefined,
+    conn: O = null,
+    events: Events = undefined,
+    event_order: u64 = 0,
+    told: [4]Told = @splat(.{}),
+    job: usize = 0,
+    fn label(l: *Life) []const u8 {
+        return std.mem.sliceTo(&l.name, 0);
+    }
+    // The pid of a server's process that has got as far as it was asked to.
+    fn pid(l: *Life, ms: c_int) c.pid_t {
+        var ready = c.struct_pollfd{ .fd = l.fifo.fd, .events = c.POLLIN, .revents = 0 };
+        var p: c.pid_t = 0;
+        need(c.poll(&ready, 1, ms) == 1 and c.read(l.fifo.fd, &p, @sizeOf(c.pid_t)) == @sizeOf(c.pid_t), "word from the server's process");
+        return p;
+    }
+};
+var lives: [2]Life = @splat(.{});
+fn lifeEvent(ctx: ?*anyopaque, _: O, o: O) callconv(.c) void {
+    const l: *Life = @ptrCast(@alignCast(ctx.?));
+    if (l.event_order == 0) l.event_order = @atomicRmw(u64, &order, .Add, 1, .seq_cst) + 1;
+    l.events.record(eventCode(o));
+}
+fn lifeJob(l: *Life, i: usize, how: []const u8) void {
+    l.* = .{ .job = i };
+    _ = std.fmt.bufPrintZ(&l.name, "org.rmxos.op171.{s}.{d}.{d}", .{ how, i, c.getpid() }) catch unreachable;
+    l.fifo = job.fifo(l.label(), "fifo");
+    job.start(.{ .label = l.label(), .services = &.{l.label()}, .args = &.{ "--life-server", l.label(), how, l.fifo.path } });
+}
+fn lifeClient(l: *Life) void {
+    l.events.init();
+    l.conn = xpc_connection_create_mach_service(&l.name, null, 0);
+    need(l.conn != null, "client of the service");
+    setHandler(l.conn, &lifeEvent, l, newEnd("life_client"));
+    xpc_connection_resume(l.conn);
+}
+fn life(i: usize, how: []const u8) *Life {
+    const l = &lives[i];
+    lifeJob(l, i, how);
+    lifeClient(l);
+    return l;
+}
+fn retireLives() void {
+    for (&lives) |*l| if (l.conn != null) {
+        xpc_connection_cancel(l.conn);
+        xpc_release(l.conn);
+        l.conn = null;
+    };
+}
+// launchd starts a job again 10 s after its last start at the earliest.
+const AGAIN_MS = 25_000;
+fn endProcess(p: c.pid_t, sigkill: bool) void {
+    need(c.kill(p, if (sigkill) c.SIGKILL else c.SIGUSR1) == 0, "end the server's process");
+}
+// The next process served value, and nothing before it.
+fn servedAnew(case: [*:0]const u8, comptime kind: []const u8, t: *Told, old: c.pid_t, value: u64) void {
+    fact(case, kind ++ "_next_answer", value + 1, outcome(t, AGAIN_MS));
+    fact(case, kind ++ "_another_process", 1, @intFromBool(t.pid != 0 and t.pid != old));
+    fact(case, kind ++ "_its_peers", 1, t.peers);
+    fact(case, kind ++ "_its_messages", 1, t.served);
+    fact(case, kind ++ "_its_first", value, t.first);
+}
+
+fn serviceEndsWithWaiting(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    const case = "serviceEndsWithWaiting";
+    library(case);
+    var pids: [2]c.pid_t = undefined;
+    for (0..2) |i| {
+        const l = life(i, "serves");
+        ask(l.conn, 2, &l.told[0]);
+    }
+    for (&lives) |*l| {
+        fact(case, "answer", 3, outcome(&l.told[0], 2 * LIMIT_MS));
+        sendValue(l.conn, HOLD);
+    }
+    for (&lives, &pids) |*l, *p| {
+        p.* = l.pid(3000);
+        sendValue(l.conn, 200);
+        sendValue(l.conn, 202);
+        ask(l.conn, 204, &l.told[1]);
+        awaitOut(l.conn);
+    }
+    inline for (.{ "exit", "sigkill" }, 0..) |kind, i| {
+        const l = &lives[i];
+        endProcess(pids[i], i == 1);
+        const told = l.events.waitFor(1, 1000);
+        fact(case, kind ++ "_waiting_request", INTERRUPTED, outcome(&l.told[1], 1000));
+        oneInterruption(case, kind, &l.events, told);
+        ask(l.conn, 4, &l.told[2]);
+    }
+    inline for (.{ "exit", "sigkill" }, 0..) |kind, i| {
+        const l = &lives[i];
+        servedAnew(case, kind, &l.told[2], pids[i], 4);
+        fact(case, kind ++ "_events_at_end", 1, l.events.count());
+        fact(case, kind ++ "_waiting_outcomes", 1, load(&l.told[1].n));
+    }
+    retireLives();
+    finalEvents(case);
+    conclude(case);
+}
+
+// No peer was ever made: the next process gets all, and the client hears nothing.
+fn serviceEndsUnserved(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    const case = "serviceEndsUnserved";
+    library(case);
+    var pids: [2]c.pid_t = undefined;
+    for ([_][]const u8{ "held", "inactive" }, 0..) |how, i| {
+        const l = life(i, how);
+        sendValue(l.conn, 1);
+        sendValue(l.conn, 3);
+        ask(l.conn, 4, &l.told[0]);
+        awaitOut(l.conn);
+    }
+    for (&lives, &pids) |*l, *p| p.* = l.pid(5000);
+    _ = c.usleep(200_000);
+    for (pids) |p| endProcess(p, false);
+    inline for (.{ "held", "inactive" }, 0..) |kind, i| {
+        const l = &lives[i];
+        const t = &l.told[0];
+        fact(case, kind ++ "_answer", 5, outcome(t, AGAIN_MS));
+        fact(case, kind ++ "_another_process", 1, @intFromBool(t.pid != 0 and t.pid != pids[i]));
+        fact(case, kind ++ "_its_peers", 1, t.peers);
+        fact(case, kind ++ "_its_messages", 3, t.served);
+        fact(case, kind ++ "_its_first", 1, t.first);
+        fact(case, kind ++ "_events", 0, l.events.count());
+    }
+    retireLives();
+    finalEvents(case);
+    conclude(case);
+}
+
+// The client has had no word from its peer, and a message is queued.
+// The reply is out when the process ends, and another message is queued.
+fn replyThenKilled(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    const case = "replyThenKilled";
+    library(case);
+    const l = life(0, "serves");
+    ask(l.conn, LAST_REPLY, &l.told[0]);
+    sendValue(l.conn, 200);
+    fact(case, "reply", LAST_REPLY + 1, outcome(&l.told[0], 5000));
+    const told = l.events.waitFor(1, LIMIT_MS);
+    oneInterruption(case, "client", &l.events, told);
+    fact(case, "replies", 1, load(&l.told[0].n));
+    fact(case, "reply_before_event", 1, @intFromBool(l.told[0].order < l.event_order));
+    retireLives();
+    finalEvents(case);
+    conclude(case);
+}
+
+// The process ends with a request that it kept; the request's reply handler
+// sends it again, once.
+fn retryOnce(ctx: ?*anyopaque, conn: O, o: O) callconv(.c) void {
+    const t: *Told = @ptrCast(@alignCast(ctx.?));
+    const l = &lives[0];
+    if (eventCode(o) == INTERRUPTED and load(&t.n) == 0) {
+        l.told[2].order = l.events.count();
+        ask(conn, 6, &l.told[1]);
+    }
+    toldBy(ctx, conn, o);
+}
+fn retried(case: [*:0]const u8, sigkill: bool) u64 {
+    const l = life(0, "serves");
+    l.told[0] = .{};
+    need(c.sem_init(&l.told[0].done, 0, 0) == 0, "reply semaphore");
+    askBy(l.conn, 5, &l.told[0], &retryOnce);
+    const p = l.pid(10_000);
+    endProcess(p, sigkill);
+    fact(case, "first_error", INTERRUPTED, outcome(&l.told[0], LIMIT_MS));
+    const again = outcome(&l.told[1], AGAIN_MS);
+    _ = c.usleep(QUIET_AFTER * 1000);
+    fact(case, "events", 1, l.events.count());
+    fact(case, "event", INTERRUPTED, l.events.first());
+    fact(case, "first_outcomes", 1, load(&l.told[0].n));
+    fact(case, "retry_outcomes", 1, load(&l.told[1].n));
+    return again;
+}
+fn resendFromReplyHandler(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    const case = "resendFromReplyHandler";
+    library(case);
+    fact(case, "retry_answered", 7, retried(case, false));
+    fact(case, "by_another_process_as_its_first", 6, lives[0].told[1].first);
+    retireLives();
+    finalEvents(case);
+    conclude(case);
+}
+fn requestRetriedOnce(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    const case = "requestRetriedOnce";
+    library(case);
+    const again = retried(case, true);
+    const had = std.mem.count(u8, job.output(), "life served=6 ");
+    _ = c.printf("xpc_b0 case=%s retry=%llu processes_that_had_it=%u events_seen_before_retry=%llu\n", case, again, @as(c_uint, @intCast(had)), lives[0].told[2].order);
+    fact(case, "answered_or_interrupted", 1, @intFromBool(again == 7 or again == INTERRUPTED));
+    fact(case, "served_as_often_as_answered", @intFromBool(again == 7), had);
+    retireLives();
+    finalEvents(case);
+    conclude(case);
+}
+
+// The listener ends its peers. The name stays the job's: what the client sends
+// then waits, until the process ends and the next one takes it.
+// ---- beside an older library ---------------------------------------------------------
+//
+// OLDER is a libxpc from before conversations. The service and its client each
+// use one library: messages go both ways, the peer is cancelled, and the next
+// request makes a new one.
+const OLDER = "/usr/tests/lib/libxpc/op144";
+fn needOlder() void {
+    if (c.access(OLDER ++ "/libxpc.so.5", c.R_OK) != 0) c.atf_tc_skip("no older library at " ++ OLDER);
+}
+fn talk(case: [*:0]const u8, l: *Life) void {
+    ask(l.conn, 2, &l.told[0]);
+    fact(case, "answer", 3, outcome(&l.told[0], 5000));
+    ask(l.conn, PUSH, &l.told[1]);
+    fact(case, "second_answer", PUSH + 1, outcome(&l.told[1], LIMIT_MS));
+    fact(case, "message", PUSHED, if (l.events.waitFor(1, LIMIT_MS)) l.events.first() else NONE);
+    ask(l.conn, DROP_PEER, &l.told[2]);
+    fact(case, "request_kept_by_a_cancelled_peer", INTERRUPTED, outcome(&l.told[2], LIMIT_MS));
+    _ = l.events.waitFor(1, LIMIT_MS);
+    _ = c.usleep(QUIET_AFTER * 1000);
+    fact(case, "events", 2, l.events.count());
+    fact(case, "event", INTERRUPTED, l.events.log[1]);
+    ask(l.conn, 4, &l.told[3]);
+    fact(case, "next_answer", 5, outcome(&l.told[3], LIMIT_MS));
+    fact(case, "peers", 2, l.told[3].peers);
+    _ = c.usleep(QUIET_AFTER * 1000);
+    fact(case, "events_at_end", 2, l.events.count());
+    for (&l.told) |*t| fact(case, "outcomes", 1, load(&t.n));
+}
+fn olderListener(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    const case = "olderListener";
+    library(case);
+    needOlder();
+    const mine = c.getenv("LD_LIBRARY_PATH");
+    need(c.setenv("LD_LIBRARY_PATH", OLDER, 1) == 0, "the service's library");
+    lifeJob(&lives[0], 0, "serves");
+    if (mine) |p| _ = c.setenv("LD_LIBRARY_PATH", p, 1) else _ = c.unsetenv("LD_LIBRARY_PATH");
+    lifeClient(&lives[0]);
+    talk(case, &lives[0]);
+    retireLives();
+    finalEvents(case);
+    conclude(case);
+}
+// The client, in a process of its own: 0 when each fact was as expected.
+fn olderClientRole(name: [*:0]const u8) c_int {
+    const case = "olderClient";
+    _ = c.alarm(20);
+    library(case);
+    const l = &lives[0];
+    _ = c.snprintf(&l.name, l.name.len, "%s", name);
+    lifeClient(l);
+    talk(case, l);
+    retireLives();
+    finalEvents(case);
+    return if (failed) 3 else 0;
+}
+fn olderClient(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    const case = "olderClient";
+    library(case);
+    needOlder();
+    lifeJob(&lives[0], 0, "serves");
+    const self = job.selfPath();
+    _ = c.fflush(null);
+    const pid = c.fork();
+    need(pid >= 0, "fork");
+    if (pid == 0) {
+        if (c.setenv("LD_LIBRARY_PATH", OLDER, 1) != 0) c._exit(126);
+        const argv = [_:null]?[*:0]const u8{ self, "--older-client", &lives[0].name };
+        _ = c.execv(self, @ptrCast(&argv));
+        c._exit(127);
+    }
+    var status: c_int = -1;
+    need(c.waitpid(pid, &status, 0) == pid, "wait for the older client");
+    fact(case, "older_client_status", 0, @intCast(status));
+    conclude(case);
+}
+
 fn head(t: [*c]c.atf_tc_t) callconv(.c) void {
     _ = c.atf_tc_set_md_var(t, "timeout", "%s", "25");
 }
@@ -1388,12 +2711,17 @@ fn declaredHead(t: [*c]c.atf_tc_t) callconv(.c) void {
     head(t);
     _ = c.atf_tc_set_md_var(t, "require.user", "%s", "root");
 }
-var cases: [12]c.atf_tc_t = undefined;
+// These wait for launchd to start a job again.
+fn againHead(t: [*c]c.atf_tc_t) callconv(.c) void {
+    declaredHead(t);
+    _ = c.atf_tc_set_md_var(t, "timeout", "%s", "90");
+}
+var cases: [34]c.atf_tc_t = undefined;
 fn add(tp: [*c]c.atf_tp_t) callconv(.c) c.atf_error_t {
-    const ids = [_][*:0]const u8{ "unrepliedRequestInterrupted_released", "unrepliedRequestInterrupted_exit", "unexpectedDescriptorReleased", "replyPortsReleased", "replyAfterCancel", "claimedReplyBeforeCancel", "declaredServiceExit", "replyThenExit", "replyQueueIsCurrent", "defaultReplyDoesNotHoldTheConnection", "peerIds", "undeclaredListenerInvalid" };
-    const bodies = [_]*const fn ([*c]const c.atf_tc_t) callconv(.c) void{ &unrepliedReleased, &unrepliedExit, &unexpectedDescriptorReleased, &replyPortsReleased, &replyAfterCancel, &claimedReplyBeforeCancel, &declaredServiceExit, &replyThenExit, &replyQueueIsCurrent, &defaultReplyDoesNotHoldTheConnection, &peerIds, &undeclaredListenerInvalid };
+    const ids = [_][*:0]const u8{ "unrepliedRequestInterrupted_released", "unrepliedRequestInterrupted_exit", "unexpectedDescriptorReleased", "replyPortsReleased", "replyAfterCancel", "claimedReplyBeforeCancel", "declaredServiceExit", "replyThenExit", "replyQueueIsCurrent", "defaultReplyDoesNotHoldTheConnection", "peerIds", "undeclaredListenerInvalid", "peerTurnedAway", "peerTurnedAwayRequest", "sendAfterInterrupted", "peerCancelledAfterAnswer", "peerCancelledMessageKept", "messagesBehindCancelledPeer", "sendAfterPeerCancelled", "cancelWhileClientSends", "serverExits", "anonymousServerExits", "backlogLostWithPeer", "refusedSendNewPeer", "lateGone", "burstAcrossCancel", "receivedDictionarySentOn", "serviceEndsWithWaiting", "serviceEndsUnserved", "replyThenKilled", "resendFromReplyHandler", "requestRetriedOnce", "olderListener", "olderClient" };
+    const bodies = [_]*const fn ([*c]const c.atf_tc_t) callconv(.c) void{ &unrepliedReleased, &unrepliedExit, &unexpectedDescriptorReleased, &replyPortsReleased, &replyAfterCancel, &claimedReplyBeforeCancel, &declaredServiceExit, &replyThenExit, &replyQueueIsCurrent, &defaultReplyDoesNotHoldTheConnection, &peerIds, &undeclaredListenerInvalid, &peerTurnedAway, &peerTurnedAwayRequest, &sendAfterInterrupted, &peerCancelledAfterAnswer, &peerCancelledMessageKept, &messagesBehindCancelledPeer, &sendAfterPeerCancelled, &cancelWhileClientSends, &serverExits, &anonymousServerExits, &backlogLostWithPeer, &refusedSendNewPeer, &lateGone, &burstAcrossCancel, &receivedDictionarySentOn, &serviceEndsWithWaiting, &serviceEndsUnserved, &replyThenKilled, &resendFromReplyHandler, &requestRetriedOnce, &olderListener, &olderClient };
     for (&cases, ids, bodies, 0..) |*tc, id, body, i| {
-        const metadata = if (i < 6 and i != 1) &head else &declaredHead;
+        const metadata = if (i < 6 and i != 1) &head else if (i >= 27) &againHead else &declaredHead;
         var err = c.atf_tc_init(tc, id, metadata, body, null, c.atf_tp_get_config(tp));
         if (c.atf_is_error(err)) return err;
         err = c.atf_tp_add_tc(tp, tc);
@@ -1404,7 +2732,19 @@ fn add(tp: [*c]c.atf_tp_t) callconv(.c) c.atf_error_t {
 pub export fn main(argc: c_int, argv: [*c][*c]u8) c_int {
     if (argc == 3 and std.mem.eql(u8, std.mem.span(@as([*:0]const u8, @ptrCast(argv[1]))), "--declared-service"))
         declaredServer(@ptrCast(argv[2]));
+    if (argc == 3 and std.mem.eql(u8, std.mem.span(@as([*:0]const u8, @ptrCast(argv[1]))), "--turning-server"))
+        turningServer(@ptrCast(argv[2]), .{ .away = 1 });
+    if (argc == 3 and std.mem.eql(u8, std.mem.span(@as([*:0]const u8, @ptrCast(argv[1]))), "--keeping-server"))
+        turningServer(@ptrCast(argv[2]), .{ .cancel_at_keep = true });
+    if (argc == 3 and std.mem.eql(u8, std.mem.span(@as([*:0]const u8, @ptrCast(argv[1]))), "--exiting-server"))
+        exitingServer(@ptrCast(argv[2]));
     if (argc == 5 and std.mem.eql(u8, std.mem.span(@as([*:0]const u8, @ptrCast(argv[1]))), "--exit-server"))
         exitServer(@ptrCast(argv[2]), @ptrCast(argv[3]), @ptrCast(argv[4]));
+    if (argc == 3 and std.mem.eql(u8, std.mem.span(@as([*:0]const u8, @ptrCast(argv[1]))), "--undeclared-server"))
+        undeclaredServer(@ptrCast(argv[2]));
+    if (argc == 5 and std.mem.eql(u8, std.mem.span(@as([*:0]const u8, @ptrCast(argv[1]))), "--life-server"))
+        lifeServer(@ptrCast(argv[2]), std.mem.span(@as([*:0]const u8, @ptrCast(argv[3]))), @ptrCast(argv[4]));
+    if (argc == 3 and std.mem.eql(u8, std.mem.span(@as([*:0]const u8, @ptrCast(argv[1]))), "--older-client"))
+        return olderClientRole(@ptrCast(argv[2]));
     return atf_tp_main(argc, argv, &add);
 }

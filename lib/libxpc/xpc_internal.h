@@ -100,6 +100,8 @@ typedef union {
 
 /* A pipe request that opts in to receiving the server peer's send right. */
 #define XPC_PIPE_PEER_PORT_REQUEST_ID	0x58504301
+/* A note to a client (xpc_pipe_send_note): this conversation is over. */
+#define XPC_PIPE_PEER_GONE_ID		0x58504302
 
 struct xpc_object {
 	uint8_t			xo_xpc_type;
@@ -108,7 +110,10 @@ struct xpc_object {
 	size_t			xo_size;
 	xpc_u			xo_u;
 	audit_token_t *		xo_audit_token;
-	/* A received message owns the header's reply right until it goes. */
+	/*
+	 * A received message owns the header's reply right until it goes, or
+	 * until a listener's peer has a right of its own.
+	 */
 	mach_port_t		xo_reply_port;
 	TAILQ_ENTRY(xpc_object) xo_link;
 	/*
@@ -151,6 +156,8 @@ struct xpc_pending_call {
 	mach_port_t		xp_reply_port;
 	volatile u_int		xp_refs;
 	bool			xp_listed;	/* in xc_pending, under xc_pending_lock */
+	struct xpc_connection *	xp_lost_conn;	/* held; it lost xp_lost, */
+	uint64_t		xp_lost;	/* which completed this call */
 	TAILQ_ENTRY(xpc_pending_call) xp_link;
 	dispatch_group_t	xp_reply_group;
 	dispatch_group_t	xp_all_replies;
@@ -172,6 +179,7 @@ struct xpc_connection {
 	dispatch_source_t	xc_send_source;
 	dispatch_source_t	xc_peer_source;
 	mach_port_t		xc_peer_port;	/* watch's uref, or MACH_PORT_DEAD */
+	uint64_t		xc_peer_number;	/* the conversation it watches for */
 	pthread_mutex_t		xc_remote_lock;
 	pthread_mutex_t		xc_pending_lock;
 	pthread_mutex_t		xc_lock;	/* handler, target queue and peer list */
@@ -179,7 +187,6 @@ struct xpc_connection {
 	int			xc_transaction_count;
 	int 			xc_flags;
 	volatile u_int		xc_cancelled;
-	volatile u_int		xc_interrupted;
 	volatile u_int		xc_started;
 	volatile u_int		xc_sources_cancelled;
 	volatile u_int		xc_source_cancel_count;
@@ -194,6 +201,18 @@ struct xpc_connection {
 	bool			xc_listed;	/* in xc_parent's xc_peers */
 	bool			xc_listener;	/* hands each new remote out as a peer */
 	bool			xc_from_endpoint;	/* remote taken from an endpoint */
+	/*
+	 * A client's conversations (xpc_connection_lost), under
+	 * xc_pending_lock: the number of the current one, the last one that is
+	 * over, the last one opened, and the count of the first send right that
+	 * was made to the client's port for it.
+	 */
+	uint64_t		xc_conversation;
+	uint64_t		xc_over;
+	uint64_t		xc_opened;
+	mach_port_mscount_t	xc_first_make;
+	/* A listener's peer: its client's number, with its mark; 0, none. */
+	uint64_t		xc_client_number;
 	uid_t			xc_remote_euid;
 	gid_t			xc_remote_guid;
 	pid_t			xc_remote_pid;
@@ -281,6 +300,16 @@ __private_extern__ int xpc_pipe_send_request(xpc_object_t obj, mach_port_t dst,
     mach_port_t local, uint64_t id, mach_port_t reply);
 __private_extern__ int xpc_pipe_send_reply(xpc_object_t obj, mach_port_t sonce,
     mach_port_t local, uint64_t id, bool *kept);
+/*
+ * xpc_pipe_receive() read the kernel's MACH_NOTIFY_NO_SENDERS: no send right to
+ * local is left, and *id is the count of those ever made. No errno value and
+ * no Mach code.
+ */
+#define XPC_PIPE_NO_SENDERS	(-1)
+/* It read an XPC_PIPE_PEER_GONE_ID note; *id is its number. */
+#define XPC_PIPE_PEER_GONE	(-2)
+__private_extern__ bool xpc_pipe_send_note(mach_port_t client,
+    mach_msg_id_t id, uint64_t number, mach_msg_timeout_t timeout);
 __private_extern__ int xpc_pipe_receive(mach_port_t local, mach_port_t *remote,
     xpc_object_t *result, uint64_t *id);
 

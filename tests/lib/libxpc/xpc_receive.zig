@@ -39,6 +39,10 @@ extern fn op500_send_queue(O) O;
 extern fn op500_recv_queue(O) O;
 extern fn op502_interrupted(O) u32;
 extern fn op502_peer(O) void;
+extern fn xpc_connection_send_message(O, O) void;
+extern fn xpc_retain(O) O;
+extern fn xpc_connection_create_from_endpoint(O) O;
+extern fn xpc_endpoint_create(O) O;
 extern fn op751_ordinary(O) void;
 extern fn op500_pipe_send(O, u32, u32, u64) c_int;
 const Hooks = extern struct {
@@ -506,11 +510,16 @@ fn recovery(fail_lookup: bool) void {
             request_seen = 1;
             // The reply goes on the request's own send-once right (op-757).
             need(op507.replyOnce(&bytes, 42) == 0, "reply over replacement right");
+            // The service keeps its right to the client's port until it dies:
+            // that death is the one interruption under test (op-144).
+            const client_port = h.msgh_remote_port;
+            h.msgh_remote_port = 0;
             c.mach_msg_destroy(h);
             need(wait(&reply_done, 3000), "replacement reply received");
             need(wait(&retired_done, 3000), "old send source cancellation completed");
             need(c.mach_port_mod_refs(c.mach_task_self(), remote, c.MACH_PORT_RIGHT_RECEIVE, -1) == 0, "second service death");
             need(wait(&event_done, 3000), "second interruption");
+            need(c.mach_port_deallocate(c.mach_task_self(), client_port) == 0, "release the client's port");
         }
         fence(q);
         fence(replies);
@@ -553,6 +562,88 @@ fn cancelling(_: [*c]const c.atf_tc_t) callconv(.c) void {
     report("cancel_inflight", &.{ 1, 0, 0, 1, 1, 1, 1, 1, 2, 2, 1, 1, 1, 2 }, &.{ held, early_local, early_remote, alive_local, alive_remote, get(&invalid), get(&slots[0].calls), get(&slots[1].calls), get(&slots[0].invalid) + get(&slots[1].invalid), get(&pending_frees), get(&local_releases), get(&remote_releases), get(&finalizers), get(&source_completions) });
     conclude();
 }
+// op-171: the listener has received a message and not yet looked up its peer
+// when another party cancels that peer. The message is lost with the peer: it
+// makes no second one. In the second round the peer has also had time to leave
+// the listener's list before the lookup.
+const Before = struct {
+    listener: O = null,
+    peer: O = null,
+    peers: u64 = 0,
+    delivered: u64 = 0,
+    interrupted: u64 = 0,
+    other: u64 = 0,
+    received: u64 = 0,
+    linger_ms: u32 = 0,
+};
+var before: Before = .{};
+fn beforeAfterReceive(p: O, kr: c_int) callconv(.c) void {
+    if (p != before.listener or kr != 0) return;
+    if (@atomicRmw(u64, &before.received, .Add, 1, .seq_cst) != 1) return;
+    xpc_connection_cancel(before.peer);
+    _ = c.usleep(before.linger_ms * 1000);
+}
+fn beforePeer(_: O, obj: O) callconv(.c) void {
+    if (obj != @as(O, @ptrCast(&_xpc_error_connection_invalid))) add(&before.delivered);
+    _ = c.sem_post(&event_done);
+}
+fn beforeListener(_: O, obj: O) callconv(.c) void {
+    if (obj == @as(O, @ptrCast(&_xpc_error_connection_invalid))) return;
+    if (@atomicRmw(u64, &before.peers, .Add, 1, .seq_cst) == 0) before.peer = xpc_retain(obj);
+    op500_event_handler(obj, null, &beforePeer);
+    xpc_connection_resume(obj);
+}
+fn beforeClient(_: O, obj: O) callconv(.c) void {
+    add(if (obj == @as(O, @ptrCast(&_xpc_error_connection_interrupted))) &before.interrupted else &before.other);
+    _ = c.sem_post(&reply_done);
+}
+fn beforeSend(client: O, value: u64) void {
+    const obj = xpc_dictionary_create(null, null, 0);
+    need(obj != null, "dictionary");
+    xpc_dictionary_set_uint64(obj, "value", value);
+    xpc_connection_send_message(client, obj);
+    xpc_release(obj);
+}
+fn beforeSource(_: O) callconv(.c) void {}
+fn beforeRelease(_: O, _: u32, _: u32) callconv(.c) void {}
+fn cancelBeforeLookup(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    for ([_]*c.sem_t{ &event_done, &reply_done }) |s| need(c.sem_init(s, 0, 0) == 0, "semaphore");
+    const hooks = Hooks{ .before_handler = &beforeSource, .after_receive = &beforeAfterReceive, .receive = &c.mach_msg, .unpack = &unpack, .source_cancelled = &beforeSource, .port_release = &beforeRelease, .pending_free = &pendingFree };
+    op500_install(&hooks);
+    var bad = false;
+    for ([_]u32{ 0, 100 }) |linger| {
+        before = .{ .linger_ms = linger, .listener = xpc_connection_create(null, null) };
+        need(before.listener != null, "listener");
+        op500_event_handler(before.listener, null, &beforeListener);
+        xpc_connection_resume(before.listener);
+        const e = xpc_endpoint_create(before.listener);
+        const client = xpc_connection_create_from_endpoint(e);
+        need(client != null, "client");
+        xpc_release(e);
+        op500_event_handler(client, null, &beforeClient);
+        xpc_connection_resume(client);
+        beforeSend(client, 1);
+        need(wait(&event_done, 3000), "the first message is delivered");
+        beforeSend(client, 2);
+        const told = wait(&reply_done, 3000);
+        _ = c.usleep(300_000);
+        const got = [_]u64{ @intFromBool(told), get(&before.interrupted), get(&before.other), get(&before.peers), get(&before.delivered) };
+        beforeSend(client, 3);
+        _ = c.usleep(300_000);
+        const name: [*:0]const u8 = if (linger == 0) "cancel_before_lookup" else "cancel_and_leave_before_lookup";
+        for ([_]u64{ 1, 1, 0, 1, 1, 2, 2, 1 }, got ++ [_]u64{ get(&before.peers), get(&before.delivered), get(&before.interrupted) }, 0..) |want, have, i| {
+            fact(name, i, want, have);
+            bad = bad or want != have;
+        }
+        xpc_connection_cancel(client);
+        xpc_release(client);
+        xpc_connection_cancel(before.listener);
+        _ = c.usleep(100_000);
+        while (c.sem_trywait(&event_done) == 0) {}
+        while (c.sem_trywait(&reply_done) == 0) {}
+    }
+    if (bad) c.atf_tc_fail("a message behind the cancel made a peer, or the client was not told once");
+}
 extern fn atf_tp_main(c_int, [*c][*c]u8, *const fn ([*c]c.atf_tp_t) callconv(.c) c.atf_error_t) c_int;
 const op507 = @import("reconnect.zig");
 fn suspendedBarrier(_: [*c]const c.atf_tc_t) callconv(.c) void {
@@ -573,13 +664,13 @@ fn claimedReplyBeforeServiceInterrupt(_: [*c]const c.atf_tc_t) callconv(.c) void
 fn reconnectSeparatesDefaultReplyGroups(_: [*c]const c.atf_tc_t) callconv(.c) void {
     op507.reconnectSeparatesDefaultReplyGroups();
 }
-var cases: [14]c.atf_tc_t = undefined;
+var cases: [15]c.atf_tc_t = undefined;
 fn head(t: [*c]c.atf_tc_t) callconv(.c) void {
     _ = c.atf_tc_set_md_var(t, "timeout", "%s", "25");
 }
 fn addTests(tp: [*c]c.atf_tp_t) callconv(.c) c.atf_error_t {
-    const names = [_][*:0]const u8{ "stale_readiness", "failed_receive", "local_port_gone", "named_pending", "peer_pending", "reconnect", "lookup_failure", "cancel_inflight", "suspended_barrier", "handler_barrier", "target_barrier", "process_watcher", "claimedReplyBeforeServiceInterrupt", "reconnectSeparatesDefaultReplyGroups" };
-    const bodies = .{ &stale, &failed, &gone, &namedDeath, &remoteDeath, &reconnect, &lookupFailure, &cancelling, &suspendedBarrier, &handlerBarrier, &targetBarrier, &procWatcher, &claimedReplyBeforeServiceInterrupt, &reconnectSeparatesDefaultReplyGroups };
+    const names = [_][*:0]const u8{ "stale_readiness", "failed_receive", "local_port_gone", "named_pending", "peer_pending", "reconnect", "lookup_failure", "cancel_inflight", "suspended_barrier", "handler_barrier", "target_barrier", "process_watcher", "claimedReplyBeforeServiceInterrupt", "reconnectSeparatesDefaultReplyGroups", "cancelBeforeLookup" };
+    const bodies = .{ &stale, &failed, &gone, &namedDeath, &remoteDeath, &reconnect, &lookupFailure, &cancelling, &suspendedBarrier, &handlerBarrier, &targetBarrier, &procWatcher, &claimedReplyBeforeServiceInterrupt, &reconnectSeparatesDefaultReplyGroups, &cancelBeforeLookup };
     inline for (0..cases.len) |i| {
         const err = c.atf_tc_init(&cases[i], names[i], &head, bodies[i], null, c.atf_tp_get_config(tp));
         if (c.atf_is_error(err)) return err;

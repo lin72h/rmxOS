@@ -206,6 +206,9 @@ fn receive(p: u32, ms: u32, reply_port: ?u32) bool {
     if (c.mach_msg(h, c.MACH_RCV_MSG | c.MACH_RCV_TIMEOUT, 0, bytes.len, p, ms, 0) != 0) return false;
     if (reply_port) |local| {
         const kr = replyFrom(&bytes, 42, local);
+        // As a libxpc peer, this server keeps its right to the client's port:
+        // a client learns that its peer went when the last one goes (op-144).
+        h.msgh_remote_port = 0;
         c.mach_msg_destroy(h);
         return kr == 0;
     }
@@ -522,6 +525,14 @@ fn registerNative(name: [*:0]const u8, service: u32) void {
     need(false, "register current generation's service");
 }
 
+// The program learns that A is lost from a request's reply handler, while the
+// event waits for the reply handler that is still running.
+var late_told: c.sem_t = undefined;
+var late_error: u32 = 0;
+fn lateReply(_: O, obj: O) callconv(.c) void {
+    if (obj == @as(O, @ptrCast(&_xpc_error_connection_interrupted))) late_error = 1;
+    _ = c.sem_post(&late_told);
+}
 pub fn reconnectSeparatesDefaultReplyGroups() void {
     const case = "reconnectSeparatesDefaultReplyGroups";
     var a_name: [96:0]u8 = undefined;
@@ -547,7 +558,13 @@ pub fn reconnectSeparatesDefaultReplyGroups() void {
     const a_service_only = !liveSend(a.service) and liveSend(a_peer);
     const a_events = get(&interruptions);
 
-    // The internal transition, rather than A's application event, admits B.
+    // Too late for A, so interrupted; what the program sends then is for B.
+    need(c.sem_init(&late_told, 0, 0) == 0, "semaphore");
+    const late = xpc_dictionary_create(null, null, 0);
+    need(late != null, "late request");
+    op500_reply(conn, late, null, null, &lateReply);
+    xpc_release(late);
+    need(wait(&late_told, 3000) and late_error == 1, "the late request is interrupted");
     registerNative(&service, b.service);
     nativeRequest(b, &reply);
     need(wait(&reply_done, 3000), "B default reply completed");

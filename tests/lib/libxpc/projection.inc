@@ -8,7 +8,7 @@ unsigned op500_cancelled(struct xpc_connection *c) { return c->xc_cancelled; }
 void *op500_send_queue(struct xpc_connection *c) { return c->xc_send_queue; }
 void *op500_recv_queue(struct xpc_connection *c) { return c->xc_recv_queue; }
 int op500_pipe_send(xpc_object_t o,unsigned dst,unsigned local,uint64_t id) { return xpc_pipe_send(o,dst,local,id); }
-unsigned op502_interrupted(struct xpc_connection *c) { return c->xc_interrupted; }
+unsigned op502_interrupted(struct xpc_connection *c) { unsigned r; pthread_mutex_lock(&c->xc_pending_lock); r = c->xc_over != 0 && c->xc_over >= c->xc_opened; pthread_mutex_unlock(&c->xc_pending_lock); return r; }
 void op502_peer(struct xpc_connection *c) { c->xc_parent=c; }
 unsigned op922_peer_port(struct xpc_connection *c) { mach_port_t p; pthread_mutex_lock(&c->xc_remote_lock); p=c->xc_peer_port; pthread_mutex_unlock(&c->xc_remote_lock); return p; }
 int op507_remote_pid(struct xpc_connection *c) { int p; pthread_mutex_lock(&c->xc_remote_lock); p=c->xc_remote_pid; pthread_mutex_unlock(&c->xc_remote_lock); return p; }

@@ -325,3 +325,79 @@ In `object_model_test`:
   The whole message is refused, as one over a cap: one line in the log says
   why, the client gets one INTERRUPTED, and its next message arrives. Before,
   the connection was left out and `[1, 3]` arrived.
+
+# Conversations: a client that loses its peer (op-171)
+
+A client numbers its conversations with a service or a listener, from 1, and
+each message carries the number that was current when the program sent it. The
+first message of a conversation says so, and it alone makes a peer. When the
+peer is lost the conversation is over: the handler gets one
+`XPC_ERROR_CONNECTION_INTERRUPTED` and so does each request that waits. The next
+one begins when the program learns of that, in its event handler or in the reply
+handler of a request that the loss ended. What was sent before is lost with the
+peer, wherever it is by then: the client does not send it, the listener drops
+it. A sign of a loss counts only for the conversation it is about, so each loss
+is told once.
+
+In `reply_right_test`, with a listener in the case's process unless it says
+job, and measured on macOS unless it says ours:
+
+- `peerTurnedAway`, `peerTurnedAwayRequest`, `sendAfterInterrupted` (also a
+  job): the listener's handler cancels the new peer; the next message makes
+  another one.
+- `peerCancelledAfterAnswer`: a cancel after an answer. Before it the case sends
+  the client's port a message with the kernel notification's ID: nothing
+  happens, since only the kernel's own counts.
+- `peerCancelledMessageKept`: the server still holds the request it received.
+- `messagesBehindCancelledPeer`, `backlogLostWithPeer`: messages and requests are
+  queued at the listener, or at the client behind a full port, at the cancel.
+- `sendAfterPeerCancelled`: a message and a request sent after the cancel, before
+  the client is told. Neither makes a peer.
+- `cancelBeforeLookup` (`xpc_receive_test`): the cancel comes when the listener
+  has received a message and not yet looked up its peer.
+- `burstAcrossCancel`: the second peer's messages begin with the one that is
+  sent when the client's event handler starts, give or take two.
+- `refusedSendNewPeer`: a message over the cap, then a small one. The first peer
+  gets INVALID, a second one the small message (ours).
+- `lateGone`: word of an old conversation is no news of the next one (ours).
+- `cancelWhileClientSends` (also a job): a thread of the client sends without a
+  pause. One INTERRUPTED within 2 s.
+- `serverExits`, `serviceEndsWithWaiting` (jobs): the service's process exits, or
+  is killed, idle or with messages waiting. Those are lost; the next process gets
+  what the client sends after it was told, and nothing else.
+- `serviceEndsUnserved` (job): the process ends before a peer was made, with its
+  queue held or its listener never activated. The next process gets everything,
+  at one peer, and the client is told nothing.
+- `replyThenKilled` (job): a reply that was sent comes before the event.
+- `resendFromReplyHandler`, `requestRetriedOnce` (jobs): the reply handler sends
+  the request again, after an exit and after SIGKILL.
+- `anonymousServerExits`: a client of an endpoint gets INVALID as its last event
+  when the listener is gone, without a send (ours; on macOS it waits for one).
+- `receivedDictionarySentOn`: a received dictionary is a server's first message
+  to another listener; the number in it is not used.
+- `olderClient`, `olderListener` (jobs): one side uses the library of
+  `/usr/tests/lib/libxpc/op144`, from before conversations. Skipped without it.
+
+Known bounds:
+
+- (a) The process is killed right after it took a conversation's first message,
+  before its introduction is on the client's port, and another message of that
+  conversation is queued: the client is told when the next process takes that
+  one.
+- (b) A send barrier on the server's peer whose block cannot run holds back the
+  peer's word that it is gone.
+- (c) The kernel can report a request that a dead process kept before anything
+  reports the process. The library looks for the loss first, but a retry from
+  that reply handler can still belong to the old conversation, and then gets
+  INTERRUPTED as well. When a process ends, its rights go in the order in which it
+  got them: a kept request first, the peer's port after it. With 25 of these cases
+  side by side on two processors the retry was interrupted 23 times in 100, so
+  `resendFromReplyHandler`, which wants it answered as on macOS, can fail.
+- (d) An older listener does not know the numbers: a message sent before the
+  client is told can make a new peer there.
+- launchd starts a job for messages that the new process then drops. macOS does
+  not start it before the client sends again.
+
+A case that reads a client's messages from the port itself, without a libxpc
+peer, plays the peer's part: it keeps the message's header right for as long as
+the client is to think that its peer is there.

@@ -29,6 +29,7 @@
 #include <sys/errno.h>
 #include <sys/sbuf.h>
 #include <mach/mach.h>
+#include <mach/notify.h>
 #include <xpc/launchd.h>
 #include <machine/atomic.h>
 #include <assert.h>
@@ -1123,6 +1124,96 @@ invalid:
 	return (EINVAL);
 }
 
+/*
+ * What a listener's side says to a client about conversation number, beside
+ * the program's messages: a header and the number. A library that does not
+ * know the ID finds the message too short for one of ours, destroys it, and
+ * goes on.
+ */
+struct xpc_note {
+	mach_msg_header_t header;
+	uint64_t	number;
+};
+_Static_assert(sizeof(struct xpc_note) < offsetof(struct xpc_message, data),
+    "an older library refuses a note as too short");
+
+/*
+ * Send the note id to client. The caller keeps its right. Without room on the
+ * client's port this waits timeout milliseconds at most. False: not sent.
+ */
+__private_extern__ bool
+xpc_pipe_send_note(mach_port_t client, mach_msg_id_t id, uint64_t number,
+    mach_msg_timeout_t timeout)
+{
+	struct xpc_note note;
+	kern_return_t kr;
+
+	memset(&note, 0, sizeof(note));
+	note.header.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0);
+	note.header.msgh_size = sizeof(note);
+	note.header.msgh_remote_port = client;
+	note.header.msgh_id = id;
+	note.number = number;
+	kr = mach_msg(&note.header, MACH_SEND_MSG | MACH_SEND_TIMEOUT,
+	    sizeof(note), 0, MACH_PORT_NULL, timeout, MACH_PORT_NULL);
+	if (kr == KERN_SUCCESS)
+		return (true);
+	/* The kernel gave it back: its copy of the right is ours to release. */
+	if ((kr & ~MACH_MSG_MASK) == MACH_SEND_TIMED_OUT ||
+	    (kr & ~MACH_MSG_MASK) == MACH_SEND_INTERRUPTED)
+		xpc_pipe_release_returned(&note.header, MACH_MSG_TYPE_COPY_SEND,
+		    0, 0, NULL);
+	return (false);
+}
+
+/* Whether message is the note id, and its number. */
+static bool
+xpc_pipe_is_note(const struct xpc_recv_message *message, mach_msg_id_t id,
+    uint64_t *number)
+{
+	const struct xpc_note *note;
+
+	note = (const void *)message;
+	if (note->header.msgh_id != id ||
+	    note->header.msgh_size != sizeof(*note) ||
+	    (note->header.msgh_bits & MACH_MSGH_BITS_COMPLEX) != 0 ||
+	    note->header.msgh_remote_port != MACH_PORT_NULL)
+		return (false);
+	*number = note->number;
+	return (true);
+}
+
+/*
+ * Whether message is the kernel's MACH_NOTIFY_NO_SENDERS. Anyone with a send
+ * right can send its ID and size, so the trailer decides: the kernel writes
+ * the sender's tokens there, its own for its own messages. No process has its
+ * security token, nor an audit token of zeros, which would be pid 0's.
+ */
+static bool
+xpc_pipe_no_senders(const struct xpc_recv_message *message, uint64_t *count)
+{
+	static const security_token_t security = KERNEL_SECURITY_TOKEN_VALUE;
+	static const audit_token_t audit = KERNEL_AUDIT_TOKEN_VALUE;
+	const mach_no_senders_notification_t *notice;
+	const mach_msg_audit_trailer_t *tr;
+
+	notice = (const void *)message;
+	if (notice->not_header.msgh_id != MACH_NOTIFY_NO_SENDERS ||
+	    (notice->not_header.msgh_bits & MACH_MSGH_BITS_COMPLEX) != 0 ||
+	    notice->not_header.msgh_size !=
+	    offsetof(mach_no_senders_notification_t, trailer))
+		return (false);
+	tr = (const void *)((const char *)message +
+	    round_msg(notice->not_header.msgh_size));
+	if (tr->msgh_trailer_type != MACH_MSG_TRAILER_FORMAT_0 ||
+	    tr->msgh_trailer_size < sizeof(*tr) ||
+	    memcmp(&tr->msgh_sender, &security, sizeof(security)) != 0 ||
+	    memcmp(&tr->msgh_audit, &audit, sizeof(audit)) != 0)
+		return (false);
+	*count = notice->not_count;
+	return (true);
+}
+
 /* One receive on local into buf, with the audit trailer, without waiting. */
 static kern_return_t
 xpc_pipe_receive_into(mach_port_t local, mach_msg_header_t *buf,
@@ -1169,6 +1260,8 @@ xpc_pipe_drop(mach_port_t local)
  * buffer of its own. One that is not read (over the cap, no memory for its
  * buffer, or too large again) is logged, taken off the queue once, and
  * returned as EMSGSIZE or ENOMEM: one message handled, none for the caller.
+ * The kernel's no-senders notification is XPC_PIPE_NO_SENDERS, and word that a
+ * conversation is over XPC_PIPE_PEER_GONE.
  */
 int
 xpc_pipe_receive(mach_port_t local, mach_port_t *remote, xpc_object_t *result,
@@ -1226,7 +1319,12 @@ xpc_pipe_receive(mach_port_t local, mach_port_t *remote, xpc_object_t *result,
 			free(buf);
 		return (kr);
 	}
-	error = xpc_pipe_decode(buf, capacity, false, result, id);
+	if (xpc_pipe_no_senders(buf, id))
+		error = XPC_PIPE_NO_SENDERS;
+	else if (xpc_pipe_is_note(buf, XPC_PIPE_PEER_GONE_ID, id))
+		error = XPC_PIPE_PEER_GONE;
+	else
+		error = xpc_pipe_decode(buf, capacity, false, result, id);
 	if (error == 0) {
 		/* The caller owns this right; a request's send-once right is the object's. */
 		*remote = request->msgh_remote_port;

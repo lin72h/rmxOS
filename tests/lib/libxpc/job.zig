@@ -194,7 +194,11 @@ fn readFile(path: [*:0]const u8, buffer: []u8) []u8 {
 var out_buffer: [65536]u8 = undefined;
 pub fn output() []const u8 {
     if (file_count == 0) return "";
-    const got = readFile(&files[file_count - 1].out, &out_buffer);
+    return outputOf(file_count - 1);
+}
+// The same of the job that was started as number i, from 0.
+pub fn outputOf(i: usize) []const u8 {
+    const got = readFile(&files[i].out, &out_buffer);
     _ = c.fflush(null);
     _ = c.write(1, got.ptr, got.len);
     return got;

@@ -208,9 +208,11 @@ fn body(_: [*c]const c.atf_tc_t) callconv(.c) void {
     xpc_dictionary_set_data(big, "blob", data, len);
     c.free(data);
 
-    // The dictionary on the connection, then a small one.
+    // The dictionary on the connection, then a small one, once the client knows
+    // that the first was refused: what it sends before that is lost (op-171).
     xpc_connection_send_message(client, big);
     xpc_release(big);
+    client_events.waitAny(5000);
     const small = xpc_dictionary_create(null, null, 0);
     xpc_dictionary_set_uint64(small, "value", 2);
     xpc_connection_send_message(client, small);

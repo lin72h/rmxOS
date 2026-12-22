@@ -438,6 +438,8 @@ fn packedSize(k: Capture, d: O) u64 {
     if (c.mach_msg(h, c.MACH_RCV_MSG | c.MACH_RCV_TIMEOUT, 0, wire.len, k.port, 2000, 0) != 0) return 0;
     const complex = (h.msgh_bits & c.MACH_MSGH_BITS_COMPLEX) != 0;
     const size = std.mem.readInt(u64, wire[@intCast(if (complex) REQUEST - 16 else ORDINARY - 16)..][0..8], .little);
+    // It plays the client's peer, which keeps a right to the client's port.
+    h.msgh_remote_port = 0;
     c.mach_msg_destroy(h);
     return size;
 }

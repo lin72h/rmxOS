@@ -2657,7 +2657,12 @@ fn fdAfterInterruptedSend(_: [*c]const c.atf_tc_t) callconv(.c) void {
     // Warm-up: one plain dictionary through the client, read from the port.
     send(conn, dict(66, 0));
     fact(case, "warmup_received", 0, @bitCast(@as(i64, receiveWire(port, 2000))));
-    c.mach_msg_destroy(@ptrCast(&wire));
+    // The case keeps the message's right to the client's port, as a peer
+    // would, so that an INTERRUPTED here can only be the send's (op-144).
+    const warm: *c.mach_msg_header_t = @ptrCast(&wire);
+    const client_port = warm.msgh_remote_port;
+    warm.msgh_remote_port = 0;
+    c.mach_msg_destroy(warm);
     barrier(conn);
     const empty = queued(port);
     fact(case, "queue_status", 0, @bitCast(@as(i64, empty.rc)));
@@ -2745,6 +2750,7 @@ fn fdAfterInterruptedSend(_: [*c]const c.atf_tc_t) callconv(.c) void {
     const end_files = filesBack(case, "sender_descriptors_back", &before);
     fact(case, "sender_descriptor_count", files_start.no, end_files);
     fact(case, "send_interrupted", 0, quiet_events.tally(INTERRUPTED));
+    if (client_port != 0) _ = c.mach_port_deallocate(c.mach_task_self(), client_port);
     closePipe(x);
     retire(conn);
     retire(l);

@@ -490,7 +490,6 @@ fn anonymousListenerPeer(_: [*c]const c.atf_tc_t) callconv(.c) void {
     need(ca != null, "connection from the refusing listener's endpoint");
     xpc_release(ea);
     const local = onlyNew(&before, &after) orelse c.atf_tc_fail("setup: one new port for the connection");
-    const own = refs(local, c.MACH_PORT_RIGHT_SEND);
     setHandler(ca, &recordInto, refused_client, newEnd("refused_client"));
     xpc_connection_resume(la);
     xpc_connection_resume(ca);
@@ -499,8 +498,9 @@ fn anonymousListenerPeer(_: [*c]const c.atf_tc_t) callconv(.c) void {
     const disposed = heard and refuse.listener_events.first() == PEER and waitMs(&refuse.finalized, 3000);
     fact(case, "refuse_listener_first_event", PEER, if (heard) refuse.listener_events.first() else NONE);
     fact(case, "refused_peer_disposed", 1, @intFromBool(disposed));
-    // The send right the message carried for replies was the peer's to drop.
-    fact(case, "refused_reply_right_released", own, settleRefs(local, c.MACH_PORT_RIGHT_SEND, own, 3000));
+    // The send right the message carried for replies was the peer's to drop,
+    // and an active client keeps none of its own (op-144).
+    fact(case, "refused_reply_right_released", 0, settleRefs(local, c.MACH_PORT_RIGHT_SEND, 0, 3000));
     fact(case, "refused_peer_events", 0, refuse.peer_events.count());
     fact(case, "refuse_listener_events", 1, refuse.listener_events.count());
     conclude(case);
