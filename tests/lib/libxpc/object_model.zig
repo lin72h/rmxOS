@@ -67,6 +67,7 @@ extern const _dispatch_data_empty: u8;
 extern const _xpc_type_connection: u8;
 extern const _xpc_type_dictionary: u8;
 extern const _xpc_type_data: u8;
+extern const _xpc_type_array: u8;
 extern var _NSConcreteGlobalBlock: [32]?*anyopaque;
 const Descriptor = extern struct { reserved: c_ulong, size: c_ulong };
 const Block = extern struct {
@@ -337,6 +338,34 @@ pub fn dispatchData() !void {
     try check("and at the receiver", holds(c.xpc_dictionary_get_value(r, "joined"), "first second"));
     c.xpc_release(r);
 }
+// Apple's names that rmxOS lacked (op-128), found by name, so a library
+// without one fails here and not at the program's link.
+extern const _xpc_type_error: u8;
+pub fn laterNames() !void {
+    const raw = c.dlsym(c.RTLD_DEFAULT, "xpc_array_create_empty");
+    try check("xpc_array_create_empty exists", raw != null);
+    const create: *const fn () callconv(.c) O = @ptrCast(@alignCast(raw.?));
+    const a = create();
+    try check("an array", a != null and isType(a, &_xpc_type_array));
+    try check("with no values", c.xpc_array_get_count(a) == 0);
+    c.xpc_array_set_uint64(a, c.XPC_ARRAY_APPEND, 7);
+    try check("that takes one", c.xpc_array_get_count(a) == 1 and c.xpc_array_get_uint64(a, 0) == 7);
+    c.xpc_release(a);
+    var seen: [2]O = undefined;
+    for ([_][*:0]const u8{ "_xpc_error_termination_imminent", "_xpc_error_peer_code_signing_requirement" }, &seen) |name, *slot| {
+        const e: O = c.dlsym(c.RTLD_DEFAULT, name);
+        std.debug.print("object_model laterNames symbol={s} present={}\n", .{ name, e != null });
+        try check("the error object exists", e != null);
+        try check("is an error", isType(e, &_xpc_type_error));
+        _ = c.xpc_retain(e);
+        c.xpc_release(e);
+        c.xpc_release(e);
+        const text = c.xpc_dictionary_get_string(e, "XPCErrorDescription");
+        try check("has a description", text != null and text[0] != 0);
+        slot.* = e;
+    }
+    try check("the two differ", seen[0] != seen[1] and !c.xpc_equal(seen[0], seen[1]));
+}
 // rmxOS has no entitlements: NULL for any key and token. launchd's
 // xpc_process_attach refuses a caller whose attach entitlement is NULL
 // (EPERM). Its caller, xpc_process_demux, is itself called by nothing: launchd
@@ -509,6 +538,9 @@ test "emptyData" {
 test "dispatchData" {
     try dispatchData();
 }
+test "laterNames" {
+    try laterNames();
+}
 test "noEntitlements" {
     try noEntitlements();
 }
@@ -532,8 +564,8 @@ const atf = if (builtin.is_test) struct {} else @cImport({
     @cInclude("atf-c.h");
 });
 extern fn atf_tp_main(c_int, [*c][*c]u8, *const fn ([*c]atf.atf_tp_t) callconv(.c) atf.atf_error_t) c_int;
-const names = [_][*:0]const u8{ "retainedChild", "sharedSlots", "replaceRemove", "inputCopies", "stringBufferIndependence", "booleanConstants", "emptyData", "dispatchData", "noEntitlements", "temporaryBalance", "deepCopy", "valueEquality", "floatingEquality", "resourceCopies" };
-const functions = [_]*const fn () anyerror!void{ &retainedChild, &sharedSlots, &replaceRemove, &inputCopies, &stringBufferIndependence, &booleanConstants, &emptyData, &dispatchData, &noEntitlements, &temporaryBalance, &deepCopy, &valueEquality, &floatingEquality, &resourceCopies };
+const names = [_][*:0]const u8{ "retainedChild", "sharedSlots", "replaceRemove", "inputCopies", "stringBufferIndependence", "booleanConstants", "emptyData", "dispatchData", "laterNames", "noEntitlements", "temporaryBalance", "deepCopy", "valueEquality", "floatingEquality", "resourceCopies" };
+const functions = [_]*const fn () anyerror!void{ &retainedChild, &sharedSlots, &replaceRemove, &inputCopies, &stringBufferIndependence, &booleanConstants, &emptyData, &dispatchData, &laterNames, &noEntitlements, &temporaryBalance, &deepCopy, &valueEquality, &floatingEquality, &resourceCopies };
 var cases: if (builtin.is_test) void else [names.len]atf.atf_tc_t = undefined;
 fn body(t: [*c]const atf.atf_tc_t) callconv(.c) void {
     _ = c.alarm(15);

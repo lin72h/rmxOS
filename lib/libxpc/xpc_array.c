@@ -77,6 +77,13 @@ xpc_array_element_value(struct xpc_object *element)
 }
 
 xpc_object_t
+xpc_array_create_empty(void)
+{
+
+	return (xpc_array_create(NULL, 0));
+}
+
+xpc_object_t
 xpc_array_create(const xpc_object_t *objects, size_t count)
 {
 	struct xpc_object *xo;

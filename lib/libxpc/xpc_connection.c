@@ -677,6 +677,66 @@ xpc_connection_get_guid(xpc_connection_t xconn)
 	return (conn->xc_remote_guid);
 }
 
+gid_t
+xpc_connection_get_egid(xpc_connection_t xconn)
+{
+
+	return (xpc_connection_get_guid(xconn));
+}
+
+/*
+ * What a peer must be signed as. rmxOS has no code signing to check, so each
+ * of these refuses and leaves the connection as it was: the caller must not
+ * take the peer for a checked one.
+ */
+int
+xpc_connection_set_peer_code_signing_requirement(xpc_connection_t xconn __unused,
+    const char *requirement __unused)
+{
+
+	return (ENOTSUP);
+}
+
+int
+xpc_connection_set_peer_entitlement_exists_requirement(xpc_connection_t xconn __unused,
+    const char *entitlement __unused)
+{
+
+	return (ENOTSUP);
+}
+
+int
+xpc_connection_set_peer_entitlement_matches_value_requirement(xpc_connection_t xconn __unused,
+    const char *entitlement __unused, xpc_object_t value __unused)
+{
+
+	return (ENOTSUP);
+}
+
+int
+xpc_connection_set_peer_team_identity_requirement(xpc_connection_t xconn __unused,
+    const char *signing_identifier __unused)
+{
+
+	return (ENOTSUP);
+}
+
+int
+xpc_connection_set_peer_platform_identity_requirement(xpc_connection_t xconn __unused,
+    const char *signing_identifier __unused)
+{
+
+	return (ENOTSUP);
+}
+
+int
+xpc_connection_set_peer_lightweight_code_requirement(xpc_connection_t xconn __unused,
+    xpc_object_t requirement __unused)
+{
+
+	return (ENOTSUP);
+}
+
 pid_t
 xpc_connection_get_pid(xpc_connection_t xconn)
 {

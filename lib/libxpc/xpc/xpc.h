@@ -1149,6 +1149,19 @@ xpc_object_t
 xpc_array_create(const xpc_object_t *objects, size_t count);
 
 /*!
+ * @function xpc_array_create_empty
+ *
+ * @abstract
+ * Creates an XPC object representing an array with no values.
+ *
+ * @result
+ * The new array object.
+ */
+XPC_EXPORT XPC_MALLOC XPC_RETURNS_RETAINED XPC_WARN_RESULT
+xpc_object_t
+xpc_array_create_empty(void);
+
+/*!
  * @function xpc_array_set_value
  *
  * @abstract

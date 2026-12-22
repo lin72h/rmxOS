@@ -53,6 +53,7 @@ extern fn xpc_connection_send_message(O, O) void;
 extern fn xpc_connection_send_message_with_reply(O, O, O, ?*anyopaque) void;
 extern fn xpc_connection_send_barrier(O, *const anyopaque) void;
 extern fn xpc_connection_get_pid(O) c.pid_t;
+extern fn xpc_connection_get_euid(O) c.uid_t;
 extern fn xpc_dictionary_create(O, O, usize) O;
 extern fn xpc_dictionary_create_reply(O) O;
 extern fn xpc_dictionary_set_uint64(O, [*:0]const u8, u64) void;
@@ -1203,6 +1204,13 @@ const barrier_descriptor = Descriptor{ .reserved = 0, .size = @sizeOf(BarrierBlo
 fn sent(_: *const BarrierBlock) callconv(.c) void {
     c._exit(0);
 }
+// By name: a library that only declares xpc_connection_get_egid then fails a
+// fact and not the program's link.
+fn egidOf(conn: O) u64 {
+    const raw = c.dlsym(c.RTLD_DEFAULT, "xpc_connection_get_egid") orelse return NONE;
+    const get: *const fn (O) callconv(.c) c.gid_t = @ptrCast(@alignCast(raw));
+    return get(conn);
+}
 fn declaredRequest(_: ?*anyopaque, peer: O, request: O) callconv(.c) void {
     if (xpc_get_type(request) != @as(?*const anyopaque, @ptrCast(&_xpc_type_dictionary))) return;
     if (xpc_dictionary_get_uint64(request, "exit") == 1) c._exit(0);
@@ -1212,6 +1220,11 @@ fn declaredRequest(_: ?*anyopaque, peer: O, request: O) callconv(.c) void {
     }
     const reply = xpc_dictionary_create_reply(request) orelse c._exit(91);
     xpc_dictionary_set_uint64(reply, "value", 42);
+    if (xpc_dictionary_get_uint64(request, "peerIds") == 1) {
+        xpc_dictionary_set_uint64(reply, "egid", egidOf(peer));
+        xpc_dictionary_set_uint64(reply, "euid", xpc_connection_get_euid(peer));
+        xpc_dictionary_set_uint64(reply, "pid", @intCast(xpc_connection_get_pid(peer)));
+    }
     xpc_connection_send_message(peer, reply);
     xpc_release(reply);
     if (xpc_dictionary_get_uint64(request, "replyThenExit") == 1) {
@@ -1282,6 +1295,57 @@ fn declaredServiceExit(_: [*c]const c.atf_tc_t) callconv(.c) void {
 }
 fn replyThenExit(_: [*c]const c.atf_tc_t) callconv(.c) void {
     declaredCase("replyThenExit", true);
+}
+
+// ---- peerIds -------------------------------------------------------------------
+
+// The declared job is the server, as root with egid 0; this process is its
+// client and takes another egid first. Each side reads the other's ids.
+const CLIENT_EGID: c.gid_t = 65534;
+const PeerIds = struct { done: c.sem_t = undefined, code: u64 = NONE, egid: u64 = NONE, euid: u64 = NONE, pid: u64 = NONE };
+var peer_ids: PeerIds = undefined;
+fn peerIdsReply(_: ?*anyopaque, _: O, reply: O) callconv(.c) void {
+    peer_ids.code = eventCode(reply);
+    if (peer_ids.code < INVALID) {
+        peer_ids.egid = xpc_dictionary_get_uint64(reply, "egid");
+        peer_ids.euid = xpc_dictionary_get_uint64(reply, "euid");
+        peer_ids.pid = xpc_dictionary_get_uint64(reply, "pid");
+    }
+    _ = c.sem_post(&peer_ids.done);
+}
+fn peerIds(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    const case = "peerIds";
+    library(case);
+    startJob();
+    peer_ids = .{};
+    need(c.sem_init(&peer_ids.done, 0, 0) == 0, "reply semaphore");
+    job_events.init();
+    const own = c.getegid();
+    need(own != CLIENT_EGID and c.setegid(CLIENT_EGID) == 0, "the client's own egid");
+    const queue = dispatch_queue_create("op128.ids.client", null);
+    const conn = xpc_connection_create_mach_service(&job_name, queue, 0);
+    need(conn != null, "declared service client");
+    setHandler(conn, &recordInto, &job_events, newEnd("declared_client"));
+    xpc_connection_resume(conn);
+    const request = message(1);
+    xpc_dictionary_set_uint64(request, "peerIds", 1);
+    const callback = block(&peerIdsReply, null, null, null);
+    xpc_connection_send_message_with_reply(conn, request, null, callback);
+    _Block_release(callback);
+    xpc_release(request);
+    const replied = waitMs(&peer_ids.done, 2 * LIMIT_MS);
+    fact(case, "reply", 42, if (replied) peer_ids.code else NONE);
+    fact(case, "client_egid_at_server", CLIENT_EGID, peer_ids.egid);
+    fact(case, "client_euid_at_server", c.geteuid(), peer_ids.euid);
+    fact(case, "client_pid_at_server", @intCast(c.getpid()), peer_ids.pid);
+    fact(case, "server_egid_at_client", 0, egidOf(conn));
+    need(c.setegid(own) == 0, "the egid restored");
+    xpc_connection_cancel(conn);
+    xpc_release(conn);
+    dispatch_release(queue);
+    finalEvents(case);
+    removeJob();
+    conclude(case);
 }
 
 const QueueReply = struct {
@@ -1362,10 +1426,10 @@ fn declaredHead(t: [*c]c.atf_tc_t) callconv(.c) void {
     head(t);
     _ = c.atf_tc_set_md_var(t, "require.user", "%s", "root");
 }
-var cases: [10]c.atf_tc_t = undefined;
+var cases: [11]c.atf_tc_t = undefined;
 fn add(tp: [*c]c.atf_tp_t) callconv(.c) c.atf_error_t {
-    const ids = [_][*:0]const u8{ "unrepliedRequestInterrupted_released", "unrepliedRequestInterrupted_exit", "unexpectedDescriptorReleased", "replyPortsReleased", "replyAfterCancel", "claimedReplyBeforeCancel", "declaredServiceExit", "replyThenExit", "replyQueueIsCurrent", "defaultReplyDoesNotHoldTheConnection" };
-    const bodies = [_]*const fn ([*c]const c.atf_tc_t) callconv(.c) void{ &unrepliedReleased, &unrepliedExit, &unexpectedDescriptorReleased, &replyPortsReleased, &replyAfterCancel, &claimedReplyBeforeCancel, &declaredServiceExit, &replyThenExit, &replyQueueIsCurrent, &defaultReplyDoesNotHoldTheConnection };
+    const ids = [_][*:0]const u8{ "unrepliedRequestInterrupted_released", "unrepliedRequestInterrupted_exit", "unexpectedDescriptorReleased", "replyPortsReleased", "replyAfterCancel", "claimedReplyBeforeCancel", "declaredServiceExit", "replyThenExit", "replyQueueIsCurrent", "defaultReplyDoesNotHoldTheConnection", "peerIds" };
+    const bodies = [_]*const fn ([*c]const c.atf_tc_t) callconv(.c) void{ &unrepliedReleased, &unrepliedExit, &unexpectedDescriptorReleased, &replyPortsReleased, &replyAfterCancel, &claimedReplyBeforeCancel, &declaredServiceExit, &replyThenExit, &replyQueueIsCurrent, &defaultReplyDoesNotHoldTheConnection, &peerIds };
     for (&cases, ids, bodies, 0..) |*tc, id, body, i| {
         const metadata = if (i < 6) &head else &declaredHead;
         var err = c.atf_tc_init(tc, id, metadata, body, null, c.atf_tp_get_config(tp));

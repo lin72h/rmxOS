@@ -36,6 +36,7 @@ const c = @cImport({
     @cInclude("sys/sysctl.h");
     @cInclude("sys/user.h");
     @cInclude("dlfcn.h");
+    @cInclude("errno.h");
     @cInclude("pthread.h");
     @cInclude("semaphore.h");
     @cInclude("stdio.h");
@@ -1046,6 +1047,49 @@ fn barrierCancelled(_: [*c]const c.atf_tc_t) callconv(.c) void {
     conclude(case);
 }
 
+// ---- peerRequirementsRefused ---------------------------------------------------
+
+// rmxOS has no code signing: each setter answers ENOTSUP and sets nothing, so
+// the connection works as before. They are found by name, so a library without
+// one fails a fact here and not the program's link.
+fn setter(comptime F: type, name: [*:0]const u8) ?F {
+    return @ptrCast(@alignCast(c.dlsym(c.RTLD_DEFAULT, name) orelse return null));
+}
+fn refused(case: [*:0]const u8, name: [*:0]const u8, rc: ?c_int) void {
+    fact(case, name, c.ENOTSUP, if (rc) |r| @intCast(r) else NONE);
+}
+var refused_serve: Listen = undefined;
+var refused_events: Events = undefined;
+var refused_replies: Events = undefined;
+fn peerRequirementsRefused(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    const case = "peerRequirementsRefused";
+    library(case);
+    const p = servedPair(&refused_serve, &refused_events);
+    const S = ?[*:0]const u8;
+    const OfString = *const fn (O, S) callconv(.c) c_int;
+    const OfValue = *const fn (O, S, O) callconv(.c) c_int;
+    const OfObject = *const fn (O, O) callconv(.c) c_int;
+    const prefix = "xpc_connection_set_peer_";
+    const value = message(1);
+    inline for (.{ .{ "code_signing_requirement", "anchor apple" }, .{ "entitlement_exists_requirement", "org.rmxos.absent" }, .{ "team_identity_requirement", "org.rmxos.peer" }, .{ "team_identity_requirement", null }, .{ "platform_identity_requirement", "org.rmxos.peer" }, .{ "platform_identity_requirement", null } }) |x| {
+        const f = setter(OfString, prefix ++ x[0]);
+        refused(case, x[0], if (f) |g| g(p.client, x[1]) else null);
+    }
+    const matches = setter(OfValue, prefix ++ "entitlement_matches_value_requirement");
+    refused(case, "entitlement_matches_value_requirement", if (matches) |g| g(p.client, "org.rmxos.absent", value) else null);
+    const lightweight = setter(OfObject, prefix ++ "lightweight_code_requirement");
+    refused(case, "lightweight_code_requirement", if (lightweight) |g| g(p.client, value) else null);
+    xpc_release(value);
+    refused_replies.init();
+    xpc_connection_resume(p.client);
+    sendWithReply(p.client, 128, &refused_replies);
+    fact(case, "reply_value", 129, if (refused_replies.waitFor(1, 3000)) refused_replies.first() else NONE);
+    fact(case, "client_events", 0, refused_events.count());
+    retire(p);
+    finalEvents(case);
+    conclude(case);
+}
+
 extern fn atf_tp_main(c_int, [*c][*c]u8, *const fn ([*c]c.atf_tp_t) callconv(.c) c.atf_error_t) c_int;
 fn shortHead(t: [*c]c.atf_tc_t) callconv(.c) void {
     _ = c.atf_tc_set_md_var(t, "timeout", "%s", "20");
@@ -1053,11 +1097,11 @@ fn shortHead(t: [*c]c.atf_tc_t) callconv(.c) void {
 fn longHead(t: [*c]c.atf_tc_t) callconv(.c) void {
     _ = c.atf_tc_set_md_var(t, "timeout", "%s", "30");
 }
-var cases: [9]c.atf_tc_t = undefined;
+var cases: [10]c.atf_tc_t = undefined;
 fn add(tp: [*c]c.atf_tp_t) callconv(.c) c.atf_error_t {
-    const names = [_][*:0]const u8{ "anonymousListenerPeer", "endpointOwnsRight", "deadEndpointInvalid", "heldConnectionReleases", "cancelledConnectionReleases", "nullEndpointInvalid", "barrierOrder", "barrierBeforeActivation", "barrierCancelled" };
-    const bodies = [_]*const fn ([*c]const c.atf_tc_t) callconv(.c) void{ &anonymousListenerPeer, &endpointOwnsRight, &deadEndpointInvalid, &heldConnectionReleases, &cancelledConnectionReleases, &nullEndpointInvalid, &barrierOrder, &barrierBeforeActivation, &barrierCancelled };
-    const heads = [_]*const fn ([*c]c.atf_tc_t) callconv(.c) void{ &shortHead, &shortHead, &shortHead, &longHead, &longHead, &shortHead, &shortHead, &shortHead, &shortHead };
+    const names = [_][*:0]const u8{ "anonymousListenerPeer", "endpointOwnsRight", "deadEndpointInvalid", "heldConnectionReleases", "cancelledConnectionReleases", "nullEndpointInvalid", "barrierOrder", "barrierBeforeActivation", "barrierCancelled", "peerRequirementsRefused" };
+    const bodies = [_]*const fn ([*c]const c.atf_tc_t) callconv(.c) void{ &anonymousListenerPeer, &endpointOwnsRight, &deadEndpointInvalid, &heldConnectionReleases, &cancelledConnectionReleases, &nullEndpointInvalid, &barrierOrder, &barrierBeforeActivation, &barrierCancelled, &peerRequirementsRefused };
+    const heads = [_]*const fn ([*c]c.atf_tc_t) callconv(.c) void{ &shortHead, &shortHead, &shortHead, &longHead, &longHead, &shortHead, &shortHead, &shortHead, &shortHead, &shortHead };
     for (&cases, names, bodies, heads) |*tc, name, body, head| {
         var err = c.atf_tc_init(tc, name, head, body, null, c.atf_tp_get_config(tp));
         if (c.atf_is_error(err)) return err;

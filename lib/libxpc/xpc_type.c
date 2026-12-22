@@ -120,6 +120,65 @@ const struct _xpc_dictionary_s _xpc_error_connection_invalid = {
 	.xo_audit_token = NULL,
 };
 
+/*
+ * Nothing delivers these two yet. They exist so that a program that compares
+ * an event with them links, and finds that no event is either.
+ */
+static const struct xpc_object xpc_error_termination_imminent_desc = {
+	.xo_xpc_type = _XPC_TYPE_STRING,
+	.xo_flags = _XPC_GLOBAL_OBJECT_FLAG,
+	.xo_refcnt = (uint32_t)-1,
+	.xo_size = sizeof("Termination imminent") - 1,
+	.xo_u.str = "Termination imminent",
+	.xo_audit_token = NULL,
+};
+
+static struct xpc_dict_pair xpc_error_termination_imminent_pair = {
+	.key = "XPCErrorDescription",
+	.value = __DECONST(struct xpc_object *,
+	    &xpc_error_termination_imminent_desc),
+	.xo_link.tqe_next = NULL,
+	.xo_link.tqe_prev = NULL,
+};
+
+const struct _xpc_dictionary_s _xpc_error_termination_imminent = {
+	.xo_xpc_type = _XPC_TYPE_ERROR,
+	.xo_flags = _XPC_GLOBAL_OBJECT_FLAG,
+	.xo_refcnt = (uint32_t)-1,
+	.xo_size = 1,
+	.xo_u.dict.tqh_first = &xpc_error_termination_imminent_pair,
+	.xo_u.dict.tqh_last =
+	    &xpc_error_termination_imminent_pair.xo_link.tqe_next,
+	.xo_audit_token = NULL,
+};
+
+static const struct xpc_object xpc_error_peer_code_signing_requirement_desc = {
+	.xo_xpc_type = _XPC_TYPE_STRING,
+	.xo_flags = _XPC_GLOBAL_OBJECT_FLAG,
+	.xo_refcnt = (uint32_t)-1,
+	.xo_size = sizeof("Peer code signing requirement not met") - 1,
+	.xo_u.str = "Peer code signing requirement not met",
+	.xo_audit_token = NULL,
+};
+
+static struct xpc_dict_pair xpc_error_peer_code_signing_requirement_pair = {
+	.key = "XPCErrorDescription",
+	.value = __DECONST(struct xpc_object *,
+	    &xpc_error_peer_code_signing_requirement_desc),
+	.xo_link.tqe_next = NULL,
+	.xo_link.tqe_prev = NULL,
+};
+
+const struct _xpc_dictionary_s _xpc_error_peer_code_signing_requirement = {
+	.xo_xpc_type = _XPC_TYPE_ERROR,
+	.xo_flags = _XPC_GLOBAL_OBJECT_FLAG,
+	.xo_refcnt = (uint32_t)-1,
+	.xo_size = 1,
+	.xo_u.dict.tqh_first = &xpc_error_peer_code_signing_requirement_pair,
+	.xo_u.dict.tqh_last =
+	    &xpc_error_peer_code_signing_requirement_pair.xo_link.tqe_next,
+	.xo_audit_token = NULL,
+};
 
 /* The two booleans: every boolean object is one of them. */
 struct _xpc_bool_s {

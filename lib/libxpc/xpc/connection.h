@@ -71,12 +71,25 @@ const struct _xpc_dictionary_s _xpc_error_connection_invalid;
  *
  * This error will only be delivered to peer connections received through a
  * listener or the xpc_main() event handler.
+ *
+ * Nothing on rmxOS delivers this error yet.
  */
 #define XPC_ERROR_TERMINATION_IMMINENT \
 	XPC_GLOBAL_OBJECT(_xpc_error_termination_imminent)
 __OSX_AVAILABLE_STARTING(__MAC_10_7, __IPHONE_5_0)
 XPC_EXPORT
 const struct _xpc_dictionary_s _xpc_error_termination_imminent;
+
+/*!
+ * @constant XPC_ERROR_PEER_CODE_SIGNING_REQUIREMENT
+ * Says that the peer does not meet a requirement set with one of the
+ * xpc_connection_set_peer_*_requirement() functions. rmxOS has no code signing
+ * and refuses to set one, so nothing delivers this error yet.
+ */
+#define XPC_ERROR_PEER_CODE_SIGNING_REQUIREMENT \
+	XPC_GLOBAL_OBJECT(_xpc_error_peer_code_signing_requirement)
+XPC_EXPORT
+const struct _xpc_dictionary_s _xpc_error_peer_code_signing_requirement;
 
 /*!
  * @constant XPC_CONNECTION_MACH_SERVICE_LISTENER
@@ -739,6 +752,58 @@ XPC_EXPORT XPC_NONNULL1
 void
 xpc_connection_set_finalizer_f(xpc_connection_t connection,
 	xpc_finalizer_t finalizer);
+
+/*!
+ * @group Peer requirements
+ * What the program at the other end of a connection must be signed as.
+ *
+ * rmxOS has no code signing, so there is nothing to check a peer against.
+ * Each function below sets nothing and returns ENOTSUP. A program that needs
+ * its peer checked must treat that as a failure and not use the connection.
+ *
+ * xpc_connection_set_peer_code_signing_requirement: a requirement written in
+ * the code signing requirement language.
+ * xpc_connection_set_peer_entitlement_exists_requirement: the peer has the
+ * named entitlement.
+ * xpc_connection_set_peer_entitlement_matches_value_requirement: the peer has
+ * the named entitlement with the given value.
+ * xpc_connection_set_peer_team_identity_requirement: the peer is signed by the
+ * caller's team and, unless it is NULL, with the given signing identifier.
+ * xpc_connection_set_peer_platform_identity_requirement: the peer is part of
+ * the operating system and, unless it is NULL, has the given signing
+ * identifier.
+ * xpc_connection_set_peer_lightweight_code_requirement: a requirement encoded
+ * as a dictionary.
+ */
+XPC_EXPORT XPC_NONNULL_ALL XPC_WARN_RESULT
+int
+xpc_connection_set_peer_code_signing_requirement(
+	xpc_connection_t connection, const char *requirement);
+
+XPC_EXPORT XPC_NONNULL_ALL XPC_WARN_RESULT
+int
+xpc_connection_set_peer_entitlement_exists_requirement(
+	xpc_connection_t connection, const char *entitlement);
+
+XPC_EXPORT XPC_NONNULL_ALL XPC_WARN_RESULT
+int
+xpc_connection_set_peer_entitlement_matches_value_requirement(
+	xpc_connection_t connection, const char *entitlement, xpc_object_t value);
+
+XPC_EXPORT XPC_NONNULL1 XPC_WARN_RESULT
+int
+xpc_connection_set_peer_team_identity_requirement(
+	xpc_connection_t connection, const char *signing_identifier);
+
+XPC_EXPORT XPC_NONNULL1 XPC_WARN_RESULT
+int
+xpc_connection_set_peer_platform_identity_requirement(
+	xpc_connection_t connection, const char *signing_identifier);
+
+XPC_EXPORT XPC_NONNULL_ALL XPC_WARN_RESULT
+int
+xpc_connection_set_peer_lightweight_code_requirement(
+	xpc_connection_t connection, xpc_object_t requirement);
 
 __END_DECLS
 
