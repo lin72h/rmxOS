@@ -1139,7 +1139,8 @@ _Static_assert(sizeof(struct xpc_note) < offsetof(struct xpc_message, data),
 
 /*
  * Send the note id to client. The caller keeps its right. Without room on the
- * client's port this waits timeout milliseconds at most. False: not sent.
+ * client's port this waits timeout milliseconds at most, or for as long as it
+ * takes with XPC_PIPE_NOTE_WAIT. False: not sent.
  */
 __private_extern__ bool
 xpc_pipe_send_note(mach_port_t client, mach_msg_id_t id, uint64_t number,
@@ -1154,7 +1155,8 @@ xpc_pipe_send_note(mach_port_t client, mach_msg_id_t id, uint64_t number,
 	note.header.msgh_remote_port = client;
 	note.header.msgh_id = id;
 	note.number = number;
-	kr = mach_msg(&note.header, MACH_SEND_MSG | MACH_SEND_TIMEOUT,
+	kr = mach_msg(&note.header, MACH_SEND_MSG |
+	    (timeout != XPC_PIPE_NOTE_WAIT ? MACH_SEND_TIMEOUT : 0),
 	    sizeof(note), 0, MACH_PORT_NULL, timeout, MACH_PORT_NULL);
 	if (kr == KERN_SUCCESS)
 		return (true);

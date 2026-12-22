@@ -211,8 +211,15 @@ struct xpc_connection {
 	uint64_t		xc_over;
 	uint64_t		xc_opened;
 	mach_port_mscount_t	xc_first_make;
-	/* A listener's peer: its client's number, with its mark; 0, none. */
+	/*
+	 * A listener's peer (xpc_connection_part): its client's number, with
+	 * its mark, or 0, none; whether something with a right to the peer's
+	 * port has reached the client; whether the peer has said its last.
+	 * The last two change on its send queue alone.
+	 */
 	uint64_t		xc_client_number;
+	bool			xc_told;
+	bool			xc_parted;
 	uid_t			xc_remote_euid;
 	gid_t			xc_remote_guid;
 	pid_t			xc_remote_pid;
@@ -308,6 +315,8 @@ __private_extern__ int xpc_pipe_send_reply(xpc_object_t obj, mach_port_t sonce,
 #define XPC_PIPE_NO_SENDERS	(-1)
 /* It read an XPC_PIPE_PEER_GONE_ID note; *id is its number. */
 #define XPC_PIPE_PEER_GONE	(-2)
+/* xpc_pipe_send_note()'s timeout for a client that is sure to make room. */
+#define XPC_PIPE_NOTE_WAIT	((mach_msg_timeout_t)-1)
 __private_extern__ bool xpc_pipe_send_note(mach_port_t client,
     mach_msg_id_t id, uint64_t number, mach_msg_timeout_t timeout);
 __private_extern__ int xpc_pipe_receive(mach_port_t local, mach_port_t *remote,

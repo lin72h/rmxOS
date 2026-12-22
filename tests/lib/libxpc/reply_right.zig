@@ -2101,8 +2101,71 @@ fn refusedSendNewPeer(_: [*c]const c.atf_tc_t) callconv(.c) void {
 
 // The cancel comes from another thread while the listener takes nothing.
 var held_gate: Gate = .{};
+fn cancelWhileListenerHeld(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    const case = "cancelWhileListenerHeld";
+    library(case);
+    const a = turnedAnonymous(case, 0, false);
+    const e = &turned_events[0];
+    sendWithReply(a.client, 2, &turned_replies[0]);
+    fact(case, "answer", 3, if (turned_replies[0].waitFor(1, LIMIT_MS)) turned_replies[0].first() else NONE);
+    initGate(&held_gate);
+    dispatch_async_f(turned_listener_queue, &held_gate, &blockQueue);
+    need(waitMs(&held_gate.entered, LIMIT_MS), "the listener's queue is held");
+    sendValue(a.client, 200);
+    awaitOut(a.client);
+    xpc_connection_cancel(turn.accepted[0]);
+    const told = e.waitFor(1, 1000);
+    fact(case, "told_while_held", 1, @intFromBool(told));
+    _ = c.sem_post(&held_gate.release);
+    oneInterruption(case, "client", e, told);
+    fact(case, "peers", 1, load(&turn.peers));
+    fact(case, "delivered", 1, load(&turn.served));
+    retireTurned(a);
+    finalEvents(case);
+    conclude(case);
+}
+
 // The client's port has no room when its peer is cancelled.
 var full_gate: Gate = .{};
+fn cancelOnFullPort(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    const case = "cancelOnFullPort";
+    library(case);
+    turned_target = dispatch_queue_create("op171.full", null);
+    const a = turnedAnonymous(case, 1, false);
+    const e = &turned_events[0];
+    need(a.port != 0, "the client's port");
+    initGate(&full_gate);
+    dispatch_async_f(turned_target, &full_gate, &blockQueue);
+    need(waitMs(&full_gate.entered, LIMIT_MS), "the client's queue is held");
+    var filled: u64 = 0;
+    while (filled < 100) : (filled += 1) {
+        var h = std.mem.zeroes(c.mach_msg_header_t);
+        h.msgh_bits = c.MACH_MSGH_BITS(c.MACH_MSG_TYPE_MAKE_SEND, 0);
+        h.msgh_size = @sizeOf(c.mach_msg_header_t);
+        h.msgh_remote_port = a.port;
+        h.msgh_id = 99;
+        if (c.mach_msg(&h, c.MACH_SEND_MSG | c.MACH_SEND_TIMEOUT, h.msgh_size, 0, 0, 0, 0) != 0) {
+            // It comes back with the right that was made for it.
+            if (c.MACH_MSGH_BITS_REMOTE(h.msgh_bits) == c.MACH_MSG_TYPE_PORT_SEND) _ = c.mach_port_deallocate(c.mach_task_self(), h.msgh_remote_port);
+            break;
+        }
+    }
+    _ = c.printf("xpc_b0 case=%s filled=%llu\n", case, filled);
+    fact(case, "port_is_full", 1, @intFromBool(filled > 0 and filled < 100));
+    sendValue(a.client, 1);
+    need(awaitCount(&turn.peers, 1, LIMIT_MS), "the peer was made and cancelled");
+    _ = c.usleep(200_000);
+    fact(case, "events_while_held", 0, e.count());
+    _ = c.sem_post(&full_gate.release);
+    oneInterruption(case, "client", e, e.waitFor(1, LIMIT_MS));
+    sendWithReply(a.client, 4, &turned_replies[0]);
+    fact(case, "next_answer", 5, if (turned_replies[0].waitFor(1, LIMIT_MS)) turned_replies[0].first() else NONE);
+    fact(case, "events_at_end", 1, e.count());
+    retireTurned(a);
+    finalEvents(case);
+    conclude(case);
+}
+
 // Word about a conversation that is over says nothing about the next one. The
 // case sends it by hand; for the current one the same message counts.
 const PEER_GONE_ID = 0x58504302; // XPC_PIPE_PEER_GONE_ID
@@ -2154,6 +2217,34 @@ fn hear(_: ?*anyopaque, _: O, o: O) callconv(.c) void {
     }
 }
 var peer_sender: Sender = undefined;
+fn peerSendsWhileCancelled(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    const case = "peerSendsWhileCancelled";
+    library(case);
+    const a = turnedAnonymous(case, 0, false);
+    heard = .{};
+    setHandler(a.client, &hear, null, newEnd("hearing_client"));
+    sendWithReply(a.client, 2, &turned_replies[0]);
+    fact(case, "answer", 3, if (turned_replies[0].waitFor(1, LIMIT_MS)) turned_replies[0].first() else NONE);
+    // The first handler's End is not in use any more.
+    for (endsMade()) |*x| if (std.mem.eql(u8, std.mem.span(x.label), "anonymous_client")) bump(&x.invalid);
+    peer_sender = .{ .conn = turn.accepted[0] };
+    need(c.pthread_create(&peer_sender.thread, null, &sendWithoutPause, &peer_sender) == 0, "sending thread");
+    need(awaitCount(&heard.messages, 50, 2 * LIMIT_MS), "messages of the peer");
+    xpc_connection_cancel(turn.accepted[0]);
+    const told = awaitCount(&heard.interrupted, 1, 2 * LIMIT_MS);
+    @atomicStore(u64, &peer_sender.stop, 1, .seq_cst);
+    need(c.pthread_join(peer_sender.thread, null) == 0, "sending thread's end");
+    _ = c.usleep(QUIET_AFTER * 1000);
+    fact(case, "told", 1, @intFromBool(told));
+    fact(case, "events", 1, load(&heard.interrupted));
+    fact(case, "messages_after_it", 0, load(&heard.after));
+    fact(case, "invalid", 0, load(&heard.invalid));
+    _ = c.printf("xpc_b0 case=%s messages=%llu\n", case, load(&heard.messages));
+    retireTurned(a);
+    finalEvents(case);
+    conclude(case);
+}
+
 // What a server sent before it cancelled the peer arrives, all of it: ten
 // messages and the reply, and then the cancel, in one handler.
 var farewell: O = null;
@@ -2171,6 +2262,34 @@ fn farewellListener(_: ?*anyopaque, _: O, o: O) callconv(.c) void {
     setHandler(o, &farewellPeer, null, newEnd("farewell_peer"));
     xpc_connection_resume(o);
 }
+fn sentBeforeCancelArrives(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    const case = "sentBeforeCancelArrives";
+    library(case);
+    farewell = xpc_connection_create(null, dispatch_queue_create("op171.farewell", null));
+    setHandler(farewell, &farewellListener, null, newEnd("listener"));
+    xpc_connection_resume(farewell);
+    const ep = xpc_endpoint_create(farewell);
+    const conn = xpc_connection_create_from_endpoint(ep);
+    xpc_release(ep);
+    heard = .{};
+    turned_replies[0].init();
+    setHandler(conn, &hear, null, newEnd("client"));
+    xpc_connection_resume(conn);
+    sendWithReply(conn, 2, &turned_replies[0]);
+    fact(case, "reply", 3, if (turned_replies[0].waitFor(1, LIMIT_MS)) turned_replies[0].first() else NONE);
+    fact(case, "told", 1, @intFromBool(awaitCount(&heard.interrupted, 1, LIMIT_MS)));
+    _ = c.usleep(QUIET_AFTER * 1000);
+    fact(case, "messages", 10, load(&heard.messages));
+    fact(case, "messages_after_the_event", 0, load(&heard.after));
+    fact(case, "events", 1, load(&heard.interrupted));
+    xpc_connection_cancel(conn);
+    xpc_release(conn);
+    xpc_connection_cancel(farewell);
+    xpc_release(farewell);
+    finalEvents(case);
+    conclude(case);
+}
+
 // A thread sends 1, 2, 3 and on for half a second; its first peer is cancelled
 // after a fifth of that. One gap, cut where the client's event handler starts.
 const Burst = struct {
@@ -2716,12 +2835,12 @@ fn againHead(t: [*c]c.atf_tc_t) callconv(.c) void {
     declaredHead(t);
     _ = c.atf_tc_set_md_var(t, "timeout", "%s", "90");
 }
-var cases: [34]c.atf_tc_t = undefined;
+var cases: [38]c.atf_tc_t = undefined;
 fn add(tp: [*c]c.atf_tp_t) callconv(.c) c.atf_error_t {
-    const ids = [_][*:0]const u8{ "unrepliedRequestInterrupted_released", "unrepliedRequestInterrupted_exit", "unexpectedDescriptorReleased", "replyPortsReleased", "replyAfterCancel", "claimedReplyBeforeCancel", "declaredServiceExit", "replyThenExit", "replyQueueIsCurrent", "defaultReplyDoesNotHoldTheConnection", "peerIds", "undeclaredListenerInvalid", "peerTurnedAway", "peerTurnedAwayRequest", "sendAfterInterrupted", "peerCancelledAfterAnswer", "peerCancelledMessageKept", "messagesBehindCancelledPeer", "sendAfterPeerCancelled", "cancelWhileClientSends", "serverExits", "anonymousServerExits", "backlogLostWithPeer", "refusedSendNewPeer", "lateGone", "burstAcrossCancel", "receivedDictionarySentOn", "serviceEndsWithWaiting", "serviceEndsUnserved", "replyThenKilled", "resendFromReplyHandler", "requestRetriedOnce", "olderListener", "olderClient" };
-    const bodies = [_]*const fn ([*c]const c.atf_tc_t) callconv(.c) void{ &unrepliedReleased, &unrepliedExit, &unexpectedDescriptorReleased, &replyPortsReleased, &replyAfterCancel, &claimedReplyBeforeCancel, &declaredServiceExit, &replyThenExit, &replyQueueIsCurrent, &defaultReplyDoesNotHoldTheConnection, &peerIds, &undeclaredListenerInvalid, &peerTurnedAway, &peerTurnedAwayRequest, &sendAfterInterrupted, &peerCancelledAfterAnswer, &peerCancelledMessageKept, &messagesBehindCancelledPeer, &sendAfterPeerCancelled, &cancelWhileClientSends, &serverExits, &anonymousServerExits, &backlogLostWithPeer, &refusedSendNewPeer, &lateGone, &burstAcrossCancel, &receivedDictionarySentOn, &serviceEndsWithWaiting, &serviceEndsUnserved, &replyThenKilled, &resendFromReplyHandler, &requestRetriedOnce, &olderListener, &olderClient };
+    const ids = [_][*:0]const u8{ "unrepliedRequestInterrupted_released", "unrepliedRequestInterrupted_exit", "unexpectedDescriptorReleased", "replyPortsReleased", "replyAfterCancel", "claimedReplyBeforeCancel", "declaredServiceExit", "replyThenExit", "replyQueueIsCurrent", "defaultReplyDoesNotHoldTheConnection", "peerIds", "undeclaredListenerInvalid", "peerTurnedAway", "peerTurnedAwayRequest", "sendAfterInterrupted", "peerCancelledAfterAnswer", "peerCancelledMessageKept", "messagesBehindCancelledPeer", "sendAfterPeerCancelled", "cancelWhileClientSends", "serverExits", "anonymousServerExits", "backlogLostWithPeer", "refusedSendNewPeer", "cancelWhileListenerHeld", "cancelOnFullPort", "lateGone", "peerSendsWhileCancelled", "sentBeforeCancelArrives", "burstAcrossCancel", "receivedDictionarySentOn", "serviceEndsWithWaiting", "serviceEndsUnserved", "replyThenKilled", "resendFromReplyHandler", "requestRetriedOnce", "olderListener", "olderClient" };
+    const bodies = [_]*const fn ([*c]const c.atf_tc_t) callconv(.c) void{ &unrepliedReleased, &unrepliedExit, &unexpectedDescriptorReleased, &replyPortsReleased, &replyAfterCancel, &claimedReplyBeforeCancel, &declaredServiceExit, &replyThenExit, &replyQueueIsCurrent, &defaultReplyDoesNotHoldTheConnection, &peerIds, &undeclaredListenerInvalid, &peerTurnedAway, &peerTurnedAwayRequest, &sendAfterInterrupted, &peerCancelledAfterAnswer, &peerCancelledMessageKept, &messagesBehindCancelledPeer, &sendAfterPeerCancelled, &cancelWhileClientSends, &serverExits, &anonymousServerExits, &backlogLostWithPeer, &refusedSendNewPeer, &cancelWhileListenerHeld, &cancelOnFullPort, &lateGone, &peerSendsWhileCancelled, &sentBeforeCancelArrives, &burstAcrossCancel, &receivedDictionarySentOn, &serviceEndsWithWaiting, &serviceEndsUnserved, &replyThenKilled, &resendFromReplyHandler, &requestRetriedOnce, &olderListener, &olderClient };
     for (&cases, ids, bodies, 0..) |*tc, id, body, i| {
-        const metadata = if (i < 6 and i != 1) &head else if (i >= 27) &againHead else &declaredHead;
+        const metadata = if (i < 6 and i != 1) &head else if (i >= 31) &againHead else &declaredHead;
         var err = c.atf_tc_init(tc, id, metadata, body, null, c.atf_tp_get_config(tp));
         if (c.atf_is_error(err)) return err;
         err = c.atf_tp_add_tc(tp, tc);

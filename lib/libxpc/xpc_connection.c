@@ -110,6 +110,7 @@ static bool xpc_connection_attach(struct xpc_connection *conn);
 static void xpc_connection_release_sends(struct xpc_connection *conn);
 static void xpc_connection_release_rights(struct xpc_connection *conn);
 static void xpc_connection_release_local(mach_port_t port, bool send);
+static void xpc_connection_part(void *context);
 static void xpc_connection_unlist(struct xpc_connection *conn);
 static dispatch_queue_t xpc_connection_reply_queue(struct xpc_connection *conn);
 static bool xpc_send(xpc_connection_t xconn, xpc_object_t message, uint64_t id,
@@ -697,6 +698,9 @@ xpc_connection_cancel(xpc_connection_t connection)
 	conn = connection;
 	if (!xpc_connection_report_cancel(conn))
 		return;
+	if (conn->xc_parent != NULL)
+		dispatch_async_f(conn->xc_send_queue, xpc_retain(conn),
+		    xpc_connection_part);
 	xpc_connection_release_sends(conn);
 	/* The rights go now, or when the last source has detached from them. */
 	if (!xpc_connection_cancel_sources(conn))
@@ -919,8 +923,10 @@ xpc_send(xpc_connection_t xconn, xpc_object_t message, uint64_t id,
 			return (false);
 		local = (xo->xo_flags & _XPC_REPLY_PEER_PORT) != 0 ?
 		    conn->xc_local_port : MACH_PORT_NULL;
-		if (xpc_pipe_send_reply(message, sonce, local, id, &kept) == 0)
+		if (xpc_pipe_send_reply(message, sonce, local, id, &kept) == 0) {
+			conn->xc_told = conn->xc_told || local != MACH_PORT_NULL;
 			return (true);
+		}
 		if (kept)
 			(void)mach_port_deallocate(mach_task_self(), sonce);
 		return (false);
@@ -941,7 +947,7 @@ xpc_send(xpc_connection_t xconn, xpc_object_t message, uint64_t id,
 		if (first)
 			id |= XPC_ID_FIRST;
 	}
-	if (atomic_load_acq_int(&conn->xc_cancelled))
+	if (conn->xc_parent == NULL && atomic_load_acq_int(&conn->xc_cancelled))
 		return (false);
 	kr = xpc_pipe_send_request(message, conn->xc_remote_port,
 	    conn->xc_local_port, id,
@@ -955,6 +961,7 @@ xpc_send(xpc_connection_t xconn, xpc_object_t message, uint64_t id,
 			xpc_connection_lost(conn, number);
 		return (false);
 	}
+	conn->xc_told = true;
 	return (true);
 }
 
@@ -970,7 +977,13 @@ xpc_connection_send_work(void *context)
 	conn = send->xsc_connection;
 	call = send->xsc_call;
 	sent = false;
-	if (!atomic_load_acq_int(&conn->xc_cancelled))
+	/*
+	 * What a server sent before it cancelled the peer goes, and arrives
+	 * before the client is told (xpc_connection_part). A client's messages
+	 * end with its cancel.
+	 */
+	if (conn->xc_parent != NULL ? !conn->xc_parted :
+	    !atomic_load_acq_int(&conn->xc_cancelled))
 		sent = xpc_send(conn, send->xsc_message, send->xsc_id, call);
 	if (call != NULL) {
 		/*
@@ -1344,14 +1357,13 @@ xpc_connection_invoke_event(void *context)
 		Block_release(handler);
 	}
 	if (last) {
-		/* The final event: drop the handler and leave the listener. */
+		/* The final event: drop the handler. */
 		pthread_mutex_lock(&conn->xc_lock);
 		handler = conn->xc_handler;
 		conn->xc_handler = NULL;
 		pthread_mutex_unlock(&conn->xc_lock);
 		if (handler != NULL)
 			Block_release(handler);
-		xpc_connection_unlist(conn);
 	}
 	/* A message's header right goes with its last reference. */
 	xpc_release(event->xec_event);
@@ -1593,7 +1605,41 @@ xpc_connection_release_rights(struct xpc_connection *conn)
 		xpc_connection_drop_rights(conn);
 }
 
-/* After its final event a peer leaves its listener's list. */
+/* How long a server waits for a client in another process that has no room. */
+#define XPC_PART_TIMEOUT_MS	1000
+
+/*
+ * The last thing on a cancelled peer's send queue, behind all that the server
+ * sent and before the peer's rights go: tell the client that this conversation
+ * is over, and leave the listener's list. Until then the listener drops the
+ * client's messages in silence, so that its word does not overtake the peer's.
+ *
+ * A full port of a client in this process is waited for: nothing else tells
+ * that client. Another process needs no wait when something of this peer has
+ * reached it, as it then watches the peer's port, whose death comes next. It is
+ * waited for otherwise, but not for long: it may hang.
+ */
+static void
+xpc_connection_part(void *context)
+{
+	struct xpc_connection *conn;
+	mach_msg_timeout_t timeout;
+
+	conn = context;
+	conn->xc_parted = true;
+	if (conn->xc_client_number != 0 && conn->xc_owns_remote_port) {
+		if (conn->xc_remote_pid == getpid())
+			timeout = XPC_PIPE_NOTE_WAIT;
+		else
+			timeout = conn->xc_told ? 0 : XPC_PART_TIMEOUT_MS;
+		(void)xpc_pipe_send_note(conn->xc_remote_port,
+		    XPC_PIPE_PEER_GONE_ID, conn->xc_client_number, timeout);
+	}
+	xpc_connection_unlist(conn);
+	xpc_release(conn);
+}
+
+/* A cancelled peer leaves its listener's list. */
 static void
 xpc_connection_unlist(struct xpc_connection *conn)
 {
@@ -2282,7 +2328,9 @@ xpc_connection_receive_one(struct xpc_connection *conn)
 			xpc_retain(live);
 		pthread_mutex_unlock(&conn->xc_lock);
 		if (!first && (conversation != 0 || ending)) {
-			xpc_connection_drop_message(result, remote, conversation);
+			/* A peer that is ending says so itself. */
+			xpc_connection_drop_message(result, remote,
+			    ending ? 0 : conversation);
 			return (true);
 		}
 		if (live != NULL && first) {

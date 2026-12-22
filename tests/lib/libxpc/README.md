@@ -378,6 +378,17 @@ job, and measured on macOS unless it says ours:
 - `olderClient`, `olderListener` (jobs): one side uses the library of
   `/usr/tests/lib/libxpc/op144`, from before conversations. Skipped without it.
 
+A cancelled peer tells its client itself, as the last thing on its own send
+queue (`XPC_PIPE_PEER_GONE_ID`):
+
+- `sentBeforeCancelArrives`: ten messages, a reply and the cancel in one handler.
+  All eleven arrive, and then the event.
+- `peerSendsWhileCancelled`: one thread sends on the peer while another cancels
+  it. One event, and no message after it.
+- `cancelWhileListenerHeld`: the listener's queue is held with a message on its
+  port. The client is told meanwhile (ours).
+- `cancelOnFullPort`: the client's port has no room at the cancel (ours).
+
 Known bounds:
 
 - (a) The process is killed right after it took a conversation's first message,
