@@ -8,6 +8,7 @@ const c = @cImport({
     @cInclude("Availability.h");
     @cInclude("xpc/xpc.h");
     @cInclude("mach/mach.h");
+    @cInclude("errno.h");
     @cInclude("stdio.h");
     @cInclude("stdlib.h");
     @cInclude("unistd.h");
@@ -115,6 +116,46 @@ pub fn repeatedDecodeHeap() !void {
     std.debug.print("decode_lifetime heap iterations=1024 before={d} after={d} growth={d}\n", .{ before, after, @as(i128, after) - before });
     try check("decode/release leaves live heap flat", after <= before);
 }
+// A UUID has 16 bytes. The list is packed with a binary value of n bytes under
+// the only key, and the pair's type byte is then made a UUID's: an nvpair's
+// header is type (1 byte), name size (2) and data size (8), then the name.
+fn uuidOf(n: usize) !void {
+    source = c.nvlist_create_dictionary(0);
+    nested = null;
+    const bytes: [32]u8 = @splat(0x5a);
+    c.nvlist_add_binary(source, "uuid-key", &bytes, n);
+    wire_buffer = c.nvlist_pack_buffer(source, null, &packed_size);
+    try check("fixture wire_buffer", wire_buffer != null);
+    const wire = @as([*]u8, @ptrCast(wire_buffer))[0..packed_size];
+    const name = std.mem.indexOf(u8, wire, "uuid-key\x00") orelse return error.ContractViolation;
+    try check("fixture pair header", name >= 11 and wire[name - 11] == c.NV_TYPE_BINARY);
+    wire[name - 11] = c.NV_TYPE_UUID;
+    hooks = std.mem.zeroes(c.struct_op500_hooks);
+    hooks.receive = &receive;
+    c.op500_install(&hooks);
+}
+pub fn uuidLengthRefused() !void {
+    for ([_]usize{ 0, 1, 8, 15, 17, 32 }) |n| {
+        try uuidOf(n);
+        defer teardown();
+        var root: c.xpc_object_t = null;
+        var remote: u32 = 0;
+        var id: u64 = 0;
+        const rc = op736_pipe_receive(0, &remote, &root, &id);
+        std.debug.print("decode_lifetime uuid length={d} rc={d} object={}\n", .{ n, rc, root != null });
+        try check("a UUID of another length is refused", rc == c.EINVAL and root == null);
+    }
+    // The same list with 16 bytes is read, by the same process.
+    try uuidOf(16);
+    defer teardown();
+    const root = try decode();
+    const uuid = c.xpc_dictionary_get_uuid(root, "uuid-key");
+    try check("a UUID of 16 bytes is read", uuid != null and std.mem.allEqual(u8, uuid[0..16], 0x5a));
+    c.xpc_release(root);
+}
+test "uuidLengthRefused" {
+    try uuidLengthRefused();
+}
 test "retainedDecodedChild" {
     try retainedDecodedChild();
 }
@@ -125,15 +166,19 @@ const atf = if (builtin.is_test) struct {} else @cImport({
     @cInclude("atf-c.h");
 });
 extern fn atf_tp_main(c_int, [*c][*c]u8, *const fn ([*c]atf.atf_tp_t) callconv(.c) atf.atf_error_t) c_int;
-var cases: if (builtin.is_test) void else [2]atf.atf_tc_t = undefined;
+const names = [_][*:0]const u8{ "retainedDecodedChild", "repeatedDecodeHeap", "uuidLengthRefused" };
+const functions = [_]*const fn () anyerror!void{ &retainedDecodedChild, &repeatedDecodeHeap, &uuidLengthRefused };
+var cases: if (builtin.is_test) void else [names.len]atf.atf_tc_t = undefined;
 fn body(t: [*c]const atf.atf_tc_t) callconv(.c) void {
     _ = c.alarm(20);
-    if (std.mem.eql(u8, std.mem.span(atf.atf_tc_get_ident(t)), "retainedDecodedChild")) {
-        retainedDecodedChild() catch atf.atf_tc_fail("decoded child lifetime contract failed; see named check");
-    } else repeatedDecodeHeap() catch atf.atf_tc_fail("decoded heap lifetime contract failed; see named check");
+    for (names, functions) |name, f| if (std.mem.eql(u8, std.mem.span(atf.atf_tc_get_ident(t)), std.mem.span(name))) {
+        f() catch atf.atf_tc_fail("decoder contract failed; see named check");
+        return;
+    };
+    atf.atf_tc_fail("unknown case");
 }
 fn add(tp: [*c]atf.atf_tp_t) callconv(.c) atf.atf_error_t {
-    for ([_][*:0]const u8{ "retainedDecodedChild", "repeatedDecodeHeap" }, 0..) |name, i| {
+    for (names, 0..) |name, i| {
         const err = atf.atf_tc_init(&cases[i], name, null, &body, null, atf.atf_tp_get_config(tp));
         if (atf.atf_is_error(err)) return err;
         _ = atf.atf_tp_add_tc(tp, &cases[i]);

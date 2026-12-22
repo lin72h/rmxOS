@@ -68,6 +68,7 @@ extern const _xpc_type_connection: u8;
 extern const _xpc_type_dictionary: u8;
 extern const _xpc_type_data: u8;
 extern const _xpc_type_array: u8;
+extern const _xpc_type_uuid: u8;
 extern var _NSConcreteGlobalBlock: [32]?*anyopaque;
 const Descriptor = extern struct { reserved: c_ulong, size: c_ulong };
 const Block = extern struct {
@@ -317,6 +318,33 @@ pub fn emptyData() !void {
     try check("the five bytes beside them", holds(c.xpc_dictionary_get_value(r, "five"), "bytes"));
     c.xpc_release(r);
 }
+// macOS 27.3.1: a UUID arrives, in a dictionary and in an array.
+fn holdsUuid(o: O, expected: *const [16]u8) bool {
+    if (o == null or !isType(o, &_xpc_type_uuid)) return false;
+    return std.mem.eql(u8, c.xpc_uuid_get_bytes(o)[0..16], expected);
+}
+pub fn uuidArrives() !void {
+    const one: [16]u8 = .{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+    const two: [16]u8 = @splat(0xa5);
+    const zero: [16]u8 = @splat(0);
+    const d = c.xpc_dictionary_create(null, null, 0);
+    c.xpc_dictionary_set_uuid(d, "one", &one);
+    c.xpc_dictionary_set_uuid(d, "zero", &zero);
+    const a = c.xpc_array_create(null, 0);
+    c.xpc_array_set_uuid(a, c.XPC_ARRAY_APPEND, &two);
+    c.xpc_array_set_uuid(a, c.XPC_ARRAY_APPEND, &one);
+    c.xpc_dictionary_set_value(d, "array", a);
+    c.xpc_release(a);
+    c.xpc_dictionary_set_int64(d, "beside", 7);
+    const r = try transported(d);
+    c.xpc_release(d);
+    try check("a UUID in a dictionary", holdsUuid(c.xpc_dictionary_get_value(r, "one"), &one));
+    try check("one of all zero bytes", holdsUuid(c.xpc_dictionary_get_value(r, "zero"), &zero));
+    const v = c.xpc_dictionary_get_value(r, "array");
+    try check("two UUIDs in an array", v != null and c.xpc_array_get_count(v) == 2 and holdsUuid(c.xpc_array_get_value(v, 0), &two) and holdsUuid(c.xpc_array_get_value(v, 1), &one));
+    try check("the value beside them", c.xpc_dictionary_get_int64(r, "beside") == 7);
+    c.xpc_release(r);
+}
 // xpc.h:744-762; macOS 27.3.1 (op-128): the bytes of every region, in order.
 pub fn dispatchData() !void {
     const none = xpc_data_create_with_dispatch_data(@ptrCast(@constCast(&_dispatch_data_empty)));
@@ -535,6 +563,9 @@ test "booleanConstants" {
 test "emptyData" {
     try emptyData();
 }
+test "uuidArrives" {
+    try uuidArrives();
+}
 test "dispatchData" {
     try dispatchData();
 }
@@ -564,8 +595,8 @@ const atf = if (builtin.is_test) struct {} else @cImport({
     @cInclude("atf-c.h");
 });
 extern fn atf_tp_main(c_int, [*c][*c]u8, *const fn ([*c]atf.atf_tp_t) callconv(.c) atf.atf_error_t) c_int;
-const names = [_][*:0]const u8{ "retainedChild", "sharedSlots", "replaceRemove", "inputCopies", "stringBufferIndependence", "booleanConstants", "emptyData", "dispatchData", "laterNames", "noEntitlements", "temporaryBalance", "deepCopy", "valueEquality", "floatingEquality", "resourceCopies" };
-const functions = [_]*const fn () anyerror!void{ &retainedChild, &sharedSlots, &replaceRemove, &inputCopies, &stringBufferIndependence, &booleanConstants, &emptyData, &dispatchData, &laterNames, &noEntitlements, &temporaryBalance, &deepCopy, &valueEquality, &floatingEquality, &resourceCopies };
+const names = [_][*:0]const u8{ "retainedChild", "sharedSlots", "replaceRemove", "inputCopies", "stringBufferIndependence", "booleanConstants", "emptyData", "uuidArrives", "dispatchData", "laterNames", "noEntitlements", "temporaryBalance", "deepCopy", "valueEquality", "floatingEquality", "resourceCopies" };
+const functions = [_]*const fn () anyerror!void{ &retainedChild, &sharedSlots, &replaceRemove, &inputCopies, &stringBufferIndependence, &booleanConstants, &emptyData, &uuidArrives, &dispatchData, &laterNames, &noEntitlements, &temporaryBalance, &deepCopy, &valueEquality, &floatingEquality, &resourceCopies };
 var cases: if (builtin.is_test) void else [names.len]atf.atf_tc_t = undefined;
 fn body(t: [*c]const atf.atf_tc_t) callconv(.c) void {
     _ = c.alarm(15);

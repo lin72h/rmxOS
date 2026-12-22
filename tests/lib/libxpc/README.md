@@ -272,3 +272,9 @@ to after its objects are released.
   message was built. On a library that sends the message given back as it
   came (libmach's resend for `mach_msg_send`), the count fact is there to
   show a descriptor the kernel made for the message and left open.
+
+# Values that arrive (op-144)
+
+- `object_model_test:uuidArrives`: UUIDs in a dictionary and in an array.
+- `decode_lifetime_test:uuidLengthRefused`: a list whose UUID has 0, 1, 8, 15,
+  17 or 32 bytes is refused, and the same process reads one of 16.

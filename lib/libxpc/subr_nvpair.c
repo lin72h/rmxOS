@@ -408,7 +408,8 @@ nvpair_pack_binary(const nvpair_t *nvp, unsigned char *ptr, size_t *leftp)
 {
 
 	NVPAIR_ASSERT(nvp);
-	PJDLOG_ASSERT(nvp->nvp_type == NV_TYPE_BINARY);
+	PJDLOG_ASSERT(nvp->nvp_type == NV_TYPE_BINARY ||
+	    nvp->nvp_type == NV_TYPE_UUID);
 
 	/* An empty value has no buffer. */
 	if (nvp->nvp_datasize == 0)
@@ -698,16 +699,21 @@ nvpair_unpack_binary(bool isbe __unused, nvpair_t *nvp,
 {
 	void *value;
 
-	PJDLOG_ASSERT(nvp->nvp_type == NV_TYPE_BINARY);
+	PJDLOG_ASSERT(nvp->nvp_type == NV_TYPE_BINARY ||
+	    nvp->nvp_type == NV_TYPE_UUID);
 
-	/*
-	 * An empty value: no bytes follow, and its pair holds no buffer. A
-	 * UUID also comes here, and has 16 bytes: an empty one is refused.
-	 */
-	if (nvp->nvp_datasize == 0 && nvp->nvp_type == NV_TYPE_BINARY)
+	/* nv2xpc() copies a UUID's 16 bytes whatever length the pair gives. */
+	if (nvp->nvp_type == NV_TYPE_UUID &&
+	    nvp->nvp_datasize != sizeof(uuid_t)) {
+		RESTORE_ERRNO(EINVAL);
+		return (NULL);
+	}
+
+	/* An empty value: no bytes follow, and its pair holds no buffer. */
+	if (nvp->nvp_datasize == 0)
 		return (ptr);
 
-	if (*leftp < nvp->nvp_datasize || nvp->nvp_datasize == 0) {
+	if (*leftp < nvp->nvp_datasize) {
 		RESTORE_ERRNO(EINVAL);
 		return (NULL);
 	}
