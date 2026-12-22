@@ -1270,22 +1270,32 @@ xpc_pipe_no_senders(const struct xpc_recv_message *message, uint64_t *count)
 	return (true);
 }
 
-/* One receive on local into buf, with the audit trailer, without waiting. */
+/*
+ * One receive on local into buf, with the audit trailer, without waiting. The
+ * kernel answers MACH_RCV_PORT_CHANGED when the port went into a port set or
+ * out of one meanwhile, which dispatch's manager does for each event of a
+ * source. Nothing was received and the port is as good as before: again.
+ */
 static kern_return_t
 xpc_pipe_receive_into(mach_port_t local, mach_msg_header_t *buf,
     mach_msg_size_t capacity, mach_msg_option_t large)
 {
+	kern_return_t kr;
 
-	buf->msgh_size = capacity;
-	buf->msgh_local_port = local;
+	do {
+		buf->msgh_size = capacity;
+		buf->msgh_local_port = local;
 #ifdef XPC_CONSUMER_TESTING
-	return (op500_receive(buf, MACH_RCV_MSG | MACH_RCV_TIMEOUT | large |
+		kr = op500_receive(buf,
 #else
-	return (mach_msg(buf, MACH_RCV_MSG | MACH_RCV_TIMEOUT | large |
+		kr = mach_msg(buf,
 #endif
-	    MACH_RCV_TRAILER_TYPE(MACH_MSG_TRAILER_FORMAT_0) |
-	    MACH_RCV_TRAILER_ELEMENTS(MACH_RCV_TRAILER_AUDIT),
-	    0, capacity, local, 0, MACH_PORT_NULL));
+		    MACH_RCV_MSG | MACH_RCV_TIMEOUT | large |
+		    MACH_RCV_TRAILER_TYPE(MACH_MSG_TRAILER_FORMAT_0) |
+		    MACH_RCV_TRAILER_ELEMENTS(MACH_RCV_TRAILER_AUDIT),
+		    0, capacity, local, 0, MACH_PORT_NULL);
+	} while (kr == MACH_RCV_PORT_CHANGED);
+	return (kr);
 }
 
 /*

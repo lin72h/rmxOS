@@ -22,6 +22,7 @@ extern fn xpc_connection_set_context(O, O) void;
 extern fn xpc_connection_set_finalizer_f(O, *const fn (O) callconv(.c) void) void;
 extern fn xpc_release(O) void;
 extern fn xpc_dictionary_create(O, O, usize) O;
+extern fn xpc_dictionary_create_reply(O) O;
 extern fn xpc_dictionary_set_uint64(O, [*:0]const u8, u64) void;
 extern fn xpc_dictionary_get_uint64(O, [*:0]const u8) u64;
 extern var _xpc_error_connection_invalid: u8;
@@ -644,6 +645,78 @@ fn cancelBeforeLookup(_: [*c]const c.atf_tc_t) callconv(.c) void {
     }
     if (bad) c.atf_tc_fail("a message behind the cancel made a peer, or the client was not told once");
 }
+// op-182: dispatch moves a port into its set and out of it, and a receive at
+// that moment returns MACH_RCV_PORT_CHANGED with nothing received. Here every
+// second receive does. Each request is answered, and no one is told of an end.
+const Changed = struct {
+    receives: u64 = 0,
+    listener_ends: u64 = 0,
+    peers: u64 = 0,
+    peer_ends: u64 = 0,
+    client_events: u64 = 0,
+    answered: u64 = 0,
+};
+var changed: Changed = .{};
+fn changedReceive(h: *c.mach_msg_header_t, o: c_int, s: u32, r: u32, p: u32, t: u32, n: u32) callconv(.c) c_int {
+    if (@atomicRmw(u64, &changed.receives, .Add, 1, .seq_cst) % 2 == 0) return c.MACH_RCV_PORT_CHANGED;
+    return c.mach_msg(h, o, s, r, p, t, n);
+}
+fn changedPeer(peer: O, obj: O) callconv(.c) void {
+    if (obj == @as(O, @ptrCast(&_xpc_error_connection_invalid))) return add(&changed.peer_ends);
+    const r = xpc_dictionary_create_reply(obj) orelse return;
+    xpc_dictionary_set_uint64(r, "value", xpc_dictionary_get_uint64(obj, "value") + 1);
+    xpc_connection_send_message(peer, r);
+    xpc_release(r);
+}
+fn changedListener(_: O, obj: O) callconv(.c) void {
+    if (obj == @as(O, @ptrCast(&_xpc_error_connection_invalid))) return add(&changed.listener_ends);
+    add(&changed.peers);
+    op500_event_handler(obj, obj, &changedPeer);
+    xpc_connection_resume(obj);
+}
+fn changedClient(_: O, _: O) callconv(.c) void {
+    add(&changed.client_events);
+}
+fn changedReply(_: O, obj: O) callconv(.c) void {
+    if (obj != @as(O, @ptrCast(&_xpc_error_connection_invalid)) and
+        obj != @as(O, @ptrCast(&_xpc_error_connection_interrupted)) and
+        xpc_dictionary_get_uint64(obj, "value") == 8) add(&changed.answered);
+    _ = c.sem_post(&reply_done);
+}
+fn portChangedIsNoEnd(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    need(c.sem_init(&reply_done, 0, 0) == 0, "semaphore");
+    const hooks = Hooks{ .before_handler = &beforeSource, .after_receive = &noReceive, .receive = &changedReceive, .unpack = &unpack, .source_cancelled = &beforeSource, .port_release = &beforeRelease, .pending_free = &pendingFree };
+    op500_install(&hooks);
+    const listener = xpc_connection_create(null, null);
+    need(listener != null, "listener");
+    op500_event_handler(listener, null, &changedListener);
+    xpc_connection_resume(listener);
+    const e = xpc_endpoint_create(listener);
+    const client = xpc_connection_create_from_endpoint(e);
+    need(client != null, "client");
+    xpc_release(e);
+    op500_event_handler(client, null, &changedClient);
+    xpc_connection_resume(client);
+    var outcomes: u64 = 0;
+    for (0..20) |_| {
+        const m = xpc_dictionary_create(null, null, 0);
+        xpc_dictionary_set_uint64(m, "value", 7);
+        op500_reply(client, m, null, null, &changedReply);
+        xpc_release(m);
+        if (!wait(&reply_done, 2000)) break;
+        outcomes += 1;
+    }
+    _ = c.usleep(100_000);
+    const want = [_]u64{ 20, 20, 1, 0, 0, 0 };
+    const have = [_]u64{ outcomes, get(&changed.answered), get(&changed.peers), get(&changed.client_events), get(&changed.listener_ends), get(&changed.peer_ends) };
+    var bad = false;
+    for (want, have, 0..) |w, h, i| {
+        fact("port_changed", i, w, h);
+        bad = bad or w != h;
+    }
+    if (bad) c.atf_tc_fail("a receive that only had to be repeated lost a message or ended a connection");
+}
+fn noReceive(_: O, _: c_int) callconv(.c) void {}
 extern fn atf_tp_main(c_int, [*c][*c]u8, *const fn ([*c]c.atf_tp_t) callconv(.c) c.atf_error_t) c_int;
 const op507 = @import("reconnect.zig");
 fn suspendedBarrier(_: [*c]const c.atf_tc_t) callconv(.c) void {
@@ -664,13 +737,13 @@ fn claimedReplyBeforeServiceInterrupt(_: [*c]const c.atf_tc_t) callconv(.c) void
 fn reconnectSeparatesDefaultReplyGroups(_: [*c]const c.atf_tc_t) callconv(.c) void {
     op507.reconnectSeparatesDefaultReplyGroups();
 }
-var cases: [15]c.atf_tc_t = undefined;
+var cases: [16]c.atf_tc_t = undefined;
 fn head(t: [*c]c.atf_tc_t) callconv(.c) void {
     _ = c.atf_tc_set_md_var(t, "timeout", "%s", "25");
 }
 fn addTests(tp: [*c]c.atf_tp_t) callconv(.c) c.atf_error_t {
-    const names = [_][*:0]const u8{ "stale_readiness", "failed_receive", "local_port_gone", "named_pending", "peer_pending", "reconnect", "lookup_failure", "cancel_inflight", "suspended_barrier", "handler_barrier", "target_barrier", "process_watcher", "claimedReplyBeforeServiceInterrupt", "reconnectSeparatesDefaultReplyGroups", "cancelBeforeLookup" };
-    const bodies = .{ &stale, &failed, &gone, &namedDeath, &remoteDeath, &reconnect, &lookupFailure, &cancelling, &suspendedBarrier, &handlerBarrier, &targetBarrier, &procWatcher, &claimedReplyBeforeServiceInterrupt, &reconnectSeparatesDefaultReplyGroups, &cancelBeforeLookup };
+    const names = [_][*:0]const u8{ "stale_readiness", "failed_receive", "local_port_gone", "named_pending", "peer_pending", "reconnect", "lookup_failure", "cancel_inflight", "suspended_barrier", "handler_barrier", "target_barrier", "process_watcher", "claimedReplyBeforeServiceInterrupt", "reconnectSeparatesDefaultReplyGroups", "cancelBeforeLookup", "portChangedIsNoEnd" };
+    const bodies = .{ &stale, &failed, &gone, &namedDeath, &remoteDeath, &reconnect, &lookupFailure, &cancelling, &suspendedBarrier, &handlerBarrier, &targetBarrier, &procWatcher, &claimedReplyBeforeServiceInterrupt, &reconnectSeparatesDefaultReplyGroups, &cancelBeforeLookup, &portChangedIsNoEnd };
     inline for (0..cases.len) |i| {
         const err = c.atf_tc_init(&cases[i], names[i], &head, bodies[i], null, c.atf_tp_get_config(tp));
         if (c.atf_is_error(err)) return err;

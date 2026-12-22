@@ -358,6 +358,10 @@ job, and measured on macOS unless it says ours:
   the client is told. Neither makes a peer.
 - `cancelBeforeLookup` (`xpc_receive_test`): the cancel comes when the listener
   has received a message and not yet looked up its peer.
+- `portChangedIsNoEnd` (`xpc_receive_test`): every second receive returns
+  `MACH_RCV_PORT_CHANGED`, as one does when dispatch moves the port into its set
+  or out of it meanwhile. Each request is answered and nobody is told of an end
+  (ours).
 - `burstAcrossCancel`: the second peer's messages begin with the one that is
   sent when the client's event handler starts, give or take two.
 - `refusedSendNewPeer`: a message over the cap, then a small one. The first peer

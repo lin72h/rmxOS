@@ -2450,8 +2450,7 @@ xpc_connection_receive_one(struct xpc_connection *conn)
 	if (kr != KERN_SUCCESS) {
 		if (kr != MACH_RCV_TIMED_OUT)
 			debugf("receive failed, kr=%d", kr);
-		if (kr == MACH_RCV_PORT_DIED || kr == MACH_RCV_INVALID_NAME ||
-		    kr == MACH_RCV_PORT_CHANGED)
+		if (kr == MACH_RCV_PORT_DIED || kr == MACH_RCV_INVALID_NAME)
 			xpc_connection_cancel(conn);
 		/*
 		 * A message decode refused is destroyed, and one not read is
