@@ -48,7 +48,9 @@ cases as expected failures: later ownership fixes must make them pass.
 The host runner isolates each case in its own process with allocator junking.
 It suppresses Mach/dispatch process initialization using the existing host
 registration shim; object functions and decode use the real library code.
-These checks do not prove transport or connection behavior.
+These checks do not prove transport or connection behavior. The cases that
+also send their object (`booleanConstants` and op-128's others) go through an
+anonymous listener in the same process and need Mach.
 
 For explorer2 on macOS 27, use the same `object_model.zig`, Zig 0.16 and the
 installed SDK (never copy SDK headers into the source tree):
@@ -71,7 +73,7 @@ object layout is imported. `xpc_copy` and fd functions are resolved by their
 public names so a declared-only rmxOS function becomes a test failure rather
 than preventing all other cases from linking.
 
-Four names carry `ORACLE_REQUIRED`: `booleanConstants`,
+Three names carry `ORACLE_REQUIRED`:
 `stringBufferIndependence`, `floatingEquality` and `resourceCopies`. Record the
 normal assertion outcomes and the `ORACLE` floating/resource observations.
 Signed-zero and NaN equality are observations, not guessed expectations. No

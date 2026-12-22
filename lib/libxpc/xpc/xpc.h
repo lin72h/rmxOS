@@ -528,7 +528,8 @@ xpc_null_create(void);
  * The Boolean primitive value which is to be boxed.
  *
  * @result
- * A new Boolean object. 
+ * XPC_BOOL_TRUE or XPC_BOOL_FALSE. Retaining or releasing either has no
+ * effect.
  */
 __OSX_AVAILABLE_STARTING(__MAC_10_7, __IPHONE_5_0)
 XPC_EXPORT XPC_RETURNS_RETAINED XPC_WARN_RESULT

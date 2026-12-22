@@ -42,6 +42,79 @@ fn refs(o: O, expected: u32) Failure!void {
     }
 }
 
+// ---- One message through a connection -----------------------------------
+//
+// An anonymous listener in this process and a client made from its endpoint;
+// what the listener's peer receives is the message the wire carried. The
+// handlers' blocks capture nothing: what they reach is static, so a final
+// event after the case has returned finds it.
+extern fn xpc_connection_create(?[*:0]const u8, O) O;
+extern fn xpc_connection_create_from_endpoint(O) O;
+extern fn xpc_endpoint_create(O) O;
+extern fn xpc_connection_set_event_handler(O, *const Block) void;
+extern fn xpc_connection_resume(O) void;
+extern fn xpc_connection_cancel(O) void;
+extern fn xpc_connection_send_message(O, O) void;
+extern fn dispatch_semaphore_create(c_long) O;
+extern fn dispatch_semaphore_signal(O) c_long;
+extern fn dispatch_semaphore_wait(O, u64) c_long;
+extern fn dispatch_time(u64, i64) u64;
+extern const _xpc_type_connection: u8;
+extern const _xpc_type_dictionary: u8;
+extern var _NSConcreteGlobalBlock: [32]?*anyopaque;
+const Descriptor = extern struct { reserved: c_ulong, size: c_ulong };
+const Block = extern struct {
+    isa: *anyopaque,
+    flags: c_int = 1 << 28, // BLOCK_IS_GLOBAL: never copied
+    reserved: c_int = 0,
+    invoke: *const fn (*const Block, O) callconv(.c) void,
+    descriptor: *const Descriptor = &.{ .reserved = 0, .size = @sizeOf(Block) },
+};
+var on_listener: Block = undefined;
+var on_peer: Block = undefined;
+var on_client: Block = undefined;
+var arrived: O = null;
+var received: O = null;
+fn isType(o: O, t: *const u8) bool {
+    return c.xpc_get_type(o) == @as(c.xpc_type_t, @ptrCast(t));
+}
+fn listenerEvent(_: *const Block, o: O) callconv(.c) void {
+    if (!isType(o, &_xpc_type_connection)) return;
+    xpc_connection_set_event_handler(o, &on_peer);
+    xpc_connection_resume(o);
+}
+fn peerEvent(_: *const Block, o: O) callconv(.c) void {
+    if (!isType(o, &_xpc_type_dictionary)) return;
+    received = c.xpc_retain(o);
+    _ = dispatch_semaphore_signal(arrived);
+}
+fn clientEvent(_: *const Block, _: O) callconv(.c) void {}
+// message as its receiver has it, +1; an error when nothing came in 5 s.
+fn transported(message: O) Failure!O {
+    on_listener = .{ .isa = @ptrCast(&_NSConcreteGlobalBlock), .invoke = &listenerEvent };
+    on_peer = .{ .isa = @ptrCast(&_NSConcreteGlobalBlock), .invoke = &peerEvent };
+    on_client = .{ .isa = @ptrCast(&_NSConcreteGlobalBlock), .invoke = &clientEvent };
+    arrived = dispatch_semaphore_create(0);
+    const listener = xpc_connection_create(null, null);
+    try check("anonymous listener", listener != null);
+    xpc_connection_set_event_handler(listener, &on_listener);
+    xpc_connection_resume(listener);
+    const endpoint = xpc_endpoint_create(listener);
+    const client = xpc_connection_create_from_endpoint(endpoint);
+    try check("client of the listener's endpoint", client != null);
+    xpc_connection_set_event_handler(client, &on_client);
+    xpc_connection_resume(client);
+    xpc_connection_send_message(client, message);
+    const came = dispatch_semaphore_wait(arrived, dispatch_time(0, 5_000_000_000)) == 0;
+    xpc_connection_cancel(client);
+    xpc_connection_cancel(listener);
+    c.xpc_release(endpoint);
+    c.xpc_release(client);
+    c.xpc_release(listener);
+    try check("message received", came);
+    return received;
+}
+
 // xpc.h:363-410, 2026-2032, 1246: borrowed get may be retained independently.
 pub fn retainedChild() !void {
     for ([_]bool{ false, true }) |array| {
@@ -158,7 +231,8 @@ pub fn stringBufferIndependence() !void {
     try string(s, "original-string");
     c.xpc_release(s);
 }
-// ORACLE_REQUIRED boolean return: xpc.h:164-179, 363-410.
+// xpc.h:164-179, 363-410; macOS 27.3.1 (op-128): a boolean is one of the two
+// constants, made or received, retained or released.
 pub fn booleanConstants() !void {
     for ([_]bool{ true, false }) |value| {
         const o = c.xpc_bool_create(value);
@@ -170,6 +244,36 @@ pub fn booleanConstants() !void {
         c.xpc_release(o);
         try check("constant survives balancing", c.xpc_bool_get_value(constant) == value);
     }
+    const yes: O = @ptrCast(@constCast(&_xpc_bool_true));
+    const no: O = @ptrCast(@constCast(&_xpc_bool_false));
+    try check("the constants are two objects", yes != no);
+    try check("xpc_equal tells them apart", !c.xpc_equal(yes, no) and !c.xpc_equal(no, yes));
+    try check("each equals itself", c.xpc_equal(yes, c.xpc_bool_create(true)) and c.xpc_equal(no, c.xpc_bool_create(false)));
+
+    // In a dictionary and, more than once, in an array; here and received.
+    const d = c.xpc_dictionary_create(null, null, 0);
+    c.xpc_dictionary_set_bool(d, "yes", true);
+    c.xpc_dictionary_set_value(d, "no", no);
+    const a = c.xpc_array_create(null, 0);
+    c.xpc_array_append_value(a, yes);
+    c.xpc_array_append_value(a, no);
+    c.xpc_array_set_bool(a, c.XPC_ARRAY_APPEND, true);
+    c.xpc_array_set_bool(a, 1, true);
+    c.xpc_array_set_value(a, 0, no);
+    c.xpc_dictionary_set_value(d, "array", a);
+    c.xpc_release(a);
+    const r = try transported(d);
+    for ([_]O{ d, r }) |m| {
+        try check("dictionary holds the constants", c.xpc_dictionary_get_value(m, "yes") == yes and c.xpc_dictionary_get_value(m, "no") == no);
+        try check("dictionary getters", c.xpc_dictionary_get_bool(m, "yes") and !c.xpc_dictionary_get_bool(m, "no"));
+        const v = c.xpc_dictionary_get_value(m, "array");
+        try check("array count", v != null and c.xpc_array_get_count(v) == 3);
+        try check("array holds the constants", c.xpc_array_get_value(v, 0) == no and c.xpc_array_get_value(v, 1) == yes and c.xpc_array_get_value(v, 2) == yes);
+        try check("array getters", !c.xpc_array_get_bool(v, 0) and c.xpc_array_get_bool(v, 1) and c.xpc_array_get_bool(v, 2));
+    }
+    c.xpc_release(r);
+    c.xpc_release(d);
+    try check("constants survive their containers", c.xpc_bool_get_value(yes) and !c.xpc_bool_get_value(no));
 }
 // rmxOS has no entitlements: NULL for any key and token. launchd's
 // xpc_process_attach refuses a caller whose attach entitlement is NULL
@@ -334,7 +438,7 @@ test "inputCopies" {
 test "stringBufferIndependence ORACLE_REQUIRED" {
     try stringBufferIndependence();
 }
-test "booleanConstants ORACLE_REQUIRED" {
+test "booleanConstants" {
     try booleanConstants();
 }
 test "noEntitlements" {

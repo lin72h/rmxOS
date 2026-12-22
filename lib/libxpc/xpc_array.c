@@ -46,6 +46,36 @@ xpc_array_admit(struct xpc_object *value)
 	return (false);
 }
 
+/*
+ * What an array links for value, with the array's reference; NULL when value
+ * is refused. The two booleans are shared and carry no link, so the array
+ * links an object of its own in a boolean's place, and
+ * xpc_array_element_value() gives the constant back.
+ */
+static struct xpc_object *
+xpc_array_element(struct xpc_object *value)
+{
+	xpc_u val;
+
+	if (value->xo_xpc_type == _XPC_TYPE_BOOL) {
+		memset(&val, 0, sizeof(val));
+		val.b = value->xo_bool;
+		return (_xpc_prim_create(_XPC_TYPE_BOOL, val, 1));
+	}
+	if (!xpc_array_admit(value))
+		return (NULL);
+	return (xpc_retain(value));
+}
+
+static xpc_object_t
+xpc_array_element_value(struct xpc_object *element)
+{
+
+	if (element->xo_xpc_type == _XPC_TYPE_BOOL)
+		return (xpc_bool_create(element->xo_bool));
+	return (element);
+}
+
 xpc_object_t
 xpc_array_create(const xpc_object_t *objects, size_t count)
 {
@@ -64,7 +94,7 @@ xpc_array_create(const xpc_object_t *objects, size_t count)
 void
 xpc_array_set_value(xpc_object_t xarray, size_t index, xpc_object_t value)
 {
-	struct xpc_object *xo, *xotmp, *xotmp2;
+	struct xpc_object *xo, *xotmp, *xotmp2, *element;
 	struct xpc_array_head *arr;
 	size_t i;
 
@@ -82,11 +112,9 @@ xpc_array_set_value(xpc_object_t xarray, size_t index, xpc_object_t value)
 		if (i++ == index) {
 			if (xotmp == (struct xpc_object *)value)
 				return;
-			if (!xpc_array_admit(value))
+			if ((element = xpc_array_element(value)) == NULL)
 				return;
-			xpc_retain(value);
-			TAILQ_INSERT_AFTER(arr, xotmp,
-			    (struct xpc_object *)value, xo_link);
+			TAILQ_INSERT_AFTER(arr, xotmp, element, xo_link);
 			TAILQ_REMOVE(arr, xotmp, xo_link);
 			xotmp->xo_link.tqe_next = NULL;
 			xotmp->xo_link.tqe_prev = NULL;
@@ -99,16 +127,15 @@ xpc_array_set_value(xpc_object_t xarray, size_t index, xpc_object_t value)
 void
 xpc_array_append_value(xpc_object_t xarray, xpc_object_t value)
 {
-	struct xpc_object *xo;
+	struct xpc_object *xo, *element;
 	struct xpc_array_head *arr;
 	
 	xo = xarray;
 	arr = &xo->xo_array;
 
-	if (!xpc_array_admit(value))
+	if ((element = xpc_array_element(value)) == NULL)
 		return;
-	TAILQ_INSERT_TAIL(arr, (struct xpc_object *)value, xo_link);
-	xpc_retain(value);
+	TAILQ_INSERT_TAIL(arr, element, xo_link);
 	xo->xo_size++;
 }
 
@@ -129,7 +156,7 @@ xpc_array_get_value(xpc_object_t xarray, size_t index)
 	
 	TAILQ_FOREACH(xotmp, arr, xo_link) {
 		if (i++ == index)
-			return (xotmp);
+			return (xpc_array_element_value(xotmp));
 	}
 
 	return (NULL);
@@ -368,7 +395,7 @@ xpc_array_apply(xpc_object_t xarray, xpc_array_applier_t applier)
 	arr = &xo->xo_array;
 
 	TAILQ_FOREACH(xotmp, arr, xo_link) {
-		if (!applier(i++, xotmp))
+		if (!applier(i++, xpc_array_element_value(xotmp)))
 			return (false);
 	}
 

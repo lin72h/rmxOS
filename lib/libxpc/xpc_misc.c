@@ -465,8 +465,7 @@ ld2xpc(launch_data_t ld)
 		if (xo == NULL)
 			free(__DECONST(void *, val.str));
 	} else if (ld->type == LAUNCH_DATA_BOOL) {
-		val.b = (bool)ld->boolean;
-		xo = _xpc_prim_create(ld_to_xpc_type[ld->type], val, 0);
+		xo = xpc_bool_create((bool)ld->boolean);
 	} else if (ld->type == LAUNCH_DATA_ARRAY) {
 		xo = xpc_array_create(NULL, 0);
 		if (xo == NULL)

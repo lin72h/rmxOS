@@ -121,13 +121,30 @@ const struct _xpc_dictionary_s _xpc_error_connection_invalid = {
 };
 
 
+/* The two booleans: every boolean object is one of them. */
 struct _xpc_bool_s {
+	struct xpc_object	xb_object;
 };
 
-typedef const struct _xpc_bool_s xb;
+const struct _xpc_bool_s _xpc_bool_true = {
+	.xb_object = {
+		.xo_xpc_type = _XPC_TYPE_BOOL,
+		.xo_flags = _XPC_GLOBAL_OBJECT_FLAG,
+		.xo_refcnt = (uint32_t)-1,
+		.xo_size = 1,
+		.xo_u.b = true,
+	},
+};
 
-xb _xpc_bool_true;
-xb _xpc_bool_false;
+const struct _xpc_bool_s _xpc_bool_false = {
+	.xb_object = {
+		.xo_xpc_type = _XPC_TYPE_BOOL,
+		.xo_flags = _XPC_GLOBAL_OBJECT_FLAG,
+		.xo_refcnt = (uint32_t)-1,
+		.xo_size = 1,
+		.xo_u.b = false,
+	},
+};
 
 static size_t xpc_data_hash(const uint8_t *data, size_t length);
 
@@ -219,10 +236,9 @@ xpc_null_create(void)
 xpc_object_t
 xpc_bool_create(bool value)
 {
-	xpc_u val;
 
-	val.b = value;
-	return _xpc_prim_create(_XPC_TYPE_BOOL, val, 1);
+	return (__DECONST(xpc_object_t, value ? XPC_BOOL_TRUE :
+	    XPC_BOOL_FALSE));
 }
 
 bool
