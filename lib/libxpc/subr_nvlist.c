@@ -922,6 +922,11 @@ failed:
 	return (NULL);
 }
 
+/*
+ * NULL for a list that libxpc cannot use. Until its value is read a pair owns
+ * nothing but itself (a descriptor's still says 0), so what is left of the one
+ * being read goes by nvpair_free_structure().
+ */
 nvlist_t *
 nvlist_xunpack(const void *buf, size_t size, const int *fds, size_t nfds)
 {
@@ -929,11 +934,14 @@ nvlist_xunpack(const void *buf, size_t size, const int *fds, size_t nfds)
 	nvlist_t *nvl, *retnvl, *tmpnvl;
 	nvpair_t *nvp;
 	size_t left;
+	int depth;
 	bool isbe;
 
 	left = size;
 	ptr = buf;
+	depth = 1;
 
+	nvp = NULL;
 	tmpnvl = NULL;
 	nvl = retnvl = nvlist_create(0);
 	if (nvl == NULL)
@@ -944,6 +952,7 @@ nvlist_xunpack(const void *buf, size_t size, const int *fds, size_t nfds)
 		goto failed;
 
 	while (left > 0) {
+		nvp = NULL;
 		ptr = nvpair_unpack(isbe, ptr, &left, &nvp);
 		if (ptr == NULL)
 			goto failed;
@@ -954,8 +963,6 @@ nvlist_xunpack(const void *buf, size_t size, const int *fds, size_t nfds)
 		case NV_TYPE_BOOL:
 			ptr = nvpair_unpack_bool(isbe, nvp, ptr, &left);
 			break;
-		case NV_TYPE_NUMBER:
-		case NV_TYPE_PTR:
 		case NV_TYPE_UINT64:
 		case NV_TYPE_INT64:
 		case NV_TYPE_ENDPOINT:
@@ -967,11 +974,16 @@ nvlist_xunpack(const void *buf, size_t size, const int *fds, size_t nfds)
 		case NV_TYPE_STRING:
 			ptr = nvpair_unpack_string(isbe, nvp, ptr, &left);
 			break;
-		case NV_TYPE_NVLIST:
 		case NV_TYPE_NVLIST_ARRAY:
 		case NV_TYPE_NVLIST_DICTIONARY:
+			if (depth == NV_MAX_DEPTH) {
+				RESTORE_ERRNO(EINVAL);
+				goto failed;
+			}
 			ptr = nvpair_unpack_nvlist(isbe, nvp, ptr, &left, nfds,
 			    &tmpnvl);
+			if (ptr == NULL)
+				goto failed;
 			nvlist_set_parent(tmpnvl, nvp);
 			break;
 #ifndef _KERNEL
@@ -985,26 +997,44 @@ nvlist_xunpack(const void *buf, size_t size, const int *fds, size_t nfds)
 			ptr = nvpair_unpack_binary(isbe, nvp, ptr, &left);
 			break;
 		case NV_TYPE_NVLIST_UP:
-			if (nvl->nvl_parent == NULL)
+			if (nvl->nvl_parent == NULL) {
+				RESTORE_ERRNO(EINVAL);
 				goto failed;
+			}
 			nvl = nvpair_nvlist(nvl->nvl_parent);
+			depth--;
 			/* As FreeBSD libnv: the marker is not kept in any list. */
 			nvpair_free_structure(nvp);
 			continue;
+		case NV_TYPE_NUMBER:
+		case NV_TYPE_PTR:
+		case NV_TYPE_NVLIST:
+			/* No libxpc sends these, and no object has their type. */
+			RESTORE_ERRNO(EINVAL);
+			goto failed;
 		default:
 			PJDLOG_ABORT("Invalid type (%d).", nvpair_type(nvp));
 		}
 		if (ptr == NULL)
 			goto failed;
+		/* The list takes the pair, or frees it: a key it has already. */
 		nvlist_move_nvpair(nvl, nvp);
+		nvp = NULL;
+		if (nvlist_error(nvl) != 0) {
+			RESTORE_ERRNO(EINVAL);
+			goto failed;
+		}
 		if (tmpnvl != NULL) {
 			nvl = tmpnvl;
 			tmpnvl = NULL;
+			depth++;
 		}
 	}
 
 	return (retnvl);
 failed:
+	if (nvp != NULL)
+		nvpair_free_structure(nvp);
 	nvlist_destroy(retnvl);
 	return (NULL);
 }

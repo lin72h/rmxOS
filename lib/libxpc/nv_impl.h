@@ -50,6 +50,12 @@ typedef struct nvpair nvpair_t;
 #define NV_TYPE_NVLIST_MAX NV_TYPE_NVLIST_DICTIONARY
 
 
+/*
+ * The most lists inside one another that a message has, the outermost counted.
+ * The reader refuses more, and so does a sender (xpc2nv): each level is a call
+ * of several functions on the stack of a dispatch worker.
+ */
+#define	NV_MAX_DEPTH			128
 
 #define	NV_FLAG_BIG_ENDIAN		0x80
 

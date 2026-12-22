@@ -642,8 +642,16 @@ nvpair_unpack_nvlist(bool isbe __unused, nvpair_t *nvp,
 		return (NULL);
 
 	ptr = nvlist_unpack_header(value, ptr, nfds, NULL, leftp);
-	if (ptr == NULL)
+	if (ptr == NULL) {
+		nvlist_destroy(value);
 		return (NULL);
+	}
+	/* The header has a type too; readers go by either. */
+	if (nvlist_type(value) != nvp->nvp_type) {
+		nvlist_destroy(value);
+		RESTORE_ERRNO(EINVAL);
+		return (NULL);
+	}
 
 	nvp->nvp_data = (uint64_t)(uintptr_t)value;
 	*child = value;

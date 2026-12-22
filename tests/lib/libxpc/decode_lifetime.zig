@@ -9,6 +9,7 @@ const c = @cImport({
     @cInclude("xpc/xpc.h");
     @cInclude("mach/mach.h");
     @cInclude("errno.h");
+    @cInclude("fcntl.h");
     @cInclude("stdio.h");
     @cInclude("stdlib.h");
     @cInclude("unistd.h");
@@ -54,6 +55,9 @@ fn setup() !void {
     c.nvlist_add_string(nested, "text", "decoded-child");
     const payload: [4096]u8 = @splat('P');
     c.nvlist_add_binary(nested, "data", &payload, payload.len);
+    const uuid: [16]u8 = @splat(0x5a);
+    c.nvlist_add_uuid(nested, "uuid", @ptrCast(&uuid));
+    c.nvlist_add_null(nested, "null");
     c.nvlist_add_nvlist_dictionary(source, "nested", nested);
     wire_buffer = c.nvlist_pack_buffer(source, null, &packed_size);
     try check("fixture wire_buffer", wire_buffer != null);
@@ -153,6 +157,191 @@ pub fn uuidLengthRefused() !void {
     try check("a UUID of 16 bytes is read", uuid != null and std.mem.allEqual(u8, uuid[0..16], 0x5a));
     c.xpc_release(root);
 }
+// ---- Lists that libxpc cannot use (op-171) ----------------------------------
+//
+// Written byte by byte, as nvlist_pack() writes none of them. A list is its
+// header (magic, version, flags and type of 1 byte, descriptors and size of 8)
+// and its pairs; a pair is its header (type of 1 byte, name size of 2, data
+// size of 8), its name with a NUL, and its data. A nested list's size counts
+// all that follows it in the message, and a pair of type 255 ends it.
+const DICTIONARY: u8 = c.NV_TYPE_NVLIST_DICTIONARY;
+const ARRAY: u8 = c.NV_TYPE_NVLIST_ARRAY;
+const list_header = 20;
+const Wire = struct {
+    bytes: [7168]u8 = undefined,
+    n: usize = 0,
+    lists: [160]usize = undefined, // where each list's header is
+    count: usize = 0,
+    fn put(w: *Wire, data: []const u8) void {
+        @memcpy(w.bytes[w.n..][0..data.len], data);
+        w.n += data.len;
+    }
+    fn number(w: *Wire, comptime T: type, v: T) void {
+        w.put(std.mem.asBytes(&v));
+    }
+    fn list(w: *Wire, kind: u8) void {
+        w.lists[w.count] = w.n;
+        w.count += 1;
+        w.put(&.{ 0x6c, 0, 0, kind });
+        w.number(u64, 0);
+        w.number(u64, 0);
+    }
+    fn pair(w: *Wire, kind: u8, name: []const u8, data: []const u8) void {
+        w.header(kind, name, data.len);
+        w.put(data);
+    }
+    fn header(w: *Wire, kind: u8, name: []const u8, size: u64) void {
+        w.put(&.{kind});
+        w.number(u16, @intCast(name.len + 1));
+        w.number(u64, size);
+        w.put(name);
+        w.put(&.{0});
+    }
+    fn nest(w: *Wire, pair_kind: u8, name: []const u8, list_kind: u8) void {
+        w.header(pair_kind, name, list_header);
+        w.list(list_kind);
+    }
+    fn up(w: *Wire) void {
+        w.header(255, "", 0);
+    }
+    // Every list's size, now that the message's end is known.
+    fn close(w: *Wire) void {
+        for (w.lists[0..w.count]) |at| {
+            const left: u64 = w.n - at - list_header;
+            @memcpy(w.bytes[at + 12 ..][0..8], std.mem.asBytes(&left));
+        }
+    }
+};
+const eight: [8]u8 = @splat(1);
+const Bad = enum {
+    nested_magic,
+    nested_size,
+    nested_cut,
+    nested_empty,
+    key_twice,
+    key_twice_nested,
+    list_twice,
+    array_as_dictionary,
+    dictionary_as_array,
+    plain_as_dictionary,
+    lists_129,
+    number,
+    pointer,
+    plain_list,
+    null_with_bytes,
+    descriptor,
+    up_at_top,
+};
+fn deep(w: *Wire, lists: usize) void {
+    w.list(DICTIONARY);
+    for (1..lists) |_| w.nest(DICTIONARY, "d", DICTIONARY);
+    w.pair(c.NV_TYPE_UINT64, "bottom", &eight);
+    for (1..lists) |_| w.up();
+    w.close();
+}
+fn write(w: *Wire, bad: Bad) void {
+    w.* = .{};
+    if (bad == .lists_129) return deep(w, 129);
+    w.list(DICTIONARY);
+    w.pair(c.NV_TYPE_STRING, "text", "before\x00");
+    switch (bad) {
+        .nested_magic, .nested_size => {
+            w.nest(DICTIONARY, "nested", DICTIONARY);
+            w.pair(c.NV_TYPE_UINT64, "value", &eight);
+            w.up();
+        },
+        .nested_cut => {
+            w.header(DICTIONARY, "nested", 5);
+            w.put(&.{ 0x6c, 0, 0, DICTIONARY, 0 });
+        },
+        .nested_empty => w.header(DICTIONARY, "nested", 0),
+        .key_twice => for (0..2) |_| w.pair(c.NV_TYPE_STRING, "twice", "value\x00"),
+        .key_twice_nested => {
+            w.nest(ARRAY, "nested", ARRAY);
+            for (0..2) |_| w.pair(c.NV_TYPE_BINARY, "0", "value");
+            w.up();
+        },
+        .list_twice => for (0..2) |_| {
+            w.nest(DICTIONARY, "twice", DICTIONARY);
+            w.pair(c.NV_TYPE_STRING, "text", "inside\x00");
+            w.up();
+        },
+        .array_as_dictionary, .dictionary_as_array, .plain_as_dictionary => {
+            w.nest(if (bad == .dictionary_as_array) ARRAY else DICTIONARY, "nested", switch (bad) {
+                .array_as_dictionary => ARRAY,
+                .dictionary_as_array => DICTIONARY,
+                else => c.NV_TYPE_NVLIST,
+            });
+            w.pair(c.NV_TYPE_UINT64, "0", &eight);
+            w.up();
+        },
+        .number => w.pair(c.NV_TYPE_NUMBER, "value", &eight),
+        .pointer => w.pair(c.NV_TYPE_PTR, "value", &eight),
+        .plain_list => {
+            w.nest(c.NV_TYPE_NVLIST, "nested", c.NV_TYPE_NVLIST);
+            w.up();
+        },
+        .null_with_bytes => w.pair(c.NV_TYPE_NULL, "null", "x"),
+        .descriptor => w.pair(c.NV_TYPE_DESCRIPTOR, "fd", &eight),
+        .up_at_top => w.up(),
+        .lists_129 => unreachable,
+    }
+    w.close();
+    if (bad == .nested_magic) w.bytes[w.lists[1]] = 0;
+    if (bad == .nested_size) w.bytes[w.lists[1] + 12] +%= 1;
+}
+fn offer(w: *Wire) struct { rc: c_int, root: c.xpc_object_t } {
+    wire_buffer = &w.bytes;
+    packed_size = w.n;
+    hooks = std.mem.zeroes(c.struct_op500_hooks);
+    hooks.receive = &receive;
+    c.op500_install(&hooks);
+    var root: c.xpc_object_t = null;
+    var remote: u32 = 0;
+    var id: u64 = 0;
+    const rc = op736_pipe_receive(0, &remote, &root, &id);
+    hooks.receive = null;
+    c.op500_install(&hooks);
+    wire_buffer = null;
+    return .{ .rc = rc, .root = root };
+}
+fn refuseAll(print: bool) !void {
+    var w: Wire = undefined;
+    for (std.enums.values(Bad)) |bad| {
+        write(&w, bad);
+        const got = offer(&w);
+        if (print) std.debug.print("decode_lifetime list={s} rc={d} object={}\n", .{ @tagName(bad), got.rc, got.root != null });
+        try check("a list that libxpc cannot use is refused", got.rc == c.EINVAL and got.root == null);
+        // The same process reads the next one: 128 lists, the most there are.
+        w = .{};
+        deep(&w, 128);
+        const good = offer(&w);
+        if (good.rc != 0) std.debug.print("decode_lifetime good list rc={d} bytes={d}\n", .{ good.rc, w.n });
+        try check("the list after it is read", good.rc == 0 and good.root != null);
+        var o = good.root;
+        for (1..128) |_| o = c.xpc_dictionary_get_value(o, "d");
+        try check("down to its last level", c.xpc_dictionary_get_uint64(o, "bottom") == 0x0101010101010101);
+        c.xpc_release(good.root);
+    }
+}
+pub fn malformedListRefused() !void {
+    // A refused descriptor's pair says 0: it must not close descriptor 0.
+    const null_device = c.open("/dev/null", c.O_RDONLY);
+    try check("descriptor 0 is open", null_device >= 0 and c.dup2(null_device, 0) == 0);
+    try refuseAll(true);
+    try check("descriptor 0 is still open", c.fcntl(0, c.F_GETFD) != -1);
+    // Nothing of a refused list stays.
+    for (0..32) |_| try refuseAll(false);
+    _ = try allocated();
+    const before = try allocated();
+    for (0..256) |_| try refuseAll(false);
+    const after = try allocated();
+    std.debug.print("decode_lifetime refused before={d} after={d}\n", .{ before, after });
+    try check("refusing leaves the live heap flat", after <= before);
+}
+test "malformedListRefused" {
+    try malformedListRefused();
+}
 test "uuidLengthRefused" {
     try uuidLengthRefused();
 }
@@ -166,8 +355,8 @@ const atf = if (builtin.is_test) struct {} else @cImport({
     @cInclude("atf-c.h");
 });
 extern fn atf_tp_main(c_int, [*c][*c]u8, *const fn ([*c]atf.atf_tp_t) callconv(.c) atf.atf_error_t) c_int;
-const names = [_][*:0]const u8{ "retainedDecodedChild", "repeatedDecodeHeap", "uuidLengthRefused" };
-const functions = [_]*const fn () anyerror!void{ &retainedDecodedChild, &repeatedDecodeHeap, &uuidLengthRefused };
+const names = [_][*:0]const u8{ "retainedDecodedChild", "repeatedDecodeHeap", "uuidLengthRefused", "malformedListRefused" };
+const functions = [_]*const fn () anyerror!void{ &retainedDecodedChild, &repeatedDecodeHeap, &uuidLengthRefused, &malformedListRefused };
 var cases: if (builtin.is_test) void else [names.len]atf.atf_tc_t = undefined;
 fn body(t: [*c]const atf.atf_tc_t) callconv(.c) void {
     _ = c.alarm(20);

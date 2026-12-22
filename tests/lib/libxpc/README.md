@@ -301,3 +301,13 @@ one INVALID, and so does a client of that name.
 `job.zig` runs a case's server as such a job (`start`), or the whole case when
 it looks at both ends in one process (`runCase`): the case then has the job's
 result, and prints what the job wrote.
+
+# Lists that libxpc cannot use (op-171)
+
+`decode_lifetime_test:malformedListRefused` writes lists byte by byte that no
+libxpc sends: a nested list whose header cannot be read, a key twice in one
+list, a nested list whose own type is not its pair's, 129 lists inside one
+another, the types `NV_TYPE_NUMBER`, `NV_TYPE_PTR` and `NV_TYPE_NVLIST`, a null
+with bytes behind it. Each is refused with `EINVAL` and no object, leaves
+nothing on the heap, and the same process reads the next list, which has 128
+lists inside one another, the most there are.
