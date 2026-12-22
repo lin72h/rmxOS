@@ -266,10 +266,10 @@ xpc_object_destroy(struct xpc_object *xo)
 
 	if (xo->xo_reply_port != MACH_PORT_NULL)
 		(void)mach_port_deallocate(mach_task_self(), xo->xo_reply_port);
-	/* Unused: the kernel tells the requester no reply will come. */
+	/* Unused: tell the requester that no reply will come. */
 	if (xo->xo_xpc_type == _XPC_TYPE_DICTIONARY &&
 	    xo->xo_reply_once != MACH_PORT_NULL)
-		(void)mach_port_deallocate(mach_task_self(), xo->xo_reply_once);
+		xpc_pipe_release_reply(xo->xo_reply_once, xo->xo_seqid);
 	free(xo->xo_audit_token);
 	free(xo);
 }
@@ -981,14 +981,15 @@ xpc_fd_slot_valid(mach_port_t name)
  * send right or a dead name (xpc_name_holds: a file there is closed by
  * mach_msg_destroy); the files' follow, each a file (xpc_fd_slot_valid). Each
  * file is made close-on-exec before an object owns it. *idp gets the
- * message's ID.
+ * message's ID. The sender of a refused request is told so on its send-once
+ * right, when the request got as far as its number (xpc_pipe_release_reply).
  */
 static int
 xpc_pipe_decode(struct xpc_recv_message *message, size_t capacity,
     bool own_reply, xpc_object_t *result, uint64_t *idp)
 {
 	mach_msg_header_t *request = &message->header;
-	mach_msg_port_descriptor_t *desc, *fds;
+	mach_msg_port_descriptor_t *desc, *fds, *reply;
 	struct xpc_port_table ports;
 	mach_msg_audit_trailer_t *tr;
 	struct xpc_object *xo;
@@ -999,8 +1000,12 @@ xpc_pipe_decode(struct xpc_recv_message *message, size_t capacity,
 	uint64_t id;
 	mach_port_t sonce;
 	char *base;
+	int error;
 
 	base = (char *)message;
+	error = EINVAL;
+	id = 0;
+	reply = NULL;
 	sonce = MACH_PORT_NULL;
 	ports.xpt_count = 0;
 	ports.xpt_taken = 0;
@@ -1019,6 +1024,7 @@ xpc_pipe_decode(struct xpc_recv_message *message, size_t capacity,
 		offset = XPC_WIRE_DATA(ndesc);
 		if (request->msgh_size < offset)
 			goto invalid;
+		memcpy(&id, base + offset - sizeof(uint64_t), sizeof(uint64_t));
 		desc = (mach_msg_port_descriptor_t *)(base + XPC_WIRE_DESCRIPTORS);
 		if (desc->type == MACH_MSG_PORT_DESCRIPTOR &&
 		    desc->disposition == MACH_MSG_TYPE_PORT_SEND_ONCE) {
@@ -1026,6 +1032,7 @@ xpc_pipe_decode(struct xpc_recv_message *message, size_t capacity,
 			    !xpc_name_holds(desc->name, MACH_PORT_RIGHT_SEND_ONCE))
 				goto invalid;
 			sonce = desc->name;
+			reply = desc;
 			desc++;
 			ndesc--;
 		}
@@ -1037,10 +1044,10 @@ xpc_pipe_decode(struct xpc_recv_message *message, size_t capacity,
 		offset = offsetof(struct xpc_message, data);
 		if (request->msgh_size < offset)
 			goto invalid;
+		memcpy(&id, base + offset - sizeof(uint64_t), sizeof(uint64_t));
 	}
 	memcpy(&size, base + offset - sizeof(uint64_t) - sizeof(size_t),
 	    sizeof(size_t));
-	memcpy(&id, base + offset - sizeof(uint64_t), sizeof(uint64_t));
 	if (size > request->msgh_size - offset)
 		goto invalid;
 	tr = (mach_msg_audit_trailer_t *)(base + body);
@@ -1075,10 +1082,9 @@ xpc_pipe_decode(struct xpc_recv_message *message, size_t capacity,
 	}
 #endif
 	if (token == NULL) {
-		/* No object owns a right yet: the message's go once, here. */
-		nvlist_destroy(nv);
-		mach_msg_destroy(request);
-		return (ENOMEM);
+		/* No object owns a right yet: the message's go once, below. */
+		error = ENOMEM;
+		goto invalid_list;
 	}
 	memcpy(token, &tr->msgh_audit, sizeof(*token));
 	/*
@@ -1101,8 +1107,8 @@ xpc_pipe_decode(struct xpc_recv_message *message, size_t capacity,
 			(void)close(ports.xpt_fds[i]);
 	if (xo == NULL) {
 		free(token);
-		mach_msg_destroy(request);
-		return (ENOMEM);
+		error = ENOMEM;
+		goto invalid;
 	}
 	xo->xo_audit_token = token;
 	xo->xo_flags |= _XPC_FROM_WIRE;
@@ -1120,15 +1126,18 @@ xpc_pipe_decode(struct xpc_recv_message *message, size_t capacity,
 invalid_list:
 	nvlist_destroy(nv);
 invalid:
+	if (reply != NULL) {
+		reply->name = MACH_PORT_NULL;
+		xpc_pipe_release_reply(sonce, id);
+	}
 	mach_msg_destroy(request);
-	return (EINVAL);
+	return (error);
 }
 
 /*
- * What a listener's side says to a client about conversation number, beside
- * the program's messages: a header and the number. A library that does not
- * know the ID finds the message too short for one of ours, destroys it, and
- * goes on.
+ * What libxpc says to the other side about conversation number, beside the
+ * program's messages: a header and the number. A library that does not know the
+ * ID finds the message too short for one of ours, destroys it, and goes on.
  */
 struct xpc_note {
 	mach_msg_header_t header;
@@ -1172,6 +1181,35 @@ xpc_pipe_send_note(mach_port_t client, mach_msg_id_t id, mach_port_t local,
 }
 
 /*
+ * Release the send-once right of a request that gets no answer, the request's
+ * ID being id. Of a numbered request the requester is told that it was released
+ * (XPC_PIPE_UNANSWERED_ID): so the kernel's own notice, which it gets when a
+ * process ends with the right, says that. An older library's request, or a note
+ * that could not go, leaves only the kernel's. A send to a send-once right does
+ * not wait for room.
+ */
+__private_extern__ void
+xpc_pipe_release_reply(mach_port_t sonce, uint64_t id)
+{
+	struct xpc_note note;
+	kern_return_t kr;
+
+	if (XPC_ID_CONVERSATION(id) != 0) {
+		memset(&note, 0, sizeof(note));
+		note.header.msgh_bits =
+		    MACH_MSGH_BITS(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0);
+		note.header.msgh_size = sizeof(note);
+		note.header.msgh_remote_port = sonce;
+		note.header.msgh_id = XPC_PIPE_UNANSWERED_ID;
+		note.number = XPC_ID_CONVERSATION(id);
+		kr = mach_msg_send(&note.header);
+		if (kr == KERN_SUCCESS || !xpc_send_kept(kr))
+			return;
+	}
+	(void)mach_port_deallocate(mach_task_self(), sonce);
+}
+
+/*
  * Whether message is the note id, and its number. Only the introduction carries
  * a right, a send right.
  */
@@ -1196,33 +1234,39 @@ xpc_pipe_is_note(const struct xpc_recv_message *message, mach_msg_id_t id,
 }
 
 /*
- * Whether message is the kernel's MACH_NOTIFY_NO_SENDERS. Anyone with a send
- * right can send its ID and size, so the trailer decides: the kernel writes
- * the sender's tokens there, its own for its own messages. No process has its
- * security token, nor an audit token of zeros, which would be pid 0's.
+ * Whether message is the kernel's notification id, of size bytes. Anyone with a
+ * right to the port can send its ID and size, so the trailer decides: the kernel
+ * writes the sender's tokens there, its own for its own messages. No process has
+ * its security token, nor an audit token of zeros, which would be pid 0's.
  */
 static bool
-xpc_pipe_no_senders(const struct xpc_recv_message *message, uint64_t *count)
+xpc_pipe_is_notice(const struct xpc_recv_message *message, mach_msg_id_t id,
+    mach_msg_size_t size)
 {
 	static const security_token_t security = KERNEL_SECURITY_TOKEN_VALUE;
 	static const audit_token_t audit = KERNEL_AUDIT_TOKEN_VALUE;
-	const mach_no_senders_notification_t *notice;
 	const mach_msg_audit_trailer_t *tr;
 
-	notice = (const void *)message;
-	if (notice->not_header.msgh_id != MACH_NOTIFY_NO_SENDERS ||
-	    (notice->not_header.msgh_bits & MACH_MSGH_BITS_COMPLEX) != 0 ||
-	    notice->not_header.msgh_size !=
-	    offsetof(mach_no_senders_notification_t, trailer))
+	if (message->header.msgh_id != id ||
+	    (message->header.msgh_bits & MACH_MSGH_BITS_COMPLEX) != 0 ||
+	    message->header.msgh_size != size)
 		return (false);
-	tr = (const void *)((const char *)message +
-	    round_msg(notice->not_header.msgh_size));
-	if (tr->msgh_trailer_type != MACH_MSG_TRAILER_FORMAT_0 ||
-	    tr->msgh_trailer_size < sizeof(*tr) ||
-	    memcmp(&tr->msgh_sender, &security, sizeof(security)) != 0 ||
-	    memcmp(&tr->msgh_audit, &audit, sizeof(audit)) != 0)
+	tr = (const void *)((const char *)message + round_msg(size));
+	return (tr->msgh_trailer_type == MACH_MSG_TRAILER_FORMAT_0 &&
+	    tr->msgh_trailer_size >= sizeof(*tr) &&
+	    memcmp(&tr->msgh_sender, &security, sizeof(security)) == 0 &&
+	    memcmp(&tr->msgh_audit, &audit, sizeof(audit)) == 0);
+}
+
+static bool
+xpc_pipe_no_senders(const struct xpc_recv_message *message, uint64_t *count)
+{
+
+	if (!xpc_pipe_is_notice(message, MACH_NOTIFY_NO_SENDERS,
+	    offsetof(mach_no_senders_notification_t, trailer)))
 		return (false);
-	*count = notice->not_count;
+	*count = ((const mach_no_senders_notification_t *)
+	    (const void *)message)->not_count;
 	return (true);
 }
 
@@ -1272,8 +1316,10 @@ xpc_pipe_drop(mach_port_t local)
  * buffer of its own. One that is not read (over the cap, no memory for its
  * buffer, or too large again) is logged, taken off the queue once, and
  * returned as EMSGSIZE or ENOMEM: one message handled, none for the caller.
- * The kernel's no-senders notification is XPC_PIPE_NO_SENDERS, word that a
- * conversation is over XPC_PIPE_PEER_GONE, and a new peer's XPC_PIPE_PEER_HERE.
+ * The kernel's no-senders notification is XPC_PIPE_NO_SENDERS and its send-once
+ * notification XPC_PIPE_SEND_ONCE. Word that a conversation is over is
+ * XPC_PIPE_PEER_GONE, a new peer's XPC_PIPE_PEER_HERE, and that a request was
+ * released XPC_PIPE_UNANSWERED.
  */
 int
 xpc_pipe_receive(mach_port_t local, mach_port_t *remote, xpc_object_t *result,
@@ -1333,10 +1379,15 @@ xpc_pipe_receive(mach_port_t local, mach_port_t *remote, xpc_object_t *result,
 	}
 	if (xpc_pipe_no_senders(buf, id))
 		error = XPC_PIPE_NO_SENDERS;
+	else if (xpc_pipe_is_notice(buf, MACH_NOTIFY_SEND_ONCE,
+	    offsetof(mach_send_once_notification_t, trailer)))
+		error = XPC_PIPE_SEND_ONCE;
 	else if (xpc_pipe_is_note(buf, XPC_PIPE_PEER_GONE_ID, id))
 		error = XPC_PIPE_PEER_GONE;
 	else if (xpc_pipe_is_note(buf, XPC_PIPE_PEER_HERE_ID, id))
 		error = XPC_PIPE_PEER_HERE;
+	else if (xpc_pipe_is_note(buf, XPC_PIPE_UNANSWERED_ID, id))
+		error = XPC_PIPE_UNANSWERED;
 	else
 		error = xpc_pipe_decode(buf, capacity, false, result, id);
 	if (error == 0 || error == XPC_PIPE_PEER_HERE) {

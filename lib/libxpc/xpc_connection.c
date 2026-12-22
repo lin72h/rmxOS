@@ -48,16 +48,6 @@
 
 #define XPC_CONNECTION_NEXT_ID(conn) (atomic_fetchadd_64(&conn->xc_last_id, 1))
 
-/*
- * A client's message has the number of its conversation as its ID, marked as
- * such, and the first one that goes to the kernel in a conversation says so.
- * An older client's IDs count its messages: no mark.
- */
-#define XPC_ID_NUMBERED		(1ULL << 63)
-#define XPC_ID_FIRST		(1ULL << 62)
-/* The conversation an ID names, with the mark; 0 for an older library's ID. */
-#define XPC_ID_CONVERSATION(id)	\
-    (((id) & XPC_ID_NUMBERED) != 0 ? (id) & ~XPC_ID_FIRST : 0)
 #define XPC_CONVERSATION_ID(number)	((number) | XPC_ID_NUMBERED)
 
 struct xpc_send_context {
@@ -78,8 +68,14 @@ static void xpc_connection_recv_message(void *context);
 static bool xpc_connection_arm_reply(struct xpc_connection *conn,
     struct xpc_pending_call *call);
 static void xpc_connection_reply_event(void *context);
-static void xpc_connection_handle_reply(struct xpc_pending_call *call,
+static bool xpc_connection_handle_reply(struct xpc_pending_call *call,
     bool take);
+static void xpc_connection_drop_call(struct xpc_connection *conn,
+    struct xpc_pending_call *call);
+static void xpc_connection_drain_replies(struct xpc_connection *conn,
+    uint64_t lost);
+static bool xpc_connection_introduced(struct xpc_connection *conn,
+    uint64_t number);
 static void xpc_connection_reply_cancelled(void *context);
 static bool xpc_connection_claim(struct xpc_connection *conn,
     struct xpc_pending_call *call);
@@ -997,8 +993,8 @@ xpc_send(xpc_connection_t xconn, xpc_object_t message, uint64_t id,
 	/*
 	 * A reply goes on its request's send-once right, which it takes out
 	 * first: no later send can name it. Once used, the reply goes nowhere.
-	 * An unsent right the send left ours is released here; if it is live,
-	 * the kernel tells the requester. One the kernel took with a message
+	 * An unsent right the send left ours is released here, which tells the
+	 * requester (xpc_pipe_release_reply). One the kernel took with a message
 	 * it then refused (an endpoint it could not copy in) was destroyed
 	 * there, which told the requester, and its name may already be
 	 * another right's (xpc_pipe_send_reply). Either way the outcome is the
@@ -1016,7 +1012,7 @@ xpc_send(xpc_connection_t xconn, xpc_object_t message, uint64_t id,
 			return (true);
 		}
 		if (kept)
-			(void)mach_port_deallocate(mach_task_self(), sonce);
+			xpc_pipe_release_reply(sonce, id);
 		return (false);
 	}
 	client = xpc_connection_is_client(conn);
@@ -1152,8 +1148,8 @@ xpc_pending_release(struct xpc_pending_call *call)
 
 /*
  * Detach call from xc_pending if it is still listed there. True makes the
- * caller the one path that completes it: its reply, a send-once
- * notification, a request that did not go out, or the flush of
+ * caller the one path that completes it: its reply, word that none will
+ * come, a request that did not go out, or the flush of
  * cancellation, interruption, the remote's death or destruction.
  */
 static bool
@@ -1221,8 +1217,9 @@ xpc_connection_drop_error(struct xpc_connection *conn)
 
 /*
  * The call's reply port: a receive right of its own, and a source on it that
- * takes the one message the request's send-once right can bring, the reply
- * or the kernel's MACH_NOTIFY_SEND_ONCE. The source holds the connection and
+ * takes the one message the request's send-once right can bring: the reply,
+ * the word that the request was released (XPC_PIPE_UNANSWERED_ID), or the
+ * kernel's MACH_NOTIFY_SEND_ONCE. The source holds the connection and
  * a reference on the call until its cancel handler. False: nothing was kept.
  *
  * The source runs on the connection's receive queue, as a reply did when it
@@ -1265,16 +1262,16 @@ xpc_connection_arm_reply(struct xpc_connection *conn,
 /*
  * The reply port's one message, if it is there. Whatever it is, the source is
  * done after it. With take, a loss that this message is a sign of is looked for
- * and reported here; a caller without it does that itself. Runs on the receive
- * queue.
+ * and reported here. A caller without it does that itself: true tells it that no
+ * reply will come, and leaves it the call. Runs on the receive queue.
  */
-static void
+static bool
 xpc_connection_handle_reply(struct xpc_pending_call *call, bool take)
 {
 	struct xpc_connection *conn;
-	xpc_object_t result, error;
+	xpc_object_t result;
 	mach_port_t remote;
-	uint64_t id;
+	uint64_t id, number;
 	int kr;
 	bool claimed;
 
@@ -1282,49 +1279,67 @@ xpc_connection_handle_reply(struct xpc_pending_call *call, bool take)
 	result = NULL;
 	kr = xpc_pipe_receive(call->xp_reply_port, &remote, &result, &id);
 	if (kr == MACH_RCV_TIMED_OUT || kr == MACH_RCV_INTERRUPTED)
-		return;
-	if (kr == 0) {
-		/* The reply owns the header right it came with, if any. */
-		((struct xpc_object *)result)->xo_reply_port = remote;
-		xpc_connection_set_credentials(conn,
-		    ((struct xpc_object *)result)->xo_audit_token);
-		error = NULL;
-	} else {
+		return (false);
+	dispatch_source_cancel(call->xp_reply_source);
+	if (kr != 0) {
 		/*
-		 * MACH_NOTIFY_SEND_ONCE, a message that is no reply, or a reply
-		 * not read (xpc_pipe_receive's EMSGSIZE or ENOMEM): dropped.
-		 * When the peer itself has gone, that comes first: then this
-		 * request's handler learns of the loss, and what it sends is
-		 * the next conversation's.
+		 * Word that the request was released, the kernel's notice, a
+		 * message that is no reply, or a reply not read
+		 * (xpc_pipe_receive's EMSGSIZE or ENOMEM): dropped. When the
+		 * peer itself has gone, that comes first: then this request's
+		 * handler learns of the loss, and what it sends is the next
+		 * conversation's. The kernel's notice says so itself when the
+		 * peer has introduced itself, as that peer's library sends word
+		 * of a request that it releases. Its other signs, such as the
+		 * death of the peer's port, can come later.
 		 */
 		if (kr == XPC_PIPE_PEER_HERE && MACH_PORT_VALID(remote))
 			(void)mach_port_deallocate(mach_task_self(), remote);
-		if (take && xpc_connection_is_client(conn) &&
-		    !atomic_load_acq_int(&conn->xc_cancelled))
+		if (!take)
+			return (true);
+		if (xpc_connection_is_client(conn) &&
+		    !atomic_load_acq_int(&conn->xc_cancelled)) {
 			xpc_connection_take(conn);
-		error = xpc_connection_drop_error(conn);
+			number = call->xp_id & ~XPC_ID_NUMBERED;
+			if (kr == XPC_PIPE_SEND_ONCE &&
+			    xpc_connection_introduced(conn, number))
+				xpc_connection_drain_replies(conn, number);
+		}
+		xpc_connection_drop_call(conn, call);
+		return (true);
 	}
+	/* The reply owns the header right it came with, if any. */
+	((struct xpc_object *)result)->xo_reply_port = remote;
+	xpc_connection_set_credentials(conn,
+	    ((struct xpc_object *)result)->xo_audit_token);
 	pthread_mutex_lock(&conn->xc_pending_lock);
 	claimed = xpc_connection_claim_locked(conn, call);
-	if (claimed && result != NULL && call->xp_queue == NULL)
+	if (claimed && call->xp_queue == NULL)
 		xpc_connection_track_reply(conn, call);
 	pthread_mutex_unlock(&conn->xc_pending_lock);
 	if (claimed) {
 		/* Keep the message's right while the reply handler can run. */
-		if (result != NULL)
-			xpc_retain(result);
-		call->xp_response = error != NULL ? xpc_retain(error) : result;
+		call->xp_response = xpc_retain(result);
 		xpc_connection_dispatch_pending(conn, call);
 		/* Queue the reply before reporting a dead header port. */
-		if (result != NULL) {
-			xpc_connection_arm_peer_source(conn, remote, id);
-			xpc_release(result);
-			if (take && remote == MACH_PORT_DEAD)
-				xpc_connection_take(conn);
-		}
-	} else if (result != NULL)
-		xpc_release(result);
-	dispatch_source_cancel(call->xp_reply_source);
+		xpc_connection_arm_peer_source(conn, remote, id);
+	}
+	xpc_release(result);
+	if (claimed && take && remote == MACH_PORT_DEAD)
+		xpc_connection_take(conn);
+	return (false);
+}
+
+/* No reply will come for call. A loss reported before this has completed it. */
+static void
+xpc_connection_drop_call(struct xpc_connection *conn,
+    struct xpc_pending_call *call)
+{
+
+	if (!xpc_connection_claim(conn, call))
+		return;
+	call->xp_response = xpc_retain(xpc_connection_drop_error(conn));
+	xpc_connection_dispatch_pending(conn, call);
 }
 
 static void
@@ -1333,22 +1348,30 @@ xpc_connection_reply_event(void *context)
 	struct xpc_pending_call *call;
 
 	call = context;
-	xpc_connection_handle_reply(call, true);
+	(void)xpc_connection_handle_reply(call, true);
 }
 
 /*
- * Handle the replies that are already on their calls' ports. The peer sent
- * them before it went, so they come before the news of that. Runs on the
- * receive queue, as their sources do, so no call loses its connection here.
+ * Conversation lost is over: handle the replies that are already on their calls'
+ * ports, which the peer sent before it went, and then report the loss. It
+ * completes the calls that get no reply, those included whose ports say so by
+ * now: their handlers have to learn of it. Nothing when lost is not the current
+ * conversation. With 0 there is no loss to report. Runs on the receive queue, as
+ * the calls' sources do, so no call loses its connection here.
  */
 static void
-xpc_connection_drain_replies(struct xpc_connection *conn)
+xpc_connection_drain_replies(struct xpc_connection *conn, uint64_t lost)
 {
 	struct xpc_pending_call *call, **calls;
 	size_t count, i;
 
 	count = i = 0;
 	pthread_mutex_lock(&conn->xc_pending_lock);
+	if (lost != 0 &&
+	    (lost != conn->xc_conversation || lost <= conn->xc_over)) {
+		pthread_mutex_unlock(&conn->xc_pending_lock);
+		return;
+	}
 	TAILQ_FOREACH(call, &conn->xc_pending, xp_link)
 		count++;
 	calls = count != 0 ? malloc(count * sizeof(*calls)) : NULL;
@@ -1360,7 +1383,17 @@ xpc_connection_drain_replies(struct xpc_connection *conn)
 	}
 	pthread_mutex_unlock(&conn->xc_pending_lock);
 	for (count = i, i = 0; i < count; i++) {
-		xpc_connection_handle_reply(calls[i], false);
+		if (xpc_connection_handle_reply(calls[i], false))
+			continue;
+		xpc_pending_release(calls[i]);
+		calls[i] = NULL;
+	}
+	if (lost != 0)
+		xpc_connection_lost(conn, lost);
+	for (i = 0; i < count; i++) {
+		if (calls[i] == NULL)
+			continue;
+		xpc_connection_drop_call(conn, calls[i]);
 		xpc_pending_release(calls[i]);
 	}
 	free(calls);
@@ -1533,7 +1566,8 @@ xpc_connection_report_cancel(struct xpc_connection *conn)
  * Every sign of a loss comes here with the number it is about: a refused send,
  * a failed lookup, the word of the listener's side (XPC_PIPE_PEER_GONE_ID), the
  * death of the peer's port or of the remote, the last send right to the
- * client's port. A sign of a conversation that is over says nothing, so each
+ * client's port, the kernel's notice for a request that a peer had which
+ * introduced itself. A sign of a conversation that is over says nothing, so each
  * loss is told once, whichever sign is first: one INTERRUPTED for the handler
  * and one for each request that waits.
  *
@@ -1596,6 +1630,18 @@ xpc_connection_learned(struct xpc_connection *conn, uint64_t number)
 	if (number == conn->xc_conversation && number <= conn->xc_over)
 		conn->xc_conversation++;
 	pthread_mutex_unlock(&conn->xc_pending_lock);
+}
+
+/* The peer of conversation number has introduced itself. */
+static bool
+xpc_connection_introduced(struct xpc_connection *conn, uint64_t number)
+{
+	bool introduced;
+
+	pthread_mutex_lock(&conn->xc_pending_lock);
+	introduced = number != 0 && number == conn->xc_introduced;
+	pthread_mutex_unlock(&conn->xc_pending_lock);
+	return (introduced);
 }
 
 static void
@@ -1944,15 +1990,15 @@ xpc_connection_remote_dead(void *context)
 		return;
 	}
 	xpc_connection_take(conn);
-	xpc_connection_drain_replies(conn);
 	if (xpc_connection_can_reconnect(conn)) {
 		/* Conversation 1 has its remote before it is opened. */
 		pthread_mutex_lock(&conn->xc_pending_lock);
 		number = conn->xc_opened != 0 ? conn->xc_opened : 1;
 		pthread_mutex_unlock(&conn->xc_pending_lock);
-		xpc_connection_lost(conn, number);
+		xpc_connection_drain_replies(conn, number);
 		return;
 	}
+	xpc_connection_drain_replies(conn, 0);
 	/* Behind the messages just taken, which a cancel now would drop. */
 	xpc_retain(conn);
 	dispatch_async(conn->xc_recv_queue, ^{
@@ -2162,10 +2208,8 @@ xpc_connection_no_senders(struct xpc_connection *conn, mach_port_mscount_t made)
 	}
 	pthread_mutex_unlock(&conn->xc_pending_lock);
 	pthread_mutex_unlock(&conn->xc_remote_lock);
-	if (number != 0) {
-		xpc_connection_drain_replies(conn);
-		xpc_connection_lost(conn, number);
-	}
+	if (number != 0)
+		xpc_connection_drain_replies(conn, number);
 }
 
 static void
@@ -2301,8 +2345,7 @@ xpc_connection_take(struct xpc_connection *conn)
 		return;
 	while (xpc_connection_receive_one(conn))
 		;
-	xpc_connection_drain_replies(conn);
-	xpc_connection_lost(conn, number);
+	xpc_connection_drain_replies(conn, number);
 }
 
 static void
@@ -2368,7 +2411,7 @@ xpc_connection_receive_one(struct xpc_connection *conn)
 	xpc_object_t result;
 	mach_port_t remote;
 	kern_return_t kr;
-	uint64_t conversation, id;
+	uint64_t conversation, id, number;
 	bool ending, first;
 
 	/* What a cancelled listener leaves is for the next one of its name. */
@@ -2383,15 +2426,23 @@ xpc_connection_receive_one(struct xpc_connection *conn)
 		return (true);
 	}
 	if (kr == XPC_PIPE_PEER_GONE) {
-		if (xpc_connection_is_client(conn)) {
-			xpc_connection_drain_replies(conn);
-			xpc_connection_lost(conn, id & ~XPC_ID_NUMBERED);
-		}
+		number = id & ~XPC_ID_NUMBERED;
+		if (number != 0 && xpc_connection_is_client(conn))
+			xpc_connection_drain_replies(conn, number);
 		return (true);
 	}
+	/* On this port they are about no request. */
+	if (kr == XPC_PIPE_SEND_ONCE || kr == XPC_PIPE_UNANSWERED)
+		return (true);
 	if (kr == XPC_PIPE_PEER_HERE) {
-		if (xpc_connection_is_client(conn))
+		if (xpc_connection_is_client(conn)) {
+			number = id & ~XPC_ID_NUMBERED;
+			pthread_mutex_lock(&conn->xc_pending_lock);
+			if (number == conn->xc_opened)
+				conn->xc_introduced = number;
+			pthread_mutex_unlock(&conn->xc_pending_lock);
 			xpc_connection_arm_peer_source(conn, remote, id);
+		}
 		if (MACH_PORT_VALID(remote))
 			(void)mach_port_deallocate(mach_task_self(), remote);
 		return (true);

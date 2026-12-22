@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause
 // rmxOS-only wire fixture. Exercise the existing real pipe decoder through
 // XPC_CONSUMER_FIXTURE's receive seam; no Mach call or fake decoder is used.
+// Only malformedListRefused's last part, not in a host's `zig test`, sends a
+// message: to a job of its own.
 const std = @import("std");
 const builtin = @import("builtin");
 const c = @cImport({
@@ -338,6 +340,112 @@ pub fn malformedListRefused() !void {
     const after = try allocated();
     std.debug.print("decode_lifetime refused before={d} after={d}\n", .{ before, after });
     try check("refusing leaves the live heap flat", after <= before);
+    if (!builtin.is_test) try refusedElsewhere();
+}
+
+// ---- the same, asked for by a client in another process -----------------------
+//
+// The service is a job. This program's own mach_msg_send, which libxpc calls for
+// each message, spoils one request of the real client's: a key comes twice in it.
+const O = c.xpc_object_t;
+const Block = extern struct {
+    isa: ?*anyopaque,
+    flags: c_int = 1 << 28, // a global block: never copied
+    reserved: c_int = 0,
+    invoke: *const fn (*Block, O) callconv(.c) void,
+    descriptor: *const extern struct { reserved: c_ulong, size: c_ulong } = &.{ .reserved = 0, .size = @sizeOf(Block) },
+};
+extern var _NSConcreteGlobalBlock: [32]?*anyopaque;
+extern const _xpc_error_connection_interrupted: u8;
+extern const _xpc_type_connection: u8;
+extern const _xpc_type_dictionary: u8;
+extern fn xpc_connection_create_mach_service([*:0]const u8, ?*anyopaque, u64) O;
+extern fn xpc_connection_set_event_handler(O, *Block) void;
+extern fn xpc_connection_resume(O) void;
+extern fn xpc_connection_cancel(O) void;
+extern fn xpc_connection_send_message(O, O) void;
+extern fn xpc_connection_send_message_with_reply_sync(O, O) O;
+extern fn xpc_get_type(O) ?*const anyopaque;
+var on_listener: Block = undefined;
+var on_peer: Block = undefined;
+var on_client: Block = undefined;
+var peers: u64 = 0;
+var the_peer: O = null; // the last one
+var client_events: u64 = 0;
+var spoil: bool = false;
+var spoiled: u64 = 0;
+fn spoilingSend(h: *c.mach_msg_header_t) callconv(.c) c_int {
+    const bytes = @as([*]u8, @ptrCast(h))[0..h.msgh_size];
+    if (@atomicLoad(bool, &spoil, .seq_cst)) if (std.mem.indexOf(u8, bytes, "twicf\x00")) |at| {
+        bytes[at + 4] = 'e';
+        spoiled += 1;
+    };
+    return c.mach_msg(h, c.MACH_SEND_MSG, h.msgh_size, 0, 0, c.MACH_MSG_TIMEOUT_NONE, 0);
+}
+fn isA(o: O, kind: *const u8) bool {
+    return xpc_get_type(o) == @as(?*const anyopaque, @ptrCast(kind));
+}
+fn listenerEvent(_: *Block, o: O) callconv(.c) void {
+    if (!isA(o, &_xpc_type_connection)) return;
+    peers += 1;
+    the_peer = c.xpc_retain(o);
+    xpc_connection_set_event_handler(o, &on_peer);
+    xpc_connection_resume(o);
+}
+fn peerEvent(_: *Block, o: O) callconv(.c) void {
+    if (!isA(o, &_xpc_type_dictionary)) return;
+    const r = c.xpc_dictionary_create_reply(o) orelse return;
+    c.xpc_dictionary_set_uint64(r, "peers", peers);
+    c.xpc_dictionary_set_uint64(r, "pid", @intCast(c.getpid()));
+    xpc_connection_send_message(the_peer, r);
+    c.xpc_release(r);
+}
+fn clientEvent(_: *Block, _: O) callconv(.c) void {
+    _ = @atomicRmw(u64, &client_events, .Add, 1, .seq_cst);
+}
+fn badListServer(name: [*:0]const u8) noreturn {
+    _ = c.alarm(60);
+    on_listener = .{ .isa = @ptrCast(&_NSConcreteGlobalBlock), .invoke = &listenerEvent };
+    on_peer = .{ .isa = @ptrCast(&_NSConcreteGlobalBlock), .invoke = &peerEvent };
+    const l = xpc_connection_create_mach_service(name, null, 1) orelse c._exit(80);
+    xpc_connection_set_event_handler(l, &on_listener);
+    xpc_connection_resume(l);
+    while (true) _ = c.pause();
+}
+fn request(conn: O) O {
+    const m = c.xpc_dictionary_create(null, null, 0);
+    c.xpc_dictionary_set_uint64(m, "twice", 1);
+    c.xpc_dictionary_set_uint64(m, "twicf", 2);
+    defer c.xpc_release(m);
+    return xpc_connection_send_message_with_reply_sync(conn, m);
+}
+fn refusedElsewhere() !void {
+    var buffer: [96:0]u8 = undefined;
+    const name = try std.fmt.bufPrintZ(&buffer, "org.rmxos.op182.badlist.{d}", .{c.getpid()});
+    job.start(.{ .label = name, .services = &.{name}, .args = &.{ "--bad-list-server", name } });
+    on_client = .{ .isa = @ptrCast(&_NSConcreteGlobalBlock), .invoke = &clientEvent };
+    const conn = xpc_connection_create_mach_service(name, null, 0);
+    try check("a client of the service", conn != null);
+    xpc_connection_set_event_handler(conn, &on_client);
+    xpc_connection_resume(conn);
+    const before = request(conn);
+    try check("the request before it is answered", isA(before, &_xpc_type_dictionary));
+    @atomicStore(bool, &spoil, true, .seq_cst);
+    const refused = request(conn);
+    @atomicStore(bool, &spoil, false, .seq_cst);
+    try check("one request was spoiled", spoiled == 1);
+    try check("it is interrupted", @intFromPtr(refused) == @intFromPtr(&_xpc_error_connection_interrupted));
+    const after = request(conn);
+    try check("the request after it is answered", isA(after, &_xpc_type_dictionary));
+    _ = c.usleep(300_000);
+    std.debug.print("decode_lifetime elsewhere pid={d},{d} peers={d} events={d}\n", .{ c.xpc_dictionary_get_uint64(before, "pid"), c.xpc_dictionary_get_uint64(after, "pid"), c.xpc_dictionary_get_uint64(after, "peers"), @atomicLoad(u64, &client_events, .seq_cst) });
+    try check("by the same process", c.xpc_dictionary_get_uint64(before, "pid") == c.xpc_dictionary_get_uint64(after, "pid"));
+    try check("at the same peer", c.xpc_dictionary_get_uint64(after, "peers") == 1);
+    try check("the client gets no event", @atomicLoad(u64, &client_events, .seq_cst) == 0);
+    c.xpc_release(before);
+    c.xpc_release(after);
+    xpc_connection_cancel(conn);
+    c.xpc_release(conn);
 }
 test "malformedListRefused" {
     try malformedListRefused();
@@ -351,6 +459,7 @@ test "retainedDecodedChild" {
 test "repeatedDecodeHeap" {
     try repeatedDecodeHeap();
 }
+const job = if (builtin.is_test) struct {} else @import("job.zig");
 const atf = if (builtin.is_test) struct {} else @cImport({
     @cInclude("atf-c.h");
 });
@@ -359,24 +468,33 @@ const names = [_][*:0]const u8{ "retainedDecodedChild", "repeatedDecodeHeap", "u
 const functions = [_]*const fn () anyerror!void{ &retainedDecodedChild, &repeatedDecodeHeap, &uuidLengthRefused, &malformedListRefused };
 var cases: if (builtin.is_test) void else [names.len]atf.atf_tc_t = undefined;
 fn body(t: [*c]const atf.atf_tc_t) callconv(.c) void {
-    _ = c.alarm(20);
+    _ = c.alarm(40);
     for (names, functions) |name, f| if (std.mem.eql(u8, std.mem.span(atf.atf_tc_get_ident(t)), std.mem.span(name))) {
         f() catch atf.atf_tc_fail("decoder contract failed; see named check");
         return;
     };
     atf.atf_tc_fail("unknown case");
 }
+fn head(t: [*c]atf.atf_tc_t) callconv(.c) void {
+    // It loads a job.
+    if (std.mem.eql(u8, std.mem.span(atf.atf_tc_get_ident(t)), "malformedListRefused"))
+        _ = atf.atf_tc_set_md_var(t, "require.user", "%s", "root");
+}
 fn add(tp: [*c]atf.atf_tp_t) callconv(.c) atf.atf_error_t {
     for (names, 0..) |name, i| {
-        const err = atf.atf_tc_init(&cases[i], name, null, &body, null, atf.atf_tp_get_config(tp));
+        const err = atf.atf_tc_init(&cases[i], name, &head, &body, null, atf.atf_tp_get_config(tp));
         if (atf.atf_is_error(err)) return err;
         _ = atf.atf_tp_add_tc(tp, &cases[i]);
     }
     return atf.atf_no_error();
 }
 pub fn main(argc: c_int, argv: [*c][*c]u8) callconv(.c) c_int {
+    if (argc == 3 and std.mem.eql(u8, std.mem.span(argv[1]), "--bad-list-server")) badListServer(argv[2]);
     return atf_tp_main(argc, argv, &add);
 }
 comptime {
-    if (!builtin.is_test) @export(&main, .{ .name = "main" });
+    if (!builtin.is_test) {
+        @export(&main, .{ .name = "main" });
+        @export(&spoilingSend, .{ .name = "mach_msg_send" });
+    }
 }

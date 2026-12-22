@@ -45,8 +45,8 @@ object_model_test: ${.CURDIR}/object_model.zig ${XPC_SO}
 	    ${SYSROOT}/lib/libthr.so.3 ${ATF_C_ARCHIVE} -target x86_64-freebsd -lc \
 	    --sysroot ${ZIG_SYSROOT} -I${SYSROOT}/usr/include -idirafter ${SYSROOT}/usr/include/apple -I${SRCTOP}/contrib/atf \
 	    -I${SRCTOP}/sys -rpath ${XPC_TEST_RPATH} -femit-bin=${.TARGET}
-decode_lifetime_test: ${.CURDIR}/decode_lifetime.zig ${XPC_SO}
-	${ZIG} build-exe ${.ALLSRC} ${ATF_C_ARCHIVE} -target x86_64-freebsd -lc \
+decode_lifetime_test: ${.CURDIR}/decode_lifetime.zig ${.CURDIR}/job.zig ${XPC_SO}
+	${ZIG} build-exe ${.ALLSRC:N*/job.zig} ${SYSROOT}/usr/lib/libmach.so.5 ${SYSROOT}/usr/lib/libBlocksRuntime.so ${ATF_C_ARCHIVE} -target x86_64-freebsd -lc \
 	    --sysroot ${ZIG_SYSROOT} -I${SYSROOT}/usr/include -idirafter ${SYSROOT}/usr/include/apple -I${SRCTOP}/contrib/atf \
 	    -I${SRCTOP}/sys -I${SRCTOP}/lib/libxpc -I${.CURDIR} -rpath ${XPC_TEST_RPATH} -femit-bin=${.TARGET}
 stage_a_test: ${.CURDIR}/stage_a.zig ${.CURDIR}/job.zig ${XPC_SO}

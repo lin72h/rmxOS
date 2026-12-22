@@ -4,9 +4,9 @@
 // prematurely before the reply was received, the
 // XPC_ERROR_CONNECTION_INTERRUPTED error will be returned." A request that
 // expects a reply carries its own send-once right to a reply port of its
-// own; a server that drops the request unanswered (releases it, or exits
-// holding it) makes the kernel send MACH_NOTIFY_SEND_ONCE to that port, and
-// the call completes once with an error.
+// own. A server that releases the request unanswered says so there
+// (XPC_PIPE_UNANSWERED_ID), and one that exits holding it makes the kernel send
+// MACH_NOTIFY_SEND_ONCE: either way the call completes once with an error.
 //
 // The program links libxpc.so.5 by its soname with no run path, so
 // LD_LIBRARY_PATH selects the library under test; each case prints the path
@@ -2773,12 +2773,18 @@ const PUSHED = 1000;
 const DROP_PEER = 25; // cancels this peer, holding the request
 const DROP_LISTENER = 26; // cancels the listener after the reply
 const LAST_REPLY = 102; // ends when the reply is out
+const DROP_REQUEST = 30; // releases this request unanswered
+const KEPT = 41; // this, 43 and 45 are kept for the next three
+const DROP_KEPT = 50; // releases the second one
+const DROP_REPLY = 52; // makes the second one's reply, and releases both unsent
+const ANSWER_KEPT = 54; // answers the first and the third
 var life_queue: O = null;
 var life_listener: O = null;
 var life_fifo: c_int = -1;
 var life_peers: u64 = 0;
 var life_served: u64 = 0;
 var life_first: u64 = 0;
+var life_kept: [3]O = @splat(null);
 fn lifeTell() void {
     const pid = c.getpid();
     _ = c.write(life_fifo, &pid, @sizeOf(c.pid_t));
@@ -2791,23 +2797,7 @@ fn lifeSay(comptime format: []const u8, args: anytype) void {
 fn lifeEnd(_: *const OutBlock) callconv(.c) void {
     c._exit(0);
 }
-fn lifePeer(_: ?*anyopaque, peer: O, o: O) callconv(.c) void {
-    const code = eventCode(o);
-    if (code == INVALID) lifeSay("life peer INVALID", .{});
-    if (code >= INVALID) return;
-    lifeSay("life served={d}", .{code});
-    bump(&life_served);
-    if (life_first == 0) life_first = code;
-    if (code % 2 != 0) {
-        _ = xpc_retain(o);
-        if (code == DROP_PEER) return xpc_connection_cancel(peer);
-        lifeTell();
-        if (code == HOLD) while (true) {
-            _ = c.pause();
-        };
-        return;
-    }
-    if (code == PUSH) sendValue(peer, PUSHED);
+fn lifeAnswer(peer: O, o: O, code: u64) void {
     const r = xpc_dictionary_create_reply(o) orelse return;
     xpc_dictionary_set_uint64(r, "value", code + 1);
     xpc_dictionary_set_int64(r, "pid", c.getpid());
@@ -2816,6 +2806,41 @@ fn lifePeer(_: ?*anyopaque, peer: O, o: O) callconv(.c) void {
     xpc_dictionary_set_uint64(r, "first", life_first);
     xpc_connection_send_message(peer, r);
     xpc_release(r);
+}
+fn lifePeer(_: ?*anyopaque, peer: O, o: O) callconv(.c) void {
+    const code = eventCode(o);
+    if (code == INVALID) lifeSay("life peer INVALID", .{});
+    if (code >= INVALID) return;
+    lifeSay("life served={d}", .{code});
+    bump(&life_served);
+    if (life_first == 0) life_first = code;
+    switch (code) {
+        DROP_REQUEST => return,
+        DROP_KEPT, DROP_REPLY => {
+            if (code == DROP_REPLY) xpc_release(xpc_dictionary_create_reply(life_kept[1]) orelse return);
+            return xpc_release(life_kept[1]);
+        },
+        ANSWER_KEPT => {
+            for ([_]usize{ 0, 2 }) |i| {
+                lifeAnswer(peer, life_kept[i], KEPT + 2 * i);
+                xpc_release(life_kept[i]);
+            }
+            return;
+        },
+        else => {},
+    }
+    if (code % 2 != 0) {
+        _ = xpc_retain(o);
+        if (code >= KEPT and code < KEPT + 2 * life_kept.len) life_kept[@intCast((code - KEPT) / 2)] = o;
+        if (code == DROP_PEER) return xpc_connection_cancel(peer);
+        lifeTell();
+        if (code == HOLD) while (true) {
+            _ = c.pause();
+        };
+        return;
+    }
+    if (code == PUSH) sendValue(peer, PUSHED);
+    lifeAnswer(peer, o, code);
     if (code == DROP_LISTENER) xpc_connection_cancel(life_listener);
     if (code == LAST_REPLY) {
         const b = OutBlock{ .isa = @ptrCast(&_NSConcreteStackBlock), .invoke = &lifeEnd, .descriptor = &out_descriptor, .done = &out_done };
@@ -2904,7 +2929,7 @@ const Life = struct {
     conn: O = null,
     events: Events = undefined,
     event_order: u64 = 0,
-    told: [4]Told = @splat(.{}),
+    told: [6]Told = @splat(.{}),
     job: usize = 0,
     fn label(l: *Life) []const u8 {
         return std.mem.sliceTo(&l.name, 0);
@@ -3113,9 +3138,77 @@ fn requestRetriedOnce(_: [*c]const c.atf_tc_t) callconv(.c) void {
     library(case);
     const again = retried(case, true);
     const had = std.mem.count(u8, job.output(), "life served=6 ");
-    _ = c.printf("xpc_b0 case=%s retry=%llu processes_that_had_it=%u events_seen_before_retry=%llu\n", case, again, @as(c_uint, @intCast(had)), lives[0].told[2].order);
-    fact(case, "answered_or_interrupted", 1, @intFromBool(again == 7 or again == INTERRUPTED));
-    fact(case, "served_as_often_as_answered", @intFromBool(again == 7), had);
+    _ = c.printf("xpc_b0 case=%s events_seen_before_retry=%llu\n", case, lives[0].told[2].order);
+    fact(case, "retry_answered", 7, again);
+    fact(case, "processes_that_had_it", 1, had);
+    retireLives();
+    finalEvents(case);
+    conclude(case);
+}
+
+// Three requests wait when the process is killed, and each one's reply handler
+// sends it again: all three are answered, by one peer of the next process.
+fn retryEach(ctx: ?*anyopaque, conn: O, o: O) callconv(.c) void {
+    const t: *Told = @ptrCast(@alignCast(ctx.?));
+    const l = &lives[0];
+    for (0..3) |i| if (t == &l.told[i] and eventCode(o) == INTERRUPTED and load(&t.n) == 0) ask(conn, 4, &l.told[3 + i]);
+    toldBy(ctx, conn, o);
+}
+fn waitingRequestsRetried(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    const case = "waitingRequestsRetried";
+    library(case);
+    const l = life(0, "serves");
+    var p: c.pid_t = 0;
+    for (0..3) |i| {
+        l.told[i] = .{};
+        need(c.sem_init(&l.told[i].done, 0, 0) == 0, "reply semaphore");
+        askBy(l.conn, KEPT + 2 * i, &l.told[i], &retryEach);
+        p = l.pid(10_000);
+    }
+    endProcess(p, true);
+    for (l.told[0..3]) |*t| fact(case, "first_error", INTERRUPTED, outcome(t, LIMIT_MS));
+    for (l.told[3..6]) |*t| {
+        fact(case, "retry_answered", 5, outcome(t, AGAIN_MS));
+        fact(case, "by_another_process", 1, @intFromBool(t.pid != 0 and t.pid != p));
+        fact(case, "its_peers", 1, t.peers);
+    }
+    _ = c.usleep(QUIET_AFTER * 1000);
+    fact(case, "events", 1, l.events.count());
+    fact(case, "event", INTERRUPTED, l.events.first());
+    for (&l.told) |*t| fact(case, "outcomes", 1, load(&t.n));
+    retireLives();
+    finalEvents(case);
+    conclude(case);
+}
+
+// The service lives and releases one request of three that wait: that one alone
+// is interrupted, and the conversation goes on. Once with the request itself,
+// once with a reply made from it that is never sent.
+fn requestReleasedByLiveServer(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    const case = "requestReleasedByLiveServer";
+    library(case);
+    const l = life(0, "serves");
+    inline for (.{ DROP_KEPT, DROP_REPLY }, .{ "request", "reply" }) |command, kind| {
+        for (0..3) |i| {
+            ask(l.conn, KEPT + 2 * i, &l.told[i]);
+            _ = l.pid(10_000);
+        }
+        sendValue(l.conn, command);
+        fact(case, kind ++ "_released", INTERRUPTED, outcome(&l.told[1], LIMIT_MS));
+        _ = c.usleep(QUIET_AFTER * 1000);
+        fact(case, kind ++ "_others_wait", 0, load(&l.told[0].n) + load(&l.told[2].n));
+        fact(case, kind ++ "_events", 0, l.events.count());
+        sendValue(l.conn, ANSWER_KEPT);
+        fact(case, kind ++ "_first_answer", KEPT + 1, outcome(&l.told[0], LIMIT_MS));
+        fact(case, kind ++ "_third_answer", KEPT + 5, outcome(&l.told[2], LIMIT_MS));
+        ask(l.conn, 4, &l.told[3]);
+        fact(case, kind ++ "_next_answer", 5, outcome(&l.told[3], LIMIT_MS));
+        fact(case, kind ++ "_same_process", @intCast(l.told[0].pid), @intCast(l.told[3].pid));
+        fact(case, kind ++ "_peers", 1, l.told[3].peers);
+        _ = c.usleep(QUIET_AFTER * 1000);
+        fact(case, kind ++ "_events_at_end", 0, l.events.count());
+        for (l.told[0..4]) |*t| fact(case, kind ++ "_outcomes", 1, load(&t.n));
+    }
     retireLives();
     finalEvents(case);
     conclude(case);
@@ -3153,8 +3246,8 @@ fn namedListenerCancelled(_: [*c]const c.atf_tc_t) callconv(.c) void {
 // ---- beside an older library ---------------------------------------------------------
 //
 // OLDER is a libxpc from before conversations. The service and its client each
-// use one library: messages go both ways, the peer is cancelled, and the next
-// request makes a new one.
+// use one library: messages go both ways, a request is released unanswered, the
+// peer is cancelled, and the next request makes a new one.
 const OLDER = "/usr/tests/lib/libxpc/op144";
 fn needOlder() void {
     if (c.access(OLDER ++ "/libxpc.so.5", c.R_OK) != 0) c.atf_tc_skip("no older library at " ++ OLDER);
@@ -3165,6 +3258,10 @@ fn talk(case: [*:0]const u8, l: *Life) void {
     ask(l.conn, PUSH, &l.told[1]);
     fact(case, "second_answer", PUSH + 1, outcome(&l.told[1], LIMIT_MS));
     fact(case, "message", PUSHED, if (l.events.waitFor(1, LIMIT_MS)) l.events.first() else NONE);
+    ask(l.conn, DROP_REQUEST, &l.told[4]);
+    fact(case, "released_request", INTERRUPTED, outcome(&l.told[4], LIMIT_MS));
+    _ = c.usleep(QUIET_AFTER * 1000);
+    fact(case, "events_after_the_release", 1, l.events.count());
     ask(l.conn, DROP_PEER, &l.told[2]);
     fact(case, "request_kept_by_a_cancelled_peer", INTERRUPTED, outcome(&l.told[2], LIMIT_MS));
     _ = l.events.waitFor(1, LIMIT_MS);
@@ -3176,7 +3273,7 @@ fn talk(case: [*:0]const u8, l: *Life) void {
     fact(case, "peers", 2, l.told[3].peers);
     _ = c.usleep(QUIET_AFTER * 1000);
     fact(case, "events_at_end", 2, l.events.count());
-    for (&l.told) |*t| fact(case, "outcomes", 1, load(&t.n));
+    for (l.told[0..5]) |*t| fact(case, "outcomes", 1, load(&t.n));
 }
 fn olderListener(_: [*c]const c.atf_tc_t) callconv(.c) void {
     const case = "olderListener";
@@ -3238,12 +3335,12 @@ fn againHead(t: [*c]c.atf_tc_t) callconv(.c) void {
     declaredHead(t);
     _ = c.atf_tc_set_md_var(t, "timeout", "%s", "90");
 }
-var cases: [44]c.atf_tc_t = undefined;
+var cases: [46]c.atf_tc_t = undefined;
 fn add(tp: [*c]c.atf_tp_t) callconv(.c) c.atf_error_t {
-    const ids = [_][*:0]const u8{ "unrepliedRequestInterrupted_released", "unrepliedRequestInterrupted_exit", "unexpectedDescriptorReleased", "replyPortsReleased", "replyAfterCancel", "claimedReplyBeforeCancel", "declaredServiceExit", "replyThenExit", "replyQueueIsCurrent", "defaultReplyDoesNotHoldTheConnection", "peerIds", "undeclaredListenerInvalid", "peerTurnedAway", "peerTurnedAwayRequest", "sendAfterInterrupted", "peerCancelledAfterAnswer", "peerCancelledMessageKept", "messagesBehindCancelledPeer", "sendAfterPeerCancelled", "cancelWhileClientSends", "serverExits", "anonymousServerExits", "backlogLostWithPeer", "refusedSendNewPeer", "cancelWhileListenerHeld", "cancelOnFullPort", "lateGone", "peerSendsWhileCancelled", "sentBeforeCancelArrives", "burstAcrossCancel", "receivedDictionarySentOn", "serviceEndsWithWaiting", "serviceEndsUnserved", "serverKilledWithQueue", "replyThenKilled", "resendFromReplyHandler", "requestRetriedOnce", "namedListenerCancelled", "olderListener", "olderClient", "mainFromShell", "mainWithoutOneName", "mainAsJob", "receivedDictionaryCount" };
-    const bodies = [_]*const fn ([*c]const c.atf_tc_t) callconv(.c) void{ &unrepliedReleased, &unrepliedExit, &unexpectedDescriptorReleased, &replyPortsReleased, &replyAfterCancel, &claimedReplyBeforeCancel, &declaredServiceExit, &replyThenExit, &replyQueueIsCurrent, &defaultReplyDoesNotHoldTheConnection, &peerIds, &undeclaredListenerInvalid, &peerTurnedAway, &peerTurnedAwayRequest, &sendAfterInterrupted, &peerCancelledAfterAnswer, &peerCancelledMessageKept, &messagesBehindCancelledPeer, &sendAfterPeerCancelled, &cancelWhileClientSends, &serverExits, &anonymousServerExits, &backlogLostWithPeer, &refusedSendNewPeer, &cancelWhileListenerHeld, &cancelOnFullPort, &lateGone, &peerSendsWhileCancelled, &sentBeforeCancelArrives, &burstAcrossCancel, &receivedDictionarySentOn, &serviceEndsWithWaiting, &serviceEndsUnserved, &serverKilledWithQueue, &replyThenKilled, &resendFromReplyHandler, &requestRetriedOnce, &namedListenerCancelled, &olderListener, &olderClient, &mainFromShell, &mainWithoutOneName, &mainAsJob, &receivedDictionaryCount };
+    const ids = [_][*:0]const u8{ "unrepliedRequestInterrupted_released", "unrepliedRequestInterrupted_exit", "unexpectedDescriptorReleased", "replyPortsReleased", "replyAfterCancel", "claimedReplyBeforeCancel", "declaredServiceExit", "replyThenExit", "replyQueueIsCurrent", "defaultReplyDoesNotHoldTheConnection", "peerIds", "undeclaredListenerInvalid", "peerTurnedAway", "peerTurnedAwayRequest", "sendAfterInterrupted", "peerCancelledAfterAnswer", "peerCancelledMessageKept", "messagesBehindCancelledPeer", "sendAfterPeerCancelled", "cancelWhileClientSends", "serverExits", "anonymousServerExits", "backlogLostWithPeer", "refusedSendNewPeer", "cancelWhileListenerHeld", "cancelOnFullPort", "lateGone", "peerSendsWhileCancelled", "sentBeforeCancelArrives", "burstAcrossCancel", "receivedDictionarySentOn", "serviceEndsWithWaiting", "serviceEndsUnserved", "serverKilledWithQueue", "replyThenKilled", "resendFromReplyHandler", "requestRetriedOnce", "waitingRequestsRetried", "requestReleasedByLiveServer", "namedListenerCancelled", "olderListener", "olderClient", "mainFromShell", "mainWithoutOneName", "mainAsJob", "receivedDictionaryCount" };
+    const bodies = [_]*const fn ([*c]const c.atf_tc_t) callconv(.c) void{ &unrepliedReleased, &unrepliedExit, &unexpectedDescriptorReleased, &replyPortsReleased, &replyAfterCancel, &claimedReplyBeforeCancel, &declaredServiceExit, &replyThenExit, &replyQueueIsCurrent, &defaultReplyDoesNotHoldTheConnection, &peerIds, &undeclaredListenerInvalid, &peerTurnedAway, &peerTurnedAwayRequest, &sendAfterInterrupted, &peerCancelledAfterAnswer, &peerCancelledMessageKept, &messagesBehindCancelledPeer, &sendAfterPeerCancelled, &cancelWhileClientSends, &serverExits, &anonymousServerExits, &backlogLostWithPeer, &refusedSendNewPeer, &cancelWhileListenerHeld, &cancelOnFullPort, &lateGone, &peerSendsWhileCancelled, &sentBeforeCancelArrives, &burstAcrossCancel, &receivedDictionarySentOn, &serviceEndsWithWaiting, &serviceEndsUnserved, &serverKilledWithQueue, &replyThenKilled, &resendFromReplyHandler, &requestRetriedOnce, &waitingRequestsRetried, &requestReleasedByLiveServer, &namedListenerCancelled, &olderListener, &olderClient, &mainFromShell, &mainWithoutOneName, &mainAsJob, &receivedDictionaryCount };
     for (&cases, ids, bodies, 0..) |*tc, id, body, i| {
-        const metadata = if (i < 6 and i != 1) &head else if (i >= 31 and i < 40) &againHead else &declaredHead;
+        const metadata = if (i < 6 and i != 1) &head else if (i >= 31 and i < 42) &againHead else &declaredHead;
         var err = c.atf_tc_init(tc, id, metadata, body, null, c.atf_tp_get_config(tp));
         if (c.atf_is_error(err)) return err;
         err = c.atf_tp_add_tc(tp, tc);

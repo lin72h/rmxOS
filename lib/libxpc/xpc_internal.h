@@ -102,6 +102,22 @@ typedef union {
 #define XPC_PIPE_PEER_GONE_ID		0x58504302
 /* A note to a client: it has a peer, whose port the note's right is to. */
 #define XPC_PIPE_PEER_HERE_ID		0x58504303
+/*
+ * A note on a request's send-once right (xpc_pipe_release_reply): the process
+ * that has the request lives, and releases it unanswered.
+ */
+#define XPC_PIPE_UNANSWERED_ID		0x58504304
+
+/*
+ * A client's message has the number of its conversation as its ID, marked as
+ * such, and the first one that goes to the kernel in a conversation says so.
+ * An older client's IDs count its messages: no mark.
+ */
+#define XPC_ID_NUMBERED		(1ULL << 63)
+#define XPC_ID_FIRST		(1ULL << 62)
+/* The conversation an ID names, with the mark; 0 for an older library's ID. */
+#define XPC_ID_CONVERSATION(id)	\
+    (((id) & XPC_ID_NUMBERED) != 0 ? (id) & ~XPC_ID_FIRST : 0)
 
 struct xpc_object {
 	uint8_t			xo_xpc_type;
@@ -120,7 +136,7 @@ struct xpc_object {
 	 * Dictionaries only. A received request's send-once right to its
 	 * sender's reply port, or the reply that took it. Moved and used with
 	 * atomic_readandclear_32(); released unused, it tells the sender that
-	 * no reply will come (MACH_NOTIFY_SEND_ONCE). The global error objects
+	 * no reply will come (xpc_pipe_release_reply). The global error objects
 	 * (xpc_type.c) end before this field.
 	 */
 	volatile mach_port_t	xo_reply_once;
@@ -210,12 +226,14 @@ struct xpc_connection {
 	/*
 	 * A client's conversations (xpc_connection_lost), under
 	 * xc_pending_lock: the number of the current one, the last one that is
-	 * over, the last one opened, and the count of the first send right that
-	 * was made to the client's port for it.
+	 * over, the last one opened, the last one whose peer introduced itself
+	 * (XPC_PIPE_PEER_HERE_ID), and the count of the first send right that
+	 * was made to the client's port for the one last opened.
 	 */
 	uint64_t		xc_conversation;
 	uint64_t		xc_over;
 	uint64_t		xc_opened;
+	uint64_t		xc_introduced;
 	mach_port_mscount_t	xc_first_make;
 	/*
 	 * A listener's peer (xpc_connection_part): its client's number, with
@@ -323,11 +341,16 @@ __private_extern__ int xpc_pipe_send_reply(xpc_object_t obj, mach_port_t sonce,
 #define XPC_PIPE_PEER_GONE	(-2)
 /* It read an XPC_PIPE_PEER_HERE_ID note; *remote is the caller's as well. */
 #define XPC_PIPE_PEER_HERE	(-3)
+/* It read an XPC_PIPE_UNANSWERED_ID note. */
+#define XPC_PIPE_UNANSWERED	(-4)
+/* It read the kernel's MACH_NOTIFY_SEND_ONCE: a send-once right went unused. */
+#define XPC_PIPE_SEND_ONCE	(-5)
 /* xpc_pipe_send_note()'s timeout for a client that is sure to make room. */
 #define XPC_PIPE_NOTE_WAIT	((mach_msg_timeout_t)-1)
 __private_extern__ bool xpc_pipe_send_note(mach_port_t client,
     mach_msg_id_t id, mach_port_t local, uint64_t number,
     mach_msg_timeout_t timeout);
+__private_extern__ void xpc_pipe_release_reply(mach_port_t sonce, uint64_t id);
 __private_extern__ int xpc_pipe_receive(mach_port_t local, mach_port_t *remote,
     xpc_object_t *result, uint64_t *id);
 

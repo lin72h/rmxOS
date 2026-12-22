@@ -310,7 +310,10 @@ list, a nested list whose own type is not its pair's, 129 lists inside one
 another, the types `NV_TYPE_NUMBER`, `NV_TYPE_PTR` and `NV_TYPE_NVLIST`, a null
 with bytes behind it. Each is refused with `EINVAL` and no object, leaves
 nothing on the heap, and the same process reads the next list, which has 128
-lists inside one another, the most there are.
+lists inside one another, the most there are. Its last part sends such a list
+(op-182): a client's request to a service in a job, in which the program's own
+`mach_msg_send` spells a key like the one before it. That request gets
+INTERRUPTED, and the next one is answered at the same peer.
 
 # What a program can build, it can send, or it is told (op-171)
 
@@ -370,13 +373,20 @@ job, and measured on macOS unless it says ours:
   at one peer, and the client is told nothing.
 - `replyThenKilled` (job): a reply that was sent comes before the event.
 - `resendFromReplyHandler`, `requestRetriedOnce` (jobs): the reply handler sends
-  the request again, after an exit and after SIGKILL.
+  the request again, after an exit and after SIGKILL. The next process answers
+  it, every time.
+- `waitingRequestsRetried` (job, ours): the same with three requests that wait.
+- `requestReleasedByLiveServer` (job): the server releases one request of three
+  that wait, or a reply made from it that it never sent. That one gets
+  INTERRUPTED, the others their answers, the client no event, and the next
+  request goes to the same peer.
 - `anonymousServerExits`: a client of an endpoint gets INVALID as its last event
   when the listener is gone, without a send (ours; on macOS it waits for one).
 - `receivedDictionarySentOn`: a received dictionary is a server's first message
   to another listener; the number in it is not used.
 - `olderClient`, `olderListener` (jobs): one side uses the library of
-  `/usr/tests/lib/libxpc/op144`, from before conversations. Skipped without it.
+  `/usr/tests/lib/libxpc/op144`, from before conversations. A request that is
+  released unanswered interrupts itself alone there too. Skipped without it.
 
 A cancelled peer tells its client itself, as the last thing on its own send
 queue (`XPC_PIPE_PEER_GONE_ID`):
@@ -395,6 +405,14 @@ A new peer introduces itself to a client in another process
 - `serverKilledWithQueue` (job): SIGKILL while a message is queued and the client
   has had no word from the server. It is told within a second.
 
+A process that lives says so when it releases a numbered request unanswered: a
+note on the request's send-once right (`XPC_PIPE_UNANSWERED_ID`), whether the
+program released the request or an unsent reply to it, the reply could not be
+sent, or libxpc refused the request. So the kernel's own notice on that right
+means that the process ended, and with it the conversation, when the peer has
+introduced itself. The request is then completed as part of the loss, and what
+its handler sends is the next conversation's (op-182).
+
 - `namedListenerCancelled` (jobs): a cancelled listener ends its peers. Each peer
   and the listener get INVALID, the client one INTERRUPTED. Its next request
   waits, without an error, until the process ends and the next one serves it.
@@ -407,13 +425,14 @@ Known bounds:
   one.
 - (b) A send barrier on the server's peer whose block cannot run holds back the
   peer's word that it is gone.
-- (c) The kernel can report a request that a dead process kept before anything
-  reports the process. The library looks for the loss first, but a retry from
-  that reply handler can still belong to the old conversation, and then gets
-  INTERRUPTED as well. When a process ends, its rights go in the order in which it
-  got them: a kept request first, the peer's port after it. With 25 of these cases
-  side by side on two processors the retry was interrupted 23 times in 100, so
-  `resendFromReplyHandler`, which wants it answered as on macOS, can fail.
+- (c) A server that releases a request and ends at once: the client has the note
+  before any sign of the end, so a retry from that reply handler can still belong
+  to the old conversation, and then gets INTERRUPTED as well. So it can after a
+  process whose introduction did not arrive (an older library's, or the client's
+  port was full).
+- A request that the kernel releases in a server that lives, because it is over
+  the cap or its reply carries a right that the kernel refuses, ends the
+  conversation: one INTERRUPTED, and the next message makes a new peer.
 - (d) An older listener does not know the numbers: a message sent before the
   client is told can make a new peer there.
 - launchd starts a job for messages that the new process then drops. macOS does
