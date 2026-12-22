@@ -1,17 +1,22 @@
 .include <bsd.init.mk>
 
+# tests/lib/libxpc/fixture includes this file to build the same sources under
+# another SHLIB_NAME; only the library itself has headers and an archive.
+XPC_SRCDIR= ${SRCTOP}/lib/libxpc
+.if !defined(SHLIB_NAME)
 LIB= xpc
+.endif
 NO_WERROR= yes
 
-.PATH: ${.CURDIR}/xpc
+.PATH: ${XPC_SRCDIR} ${XPC_SRCDIR}/xpc
 
-BASE_INCLUDE= -I${.CURDIR}/../../include/apple
-BASE_INCLUDE+= -I${.CURDIR}/../libnv
-BASE_INCLUDE+= -I${.CURDIR} -I${.CURDIR}/../libdispatch -I${.CURDIR}/../liblaunch
-BASE_INCLUDE+= -I${.CURDIR}/../../sbin/launchd -I.
-BASE_INCLUDE+= -I${.CURDIR}/../../include -I${.CURDIR}/../../sys
+BASE_INCLUDE= -I${SRCTOP}/include/apple
+BASE_INCLUDE+= -I${SRCTOP}/lib/libnv
+BASE_INCLUDE+= -I${XPC_SRCDIR} -I${SRCTOP}/lib/libdispatch -I${SRCTOP}/lib/liblaunch
+BASE_INCLUDE+= -I${SRCTOP}/sbin/launchd -I.
+BASE_INCLUDE+= -I${SRCTOP}/include -I${SRCTOP}/sys
 CFLAGS+= ${BASE_INCLUDE} -fblocks -g -O0
-CFLAGS+= -include ${.CURDIR}/../../sbin/launchd/rmx_build_compat.h
+CFLAGS+= -include ${SRCTOP}/sbin/launchd/rmx_build_compat.h
 CFLAGS+= -Wno-error=missing-prototypes
 CFLAGS+= -Wno-error=cast-qual
 CFLAGS+= -Wno-error=incompatible-pointer-types-discards-qualifiers
@@ -40,10 +45,11 @@ LIBADD=	BlocksRuntime dispatch launch mach bsm nv sbuf
 
 .if defined(XPC_CONSUMER_FIXTURE)
 CFLAGS+= -DXPC_CONSUMER_TESTING
-.PATH: ${.CURDIR}/../../tests/lib/libxpc
+.PATH: ${SRCTOP}/tests/lib/libxpc
 SRCS+= coordination.c
 .endif
 
+.if defined(LIB)
 INCSDIR= ${INCLUDEDIR}/xpc
 INCS=	activity.h \
 	module.modulemap \
@@ -53,5 +59,6 @@ INCS=	activity.h \
 	endpoint.h \
 	launchd.h \
 	xpc.h
+.endif
 
 .include <bsd.lib.mk>

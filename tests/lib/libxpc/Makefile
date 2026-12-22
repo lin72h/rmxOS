@@ -1,15 +1,23 @@
+.MAIN: all
 TESTSDIR= ${TESTSBASE}/lib/libxpc
 KYUAFILE= yes
-# Five programs link the hooks of the XPC_CONSUMER_FIXTURE library
-# (coordination.c, libxpc_fixture.so.5), which the world does not build.
-# Build them only when the caller names that library in XPC_SO.
-.if defined(XPC_SO)
+# The programs that name XPC_SO link libxpc_fixture.so.5, libxpc with the
+# hooks of coordination.c. fixture/ builds and installs it; a caller that
+# names another in XPC_SO has built it already.
+.if !defined(XPC_SO)
+SUBDIR+= fixture
+XPC_SO= ${.OBJDIR}/fixture/libxpc_fixture.so.5
+# The subdirectory comes first in a parallel make, and finds nothing left to
+# do after this rule in a serial one.
+.ORDER: all_subdir_${DIRPRFX}fixture ${XPC_SO}
+${XPC_SO}:
+	${_+_}cd ${.CURDIR}/fixture && ${MAKE} all
+.endif
 SCRIPTS+= xpc_receive_test
 SCRIPTS+= receive_pending_test
 SCRIPTS+= raw_drop_test
 SCRIPTS+= decode_lifetime_test
 SCRIPTS+= peer_reference_test
-.endif
 SCRIPTS+= object_model_test stage_a_test bsm_header_test
 SCRIPTS+= ool_limit_test
 SCRIPTS+= endpoint_listener_test
@@ -19,29 +27,30 @@ SCRIPTS+= large_message_test
 SCRIPTS+= endpoint_message_test
 CLEANFILES+= ${SCRIPTS}
 SCRIPTSDIR= ${TESTSDIR}
+# BSD.tests.dist does not have this directory: make it before its files.
+_scriptsinstall: installdirs
+.ORDER: installdirs ${SCRIPTS:S/^/_SCRIPTSINS_/}
 ZIG?= zig
 ZIG_SYSROOT?= ${SYSROOT}
 ATF_C_ARCHIVE?= ${SYSROOT}/usr/lib/libprivateatf-c.a
-XPC_SO?= ${SYSROOT}/usr/lib/libxpc.so.5
 XPC_TEST_RPATH?= /usr/tests/lib/libxpc/lib
-# The product library by its soname, for programs with no run path; XPC_SO
-# may name the consumer fixture instead.
+# The product library by its soname, for programs with no run path.
 XPC_LIB_SO?= ${SYSROOT}/usr/lib/libxpc.so.5
-raw_drop_test: ${.CURDIR}/raw_drop.zig
-	${ZIG} build-exe ${.ALLSRC} ${XPC_SO} ${SYSROOT}/usr/lib/libmach.so.5 ${SYSROOT}/usr/lib/libnv.so ${ATF_C_ARCHIVE} -target x86_64-freebsd -lc \
+raw_drop_test: ${.CURDIR}/raw_drop.zig ${XPC_SO}
+	${ZIG} build-exe ${.ALLSRC} ${SYSROOT}/usr/lib/libmach.so.5 ${SYSROOT}/usr/lib/libnv.so ${ATF_C_ARCHIVE} -target x86_64-freebsd -lc \
 	    --sysroot ${ZIG_SYSROOT} -I${SYSROOT}/usr/include -idirafter ${SYSROOT}/usr/include/apple -I${SRCTOP}/contrib/atf \
 	    -I${SRCTOP}/sys -I${SRCTOP}/lib/libxpc -I${.CURDIR} -rpath ${XPC_TEST_RPATH} -femit-bin=${.TARGET}
-object_model_test: ${.CURDIR}/object_model.zig
-	${ZIG} build-exe ${.ALLSRC} ${XPC_SO} ${SYSROOT}/usr/lib/libdispatch.so.5 ${SYSROOT}/usr/lib/libBlocksRuntime.so \
+object_model_test: ${.CURDIR}/object_model.zig ${XPC_SO}
+	${ZIG} build-exe ${.ALLSRC} ${SYSROOT}/usr/lib/libdispatch.so.5 ${SYSROOT}/usr/lib/libBlocksRuntime.so \
 	    ${SYSROOT}/lib/libthr.so.3 ${ATF_C_ARCHIVE} -target x86_64-freebsd -lc \
 	    --sysroot ${ZIG_SYSROOT} -I${SYSROOT}/usr/include -idirafter ${SYSROOT}/usr/include/apple -I${SRCTOP}/contrib/atf \
 	    -I${SRCTOP}/sys -rpath ${XPC_TEST_RPATH} -femit-bin=${.TARGET}
-decode_lifetime_test: ${.CURDIR}/decode_lifetime.zig
-	${ZIG} build-exe ${.ALLSRC} ${XPC_SO} ${ATF_C_ARCHIVE} -target x86_64-freebsd -lc \
+decode_lifetime_test: ${.CURDIR}/decode_lifetime.zig ${XPC_SO}
+	${ZIG} build-exe ${.ALLSRC} ${ATF_C_ARCHIVE} -target x86_64-freebsd -lc \
 	    --sysroot ${ZIG_SYSROOT} -I${SYSROOT}/usr/include -idirafter ${SYSROOT}/usr/include/apple -I${SRCTOP}/contrib/atf \
 	    -I${SRCTOP}/sys -I${SRCTOP}/lib/libxpc -I${.CURDIR} -rpath ${XPC_TEST_RPATH} -femit-bin=${.TARGET}
-stage_a_test: ${.CURDIR}/stage_a.zig
-	${ZIG} build-exe ${.ALLSRC} ${XPC_SO} ${SYSROOT}/usr/lib/libdispatch.so.5 ${SYSROOT}/usr/lib/libBlocksRuntime.so \
+stage_a_test: ${.CURDIR}/stage_a.zig ${XPC_SO}
+	${ZIG} build-exe ${.ALLSRC} ${SYSROOT}/usr/lib/libdispatch.so.5 ${SYSROOT}/usr/lib/libBlocksRuntime.so \
 	    ${SYSROOT}/usr/lib/libbsm.so.3 ${SYSROOT}/lib/libthr.so.3 ${ATF_C_ARCHIVE} -target x86_64-freebsd -lc \
 	    --sysroot ${ZIG_SYSROOT} -I${SYSROOT}/usr/include -idirafter ${SYSROOT}/usr/include/apple -I${SRCTOP}/contrib/atf \
 	    -I${SRCTOP}/sys -rpath ${XPC_TEST_RPATH} -femit-bin=${.TARGET}
@@ -64,8 +73,8 @@ pack_release_test: ${.CURDIR}/pack_release.zig
 	${ZIG} build-exe ${.ALLSRC} ${XPC_LIB_SO} ${SYSROOT}/usr/lib/libdispatch.so.5 ${SYSROOT}/usr/lib/libmach.so.5 ${SYSROOT}/usr/lib/libBlocksRuntime.so \
 	    ${SYSROOT}/lib/libthr.so.3 ${ATF_C_ARCHIVE} -target x86_64-freebsd -lc --sysroot ${ZIG_SYSROOT} -I${SYSROOT}/usr/include \
 	    -I${SRCTOP}/contrib/atf -I${SRCTOP}/sys -femit-bin=${.TARGET}
-peer_reference_test: ${.CURDIR}/peer_reference.zig
-	${ZIG} build-exe ${.ALLSRC} ${XPC_SO} ${SYSROOT}/usr/lib/libdispatch.so.5 ${SYSROOT}/usr/lib/libBlocksRuntime.so \
+peer_reference_test: ${.CURDIR}/peer_reference.zig ${XPC_SO}
+	${ZIG} build-exe ${.ALLSRC} ${SYSROOT}/usr/lib/libdispatch.so.5 ${SYSROOT}/usr/lib/libBlocksRuntime.so \
 	    ${SYSROOT}/lib/libthr.so.3 ${ATF_C_ARCHIVE} -target x86_64-freebsd -lc --sysroot ${ZIG_SYSROOT} -I${SYSROOT}/usr/include \
 	    -I${SRCTOP}/contrib/atf -I${SRCTOP}/sys -rpath ${XPC_TEST_RPATH} -femit-bin=${.TARGET}
 large_message_test: ${.CURDIR}/large_message.zig
@@ -76,9 +85,9 @@ endpoint_message_test: ${.CURDIR}/endpoint_message.zig
 	${ZIG} build-exe ${.ALLSRC} ${XPC_LIB_SO} ${SYSROOT}/usr/lib/libdispatch.so.5 ${SYSROOT}/usr/lib/libmach.so.5 ${SYSROOT}/usr/lib/libBlocksRuntime.so \
 	    ${SYSROOT}/lib/libthr.so.3 ${ATF_C_ARCHIVE} -target x86_64-freebsd -lc --sysroot ${ZIG_SYSROOT} -I${SYSROOT}/usr/include \
 	    -I${SRCTOP}/contrib/atf -I${SRCTOP}/sys -femit-bin=${.TARGET}
-xpc_receive_test: ${.CURDIR}/xpc_receive.zig ${.CURDIR}/reconnect.zig
+xpc_receive_test: ${.CURDIR}/xpc_receive.zig ${.CURDIR}/reconnect.zig ${XPC_SO}
 	${ZIG} build-exe ${.CURDIR}/xpc_receive.zig ${XPC_SO} ${SYSROOT}/usr/lib/libdispatch.so.5 ${SYSROOT}/usr/lib/libmach.so.5 ${SYSROOT}/usr/lib/liblaunch.so.5 ${SYSROOT}/lib/libthr.so.3 ${ATF_C_ARCHIVE} -target x86_64-freebsd -lc --sysroot ${ZIG_SYSROOT} -I${SYSROOT}/usr/include -I${SRCTOP}/contrib/atf -I${SRCTOP}/sys -rpath ${XPC_TEST_RPATH} -femit-bin=${.TARGET}
 .include <bsd.test.mk>
 
-receive_pending_test: ${.CURDIR}/receive_pending.zig
+receive_pending_test: ${.CURDIR}/receive_pending.zig ${XPC_SO}
 	${ZIG} build-exe ${.CURDIR}/receive_pending.zig ${XPC_SO} ${SYSROOT}/usr/lib/libdispatch.so.5 ${SYSROOT}/usr/lib/libmach.so.5 ${SYSROOT}/lib/libthr.so.3 ${ATF_C_ARCHIVE} -target x86_64-freebsd -lc --sysroot ${ZIG_SYSROOT} -I${SYSROOT}/usr/include -I${SRCTOP}/contrib/atf -I${SRCTOP}/sys -rpath ${XPC_TEST_RPATH} -femit-bin=${.TARGET}
