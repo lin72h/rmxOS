@@ -272,6 +272,7 @@ _xpc_prim_create_flags(int type, xpc_u value, size_t size, uint16_t flags)
 	xo->xo_audit_token = NULL;
 	xo->xo_reply_port = MACH_PORT_NULL;
 	xo->xo_reply_once = MACH_PORT_NULL;
+	xo->xo_seqid = 0;
 	/* A NULL tqe_prev marks an object that is in no array. */
 	xo->xo_link.tqe_next = NULL;
 	xo->xo_link.tqe_prev = NULL;
@@ -630,31 +631,20 @@ xpc_get_type(xpc_object_t obj)
 	return (xpc_typemap[xo->xo_xpc_type]);
 }
 
-/*
- * A received dictionary, and a reply, also hold the message's number under
- * XPC_SEQID. It is ours and no part of the value: a dictionary equals the one
- * it was sent as.
- */
 static bool
 xpc_dictionary_equal(struct xpc_object *d1, struct xpc_object *d2)
 {
 	struct xpc_dict_pair *pair;
 	struct xpc_object *other;
-	size_t n1, n2;
 
-	n1 = n2 = 0;
-	TAILQ_FOREACH(pair, &d2->xo_dict, xo_link)
-		if (strcmp(pair->key, XPC_SEQID) != 0)
-			n2++;
+	if (d1->xo_size != d2->xo_size)
+		return (false);
 	TAILQ_FOREACH(pair, &d1->xo_dict, xo_link) {
-		if (strcmp(pair->key, XPC_SEQID) == 0)
-			continue;
 		other = xpc_dictionary_get_value(d2, pair->key);
 		if (other == NULL || !xpc_equal(pair->value, other))
 			return (false);
-		n1++;
 	}
-	return (n1 == n2);
+	return (true);
 }
 
 static bool
@@ -785,10 +775,9 @@ xpc_hash(xpc_object_t obj)
 		 */
 		sum = 0;
 		TAILQ_FOREACH(pair, &xo->xo_dict, xo_link)
-			if (strcmp(pair->key, XPC_SEQID) != 0)
-				sum += xpc_hash_bytes(hash, pair->key,
-				    strlen(pair->key)) *
-				    (2 * xpc_hash(pair->value) + 1);
+			sum += xpc_hash_bytes(hash, pair->key,
+			    strlen(pair->key)) *
+			    (2 * xpc_hash(pair->value) + 1);
 		return (hash + sum);
 
 	case _XPC_TYPE_ARRAY:

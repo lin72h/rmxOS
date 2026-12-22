@@ -2182,6 +2182,123 @@ fn anonymousServerExits(_: [*c]const c.atf_tc_t) callconv(.c) void {
     conclude(case);
 }
 
+// ---- receivedDictionaryCount (op-160u) ---------------------------------------------
+//
+// A dictionary holds what was sent and no key of libxpc's own: as it is
+// received, as a new reply, as that reply when it arrives, and as a received
+// dictionary sent on inside another.
+extern fn xpc_dictionary_get_count(O) usize;
+extern fn xpc_dictionary_apply(O, *const anyopaque) bool;
+const Shown = struct { count: u64 = NONE, keys: u64 = 0, ours: u64 = 0 };
+const ShowBlock = extern struct {
+    isa: *anyopaque,
+    flags: c_int = 0,
+    reserved: c_int = 0,
+    invoke: *const fn (*const ShowBlock, [*:0]const u8, O) callconv(.c) bool,
+    descriptor: *const Descriptor,
+    shown: *Shown,
+};
+const show_descriptor = Descriptor{ .reserved = 0, .size = @sizeOf(ShowBlock) };
+fn showKey(b: *const ShowBlock, key: [*:0]const u8, _: O) callconv(.c) bool {
+    b.shown.keys += 1;
+    for ([_][]const u8{ "value", "first", "second", "inner" }) |k| if (std.mem.eql(u8, std.mem.span(key), k)) {
+        b.shown.ours += 1;
+    };
+    return true;
+}
+fn show(o: O) Shown {
+    if (o == null or xpc_get_type(o) != @as(?*const anyopaque, @ptrCast(&_xpc_type_dictionary))) return .{};
+    var s = Shown{ .count = xpc_dictionary_get_count(o) };
+    const b = ShowBlock{ .isa = @ptrCast(&_NSConcreteStackBlock), .invoke = &showKey, .descriptor = &show_descriptor, .shown = &s };
+    _ = xpc_dictionary_apply(o, @ptrCast(&b));
+    return s;
+}
+var shown_received: Shown = .{};
+var shown_reply: Shown = .{};
+var shown_reply_set: Shown = .{};
+var shown_arrived: Shown = .{};
+var shown_inner: Shown = .{};
+var shown_empty: Shown = .{};
+var shown_done: c.sem_t = undefined;
+var shown_client: Events = undefined;
+fn showPeer(_: ?*anyopaque, peer: O, o: O) callconv(.c) void {
+    const code = eventCode(o);
+    if (code >= INVALID) return;
+    const r = xpc_dictionary_create_reply(o) orelse return;
+    if (code == 8) {
+        xpc_connection_send_message(peer, r);
+        xpc_release(r);
+        return;
+    }
+    shown_received = show(o);
+    shown_reply = show(r);
+    xpc_dictionary_set_uint64(r, "value", 4);
+    xpc_dictionary_set_value(r, "inner", o);
+    shown_reply_set = show(r);
+    xpc_connection_send_message(peer, r);
+    xpc_release(r);
+}
+fn showListener(_: ?*anyopaque, _: O, o: O) callconv(.c) void {
+    if (eventCode(o) != PEER) return;
+    setHandler(o, &showPeer, null, newEnd("peer"));
+    xpc_connection_resume(o);
+}
+fn showArrived(_: ?*anyopaque, _: O, o: O) callconv(.c) void {
+    const s = show(o);
+    if (shown_arrived.count == NONE) {
+        shown_arrived = s;
+        if (s.count != NONE) shown_inner = show(xpc_dictionary_get_value(o, "inner"));
+    } else shown_empty = s;
+    _ = c.sem_post(&shown_done);
+}
+fn shows(case: [*:0]const u8, comptime what: []const u8, expected: u64, s: Shown) void {
+    fact(case, what ++ "_count", expected, s.count);
+    fact(case, what ++ "_keys_applied", expected, s.keys);
+    fact(case, what ++ "_keys_sent", expected, s.ours);
+}
+fn receivedDictionaryCount(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    const case = "receivedDictionaryCount";
+    library(case);
+    need(c.sem_init(&shown_done, 0, 0) == 0, "reply semaphore");
+    shown_client.init();
+    const l = xpc_connection_create(null, null);
+    need(l != null, "listener");
+    setHandler(l, &showListener, null, newEnd("listener"));
+    const e = xpc_endpoint_create(l);
+    const conn = xpc_connection_create_from_endpoint(e);
+    need(conn != null, "client");
+    xpc_release(e);
+    setHandler(conn, &recordInto, &shown_client, newEnd("client"));
+    xpc_connection_resume(l);
+    xpc_connection_resume(conn);
+    const m = message(3);
+    xpc_dictionary_set_uint64(m, "first", 1);
+    xpc_dictionary_set_uint64(m, "second", 2);
+    const b = block(&showArrived, null, null, null);
+    xpc_connection_send_message_with_reply(conn, m, null, b);
+    need(waitMs(&shown_done, LIMIT_MS), "the reply");
+    // A reply that nothing was put into arrives too.
+    const empty = message(8);
+    xpc_connection_send_message_with_reply(conn, empty, null, b);
+    xpc_release(empty);
+    _Block_release(b);
+    fact(case, "empty_reply_arrived", 1, @intFromBool(waitMs(&shown_done, LIMIT_MS)));
+    shows(case, "received", 3, shown_received);
+    shows(case, "new_reply", 0, shown_reply);
+    shows(case, "filled_reply", 2, shown_reply_set);
+    shows(case, "arrived_reply", 2, shown_arrived);
+    shows(case, "inner", 3, shown_inner);
+    shows(case, "empty_reply", 0, shown_empty);
+    shows(case, "sender_own", 3, show(m));
+    xpc_release(m);
+    for ([_]O{ conn, l }) |x| {
+        xpc_connection_cancel(x);
+        xpc_release(x);
+    }
+    finalEvents(case);
+    conclude(case);
+}
+
 const QueueReply = struct {
     queue: O,
     done: c.sem_t = undefined,
@@ -3121,10 +3238,10 @@ fn againHead(t: [*c]c.atf_tc_t) callconv(.c) void {
     declaredHead(t);
     _ = c.atf_tc_set_md_var(t, "timeout", "%s", "90");
 }
-var cases: [43]c.atf_tc_t = undefined;
+var cases: [44]c.atf_tc_t = undefined;
 fn add(tp: [*c]c.atf_tp_t) callconv(.c) c.atf_error_t {
-    const ids = [_][*:0]const u8{ "unrepliedRequestInterrupted_released", "unrepliedRequestInterrupted_exit", "unexpectedDescriptorReleased", "replyPortsReleased", "replyAfterCancel", "claimedReplyBeforeCancel", "declaredServiceExit", "replyThenExit", "replyQueueIsCurrent", "defaultReplyDoesNotHoldTheConnection", "peerIds", "undeclaredListenerInvalid", "peerTurnedAway", "peerTurnedAwayRequest", "sendAfterInterrupted", "peerCancelledAfterAnswer", "peerCancelledMessageKept", "messagesBehindCancelledPeer", "sendAfterPeerCancelled", "cancelWhileClientSends", "serverExits", "anonymousServerExits", "backlogLostWithPeer", "refusedSendNewPeer", "cancelWhileListenerHeld", "cancelOnFullPort", "lateGone", "peerSendsWhileCancelled", "sentBeforeCancelArrives", "burstAcrossCancel", "receivedDictionarySentOn", "serviceEndsWithWaiting", "serviceEndsUnserved", "serverKilledWithQueue", "replyThenKilled", "resendFromReplyHandler", "requestRetriedOnce", "namedListenerCancelled", "olderListener", "olderClient", "mainFromShell", "mainWithoutOneName", "mainAsJob" };
-    const bodies = [_]*const fn ([*c]const c.atf_tc_t) callconv(.c) void{ &unrepliedReleased, &unrepliedExit, &unexpectedDescriptorReleased, &replyPortsReleased, &replyAfterCancel, &claimedReplyBeforeCancel, &declaredServiceExit, &replyThenExit, &replyQueueIsCurrent, &defaultReplyDoesNotHoldTheConnection, &peerIds, &undeclaredListenerInvalid, &peerTurnedAway, &peerTurnedAwayRequest, &sendAfterInterrupted, &peerCancelledAfterAnswer, &peerCancelledMessageKept, &messagesBehindCancelledPeer, &sendAfterPeerCancelled, &cancelWhileClientSends, &serverExits, &anonymousServerExits, &backlogLostWithPeer, &refusedSendNewPeer, &cancelWhileListenerHeld, &cancelOnFullPort, &lateGone, &peerSendsWhileCancelled, &sentBeforeCancelArrives, &burstAcrossCancel, &receivedDictionarySentOn, &serviceEndsWithWaiting, &serviceEndsUnserved, &serverKilledWithQueue, &replyThenKilled, &resendFromReplyHandler, &requestRetriedOnce, &namedListenerCancelled, &olderListener, &olderClient, &mainFromShell, &mainWithoutOneName, &mainAsJob };
+    const ids = [_][*:0]const u8{ "unrepliedRequestInterrupted_released", "unrepliedRequestInterrupted_exit", "unexpectedDescriptorReleased", "replyPortsReleased", "replyAfterCancel", "claimedReplyBeforeCancel", "declaredServiceExit", "replyThenExit", "replyQueueIsCurrent", "defaultReplyDoesNotHoldTheConnection", "peerIds", "undeclaredListenerInvalid", "peerTurnedAway", "peerTurnedAwayRequest", "sendAfterInterrupted", "peerCancelledAfterAnswer", "peerCancelledMessageKept", "messagesBehindCancelledPeer", "sendAfterPeerCancelled", "cancelWhileClientSends", "serverExits", "anonymousServerExits", "backlogLostWithPeer", "refusedSendNewPeer", "cancelWhileListenerHeld", "cancelOnFullPort", "lateGone", "peerSendsWhileCancelled", "sentBeforeCancelArrives", "burstAcrossCancel", "receivedDictionarySentOn", "serviceEndsWithWaiting", "serviceEndsUnserved", "serverKilledWithQueue", "replyThenKilled", "resendFromReplyHandler", "requestRetriedOnce", "namedListenerCancelled", "olderListener", "olderClient", "mainFromShell", "mainWithoutOneName", "mainAsJob", "receivedDictionaryCount" };
+    const bodies = [_]*const fn ([*c]const c.atf_tc_t) callconv(.c) void{ &unrepliedReleased, &unrepliedExit, &unexpectedDescriptorReleased, &replyPortsReleased, &replyAfterCancel, &claimedReplyBeforeCancel, &declaredServiceExit, &replyThenExit, &replyQueueIsCurrent, &defaultReplyDoesNotHoldTheConnection, &peerIds, &undeclaredListenerInvalid, &peerTurnedAway, &peerTurnedAwayRequest, &sendAfterInterrupted, &peerCancelledAfterAnswer, &peerCancelledMessageKept, &messagesBehindCancelledPeer, &sendAfterPeerCancelled, &cancelWhileClientSends, &serverExits, &anonymousServerExits, &backlogLostWithPeer, &refusedSendNewPeer, &cancelWhileListenerHeld, &cancelOnFullPort, &lateGone, &peerSendsWhileCancelled, &sentBeforeCancelArrives, &burstAcrossCancel, &receivedDictionarySentOn, &serviceEndsWithWaiting, &serviceEndsUnserved, &serverKilledWithQueue, &replyThenKilled, &resendFromReplyHandler, &requestRetriedOnce, &namedListenerCancelled, &olderListener, &olderClient, &mainFromShell, &mainWithoutOneName, &mainAsJob, &receivedDictionaryCount };
     for (&cases, ids, bodies, 0..) |*tc, id, body, i| {
         const metadata = if (i < 6 and i != 1) &head else if (i >= 31 and i < 40) &againHead else &declaredHead;
         var err = c.atf_tc_init(tc, id, metadata, body, null, c.atf_tp_get_config(tp));

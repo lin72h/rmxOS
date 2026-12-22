@@ -450,3 +450,11 @@ In `endpoint_listener_test`, after op-128's `barrierOrder`,
   barrier, sends a message and a request, and keeps the queue. Nothing arrives and
   the barrier's block does not run until the queue is free. Without the barrier
   both arrive while it is held.
+
+# A received dictionary (op-144)
+
+`reply_right_test:receivedDictionaryCount`: the count, and what
+`xpc_dictionary_apply` shows, are those of what was sent: for a received
+dictionary, a new reply (none), that reply when it arrives, a received dictionary
+sent on inside another, and a reply that nothing was put into. libxpc kept its message's number there under a
+key of its own; that is now a field of the object.

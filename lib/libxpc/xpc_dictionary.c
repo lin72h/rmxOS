@@ -556,22 +556,20 @@ xpc_object_t
 xpc_dictionary_create_reply(xpc_object_t original)
 {
 	struct xpc_object *xo, *xo_orig;
-	uint64_t id;
 
 	xo_orig = original;
 	if (xo_orig->xo_xpc_type != _XPC_TYPE_DICTIONARY ||
 	    (xo_orig->xo_flags & _XPC_FROM_WIRE) == 0)
 		return (NULL);
 
-	id = xpc_dictionary_get_uint64(original, XPC_SEQID);
-	if (id == 0)
+	if (xo_orig->xo_seqid == 0)
 		return (NULL);
 
 	xo_orig->xo_flags &= ~_XPC_FROM_WIRE;
 	xo = xpc_dictionary_create(NULL, NULL, 0);
 	if (xo == NULL)
 		return (NULL);
-	xpc_dictionary_set_uint64(xo, XPC_SEQID, id);
+	xo->xo_seqid = xo_orig->xo_seqid;
 	/*
 	 * The reply takes the request's send-once right, once: a second reply
 	 * to the same request finds none. A request sent without one (no reply

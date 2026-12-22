@@ -63,8 +63,6 @@
 #define _XPC_TYPE_DOUBLE		17
 #define _XPC_TYPE_MAX			_XPC_TYPE_DOUBLE
 
-#define	XPC_SEQID	"XPC sequence number"
-
 struct xpc_object;
 struct xpc_dict_pair;
 
@@ -126,6 +124,11 @@ struct xpc_object {
 	 * (xpc_type.c) end before this field.
 	 */
 	volatile mach_port_t	xo_reply_once;
+	/*
+	 * Dictionaries only: the number of the message it came in, or of the
+	 * request it answers; 0 for neither. No part of the value.
+	 */
+	uint64_t		xo_seqid;
 };
 
 struct xpc_dict_pair {

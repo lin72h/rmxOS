@@ -70,7 +70,6 @@ extern fn _Block_release(?*const anyopaque) void;
 const CAP: u64 = 1 << 20; // XPC_MAX_MESSAGE
 const ORDINARY: u64 = 40; // header, size, ID
 const REQUEST: u64 = 56; // header, body, port descriptor, size, ID
-const SEQ_KEY = "XPC sequence number"; // XPC_SEQID, which every reply carries
 const PIPE_ID: c_int = 0x58504300; // XPC_PIPE_MESSAGE_ID
 // The smallest message over the cap the kernel takes: msgh_size is a
 // multiple of 4 (ipc_kmsg.c, MACH_SEND_MSG_TOO_SMALL).
@@ -159,12 +158,10 @@ fn setBlob(d: O, n: usize, seed: u64) void {
 }
 // A dictionary: "value", then "op" and "n" when not 0, then data of blob
 // bytes when not 0 (nvpair_createv_binary refuses empty data, so a dictionary
-// holding it cannot be packed); with seq, the key every reply carries, so its
-// packed size is a reply's.
-fn dict(value: u64, op: u64, n: u64, blob: usize, seq: bool) O {
+// holding it cannot be packed).
+fn dict(value: u64, op: u64, n: u64, blob: usize) O {
     const d = xpc_dictionary_create(null, null, 0);
     need(d != null, "dictionary");
-    if (seq) xpc_dictionary_set_uint64(d, SEQ_KEY, 1);
     xpc_dictionary_set_uint64(d, "value", value);
     if (op != 0) xpc_dictionary_set_uint64(d, "op", op);
     if (n != 0) xpc_dictionary_set_uint64(d, "n", n);
@@ -445,9 +442,9 @@ fn packedSize(k: Capture, d: O) u64 {
 }
 // The packed bytes of a dictionary of this shape, less its data: data adds
 // its own length and nothing else (two lengths give the same answer).
-fn overhead(k: Capture, case: [*:0]const u8, value: u64, op: u64, n: u64, seq: bool) u64 {
-    const a = dict(value, op, n, 16, seq);
-    const b = dict(value, op, n, 1000, seq);
+fn overhead(k: Capture, case: [*:0]const u8, value: u64, op: u64, n: u64) u64 {
+    const a = dict(value, op, n, 16);
+    const b = dict(value, op, n, 1000);
     const pa = packedSize(k, a);
     const pb = packedSize(k, b);
     xpc_release(a);
@@ -468,8 +465,8 @@ fn sizeThreshold(_: [*c]const c.atf_tc_t) callconv(.c) void {
     const case = "sizeThreshold";
     library(case);
     const k = captureOpen();
-    // A reply here: the sequence key, "value", data.
-    const reply_overhead = overhead(k, case, 10, 0, 0, true);
+    // A reply here: "value", data. It carries no key of libxpc's own.
+    const reply_overhead = overhead(k, case, 10, 0, 0);
     const targets = [_]u64{ 8000, 8100, 8200 };
     const packed_labels = [_][*:0]const u8{ "reply_8000_packed", "reply_8100_packed", "reply_8200_packed" };
     const reply_labels = [_][*:0]const u8{ "reply_8000_arrived", "reply_8100_arrived", "reply_8200_arrived" };
@@ -478,7 +475,7 @@ fn sizeThreshold(_: [*c]const c.atf_tc_t) callconv(.c) void {
     var data: [3]u64 = undefined;
     for (targets, 0..) |t, i| {
         data[i] = t - reply_overhead;
-        const d = dict(10 + i, 0, 0, @intCast(data[i]), true);
+        const d = dict(10 + i, 0, 0, @intCast(data[i]));
         fact(case, packed_labels[i], t, packedSize(k, d));
         xpc_release(d);
     }
@@ -486,7 +483,7 @@ fn sizeThreshold(_: [*c]const c.atf_tc_t) callconv(.c) void {
     const p = pair(&srv, &cli, "op780.threshold");
     for (&calls, 0..) |*kc, i| {
         kc.init();
-        const m = dict(10 + i, 2, data[i], 0, false);
+        const m = dict(10 + i, 2, data[i], 0);
         call(p.client, m, kc);
         xpc_release(m);
     }
@@ -510,7 +507,7 @@ fn largeReply(_: [*c]const c.atf_tc_t) callconv(.c) void {
     const p = pair(&srv, &cli, "op780.reply");
     const kc = &calls[0];
     kc.init();
-    const m = dict(15, 2, LARGE, 0, false);
+    const m = dict(15, 2, LARGE, 0);
     call(p.client, m, kc);
     xpc_release(m);
     const done = waitMs(&kc.sem, 3000);
@@ -530,7 +527,7 @@ fn largeRequest(_: [*c]const c.atf_tc_t) callconv(.c) void {
     const p = pair(&srv, &cli, "op780.request");
     const kc = &calls[0];
     kc.init();
-    const m = dict(16, 3, 0, LARGE, false);
+    const m = dict(16, 3, 0, LARGE);
     call(p.client, m, kc);
     xpc_release(m);
     const done = waitMs(&kc.sem, 3000);
@@ -553,17 +550,17 @@ fn capBoundary(_: [*c]const c.atf_tc_t) callconv(.c) void {
     const trailer: u64 = @sizeOf(c.mach_msg_audit_trailer_t);
     const k = captureOpen();
     // The largest ordinary message: packed bytes up to the cap less 40.
-    const plain = overhead(k, case, 20, 0, 0, false);
+    const plain = overhead(k, case, 20, 0, 0);
     const max_data = CAP - ORDINARY - plain;
-    const max = dict(20, 0, 0, @intCast(max_data), false);
+    const max = dict(20, 0, 0, @intCast(max_data));
     fact(case, "max_packed", CAP - ORDINARY, packedSize(k, max));
     // The largest request: up to the cap less 56.
-    const req_overhead = overhead(k, case, 21, 3, 0, false);
+    const req_overhead = overhead(k, case, 21, 3, 0);
     const req_data = CAP - REQUEST - req_overhead;
-    const req = dict(21, 3, 0, @intCast(req_data), false);
+    const req = dict(21, 3, 0, @intCast(req_data));
     fact(case, "max_request_packed", CAP - REQUEST, packedSize(k, req));
     captureClose(k);
-    const over = dict(22, 0, 0, @intCast(max_data + 1), false);
+    const over = dict(22, 0, 0, @intCast(max_data + 1));
     _ = c.printf("xpc_b0 case=%s arithmetic cap=%llu ordinary_offset=%llu request_offset=%llu max_ordinary_packed=%llu max_ordinary_message=%llu max_request_packed=%llu max_request_message=%llu audit_trailer=%llu receiver_buffer=%llu over_packed=%llu over_message=%llu\n", case, CAP, ORDINARY, REQUEST, CAP - ORDINARY, CAP, CAP - REQUEST, CAP, trailer, CAP + trailer, CAP - ORDINARY + 1, CAP + 1);
 
     const s = &srv;
@@ -579,7 +576,7 @@ fn capBoundary(_: [*c]const c.atf_tc_t) callconv(.c) void {
     const interrupted_before = load(&cl.interrupted);
     xpc_connection_send_message(p.client, over);
     const interrupted = awaitCount(&cl.interrupted, interrupted_before + 1, 2000);
-    const small = dict(23, 0, 0, 0, false);
+    const small = dict(23, 0, 0, 0);
     xpc_connection_send_message(p.client, small);
     const small_arrived = awaitCount(&s.slots[23].count, 1, 3000);
     _ = c.usleep(200_000);
@@ -631,7 +628,7 @@ fn oversizeDropped(_: [*c]const c.atf_tc_t) callconv(.c) void {
     xpc_release(e);
     setHandler(conn, &ignore, null);
     xpc_connection_resume(conn);
-    const m = dict(31, 0, 0, 0, false);
+    const m = dict(31, 0, 0, 0);
     xpc_connection_send_message(conn, m);
     xpc_release(m);
     const start = nowMs();
@@ -676,7 +673,7 @@ fn oversizeReplyDropped(_: [*c]const c.atf_tc_t) callconv(.c) void {
     xpc_connection_resume(conn);
     const kc = &calls[0];
     kc.init();
-    const m = dict(41, 0, 0, 0, false);
+    const m = dict(41, 0, 0, 0);
     call(conn, m, kc);
     xpc_release(m);
     var bytes: [8192]u8 align(8) = @splat(0);

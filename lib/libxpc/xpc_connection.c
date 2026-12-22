@@ -552,7 +552,7 @@ xpc_connection_message_id(struct xpc_connection *conn, xpc_object_t message,
 
 	xo = message;
 	id = request || xo->xo_xpc_type != _XPC_TYPE_DICTIONARY ? 0 :
-	    xpc_dictionary_get_uint64(message, XPC_SEQID);
+	    xo->xo_seqid;
 	reply = !request && (xo->xo_flags & _XPC_REPLY) != 0;
 	if (!reply && xpc_connection_is_client(conn))
 		return (XPC_CONVERSATION_ID(conn->xc_conversation));

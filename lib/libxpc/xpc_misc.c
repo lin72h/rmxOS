@@ -1109,7 +1109,7 @@ xpc_pipe_decode(struct xpc_recv_message *message, size_t capacity,
 	if (sonce != MACH_PORT_NULL &&
 	    request->msgh_id == XPC_PIPE_PEER_PORT_REQUEST_ID)
 		xo->xo_flags |= _XPC_REPLY_PEER_PORT;
-	xpc_dictionary_set_uint64(xo, XPC_SEQID, id);
+	xo->xo_seqid = id;
 	/* No failure follows: the rights pass to the object or the caller. */
 	if (own_reply)
 		xo->xo_reply_port = request->msgh_remote_port;
