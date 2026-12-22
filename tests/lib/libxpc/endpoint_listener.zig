@@ -682,6 +682,7 @@ const Round = struct {
     updates: u64 = 0,
     update_sem: c.sem_t = undefined,
     server_invalid: u64 = 0,
+    server_interrupted: u64 = 0,
     server_other: u64 = 0,
     server_sem: c.sem_t = undefined,
     peers: u64 = 0,
@@ -713,8 +714,16 @@ fn clientListener(ctx: ?*anyopaque, x: O, o: O) callconv(.c) void {
 }
 fn serverEvent(ctx: ?*anyopaque, _: O, o: O) callconv(.c) void {
     const r: *Round = @ptrCast(@alignCast(ctx.?));
-    if (eventCode(o) == INVALID) bump(&r.server_invalid) else bump(&r.server_other);
-    _ = c.sem_post(&r.server_sem);
+    // The cancelled listener ends its peer, and an INTERRUPTED may say so before
+    // the INVALID, which says that the listener is gone.
+    switch (eventCode(o)) {
+        INVALID => {
+            bump(&r.server_invalid);
+            _ = c.sem_post(&r.server_sem);
+        },
+        INTERRUPTED => bump(&r.server_interrupted),
+        else => bump(&r.server_other),
+    }
 }
 fn oneRound(r: *Round, value: u64, cancel_server: bool, q: O) O {
     const l = xpc_connection_create(null, q);
@@ -787,6 +796,8 @@ fn heldRounds(case: [*:0]const u8, cancel_server: bool) void {
     fact(case, "client_peers", ROUNDS, load(&r.peers));
     fact(case, "server_invalid", ROUNDS, load(&r.server_invalid));
     fact(case, "server_other_events", 0, load(&r.server_other));
+    _ = c.printf("xpc_b0 case=%s server_interrupted=%llu\n", case, load(&r.server_interrupted));
+    fact(case, "interrupted_once_at_most", 1, @intFromBool(load(&r.server_interrupted) <= ROUNDS));
     fact(case, "held_names_after_rounds", baseline, settled);
     for (servers) |s| xpc_release(s);
     fact(case, "held_names_after_release", baseline, settleHeld(baseline, 2000));

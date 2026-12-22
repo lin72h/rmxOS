@@ -395,6 +395,10 @@ A new peer introduces itself to a client in another process
 - `serverKilledWithQueue` (job): SIGKILL while a message is queued and the client
   has had no word from the server. It is told within a second.
 
+- `namedListenerCancelled` (jobs): a cancelled listener ends its peers. Each peer
+  and the listener get INVALID, the client one INTERRUPTED. Its next request
+  waits, without an error, until the process ends and the next one serves it.
+
 Known bounds:
 
 - (a) The process is killed right after it took a conversation's first message,

@@ -201,6 +201,7 @@ struct xpc_connection {
 	bool			xc_owns_local_send;	/* our uref on xc_local_port */
 	bool			xc_mach_service;	/* attach at activation */
 	bool			xc_listed;	/* in xc_parent's xc_peers */
+	bool			xc_new;	/* the listener's handler has it; its xc_lock */
 	bool			xc_listener;	/* hands each new remote out as a peer */
 	bool			xc_from_endpoint;	/* remote taken from an endpoint */
 	/*

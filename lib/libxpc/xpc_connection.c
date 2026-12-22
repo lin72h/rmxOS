@@ -112,6 +112,7 @@ static void xpc_connection_release_rights(struct xpc_connection *conn);
 static void xpc_connection_release_local(mach_port_t port, bool send);
 static void xpc_connection_part(void *context);
 static void xpc_connection_unlist(struct xpc_connection *conn);
+static void xpc_connection_cancel_peers(struct xpc_connection *conn);
 static dispatch_queue_t xpc_connection_reply_queue(struct xpc_connection *conn);
 static bool xpc_send(xpc_connection_t xconn, xpc_object_t message, uint64_t id,
     struct xpc_pending_call *call);
@@ -702,6 +703,8 @@ xpc_connection_cancel(xpc_connection_t connection)
 		dispatch_async_f(conn->xc_send_queue, xpc_retain(conn),
 		    xpc_connection_part);
 	xpc_connection_release_sends(conn);
+	if (conn->xc_listener)
+		xpc_connection_cancel_peers(conn);
 	/* The rights go now, or when the last source has detached from them. */
 	if (!xpc_connection_cancel_sources(conn))
 		xpc_connection_release_rights(conn);
@@ -1659,6 +1662,34 @@ xpc_connection_unlist(struct xpc_connection *conn)
 	xpc_release(parent);
 }
 
+/*
+ * A cancelled listener ends its live peers, each as if the program had
+ * cancelled it: its handler gets INVALID, and its client is told. A peer that
+ * the listener's handler still has is cancelled when that returns, by when it
+ * has a handler of its own to be told (xpc_connection_receive_one).
+ */
+static void
+xpc_connection_cancel_peers(struct xpc_connection *conn)
+{
+	struct xpc_connection *peer;
+
+	for (;;) {
+		pthread_mutex_lock(&conn->xc_lock);
+		TAILQ_FOREACH(peer, &conn->xc_peers, xc_link)
+			if (!peer->xc_new &&
+			    !atomic_load_acq_int(&peer->xc_cancelled))
+				break;
+		if (peer != NULL)
+			xpc_retain(peer);
+		pthread_mutex_unlock(&conn->xc_lock);
+		if (peer == NULL)
+			return;
+		/* Outside the lock: the peer takes it to leave the list. */
+		xpc_connection_cancel(peer);
+		xpc_release(peer);
+	}
+}
+
 static dispatch_queue_t
 xpc_connection_reply_queue(struct xpc_connection *conn)
 {
@@ -2389,6 +2420,7 @@ xpc_connection_receive_one(struct xpc_connection *conn)
 		pthread_mutex_lock(&conn->xc_lock);
 		TAILQ_INSERT_TAIL(&conn->xc_peers, peer, xc_link);
 		peer->xc_listed = true;
+		peer->xc_new = true;
 		handler = conn->xc_handler != NULL ?
 		    (xpc_handler_t)Block_copy(conn->xc_handler) : NULL;
 		pthread_mutex_unlock(&conn->xc_lock);
@@ -2401,6 +2433,14 @@ xpc_connection_receive_one(struct xpc_connection *conn)
 #ifdef XPC_CONSUMER_TESTING
 		op780_after_handler(conn, peer);
 #endif
+
+		/* The listener may have been cancelled in or since its handler. */
+		pthread_mutex_lock(&conn->xc_lock);
+		peer->xc_new = false;
+		ending = atomic_load_acq_int(&conn->xc_cancelled) != 0;
+		pthread_mutex_unlock(&conn->xc_lock);
+		if (ending)
+			xpc_connection_cancel(peer);
 
 		/* The peer's receive queue holds the message until it is activated. */
 		if (!atomic_load_acq_int(&peer->xc_cancelled))

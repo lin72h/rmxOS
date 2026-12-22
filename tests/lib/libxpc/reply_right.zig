@@ -2770,6 +2770,33 @@ fn requestRetriedOnce(_: [*c]const c.atf_tc_t) callconv(.c) void {
 
 // The listener ends its peers. The name stays the job's: what the client sends
 // then waits, until the process ends and the next one takes it.
+fn namedListenerCancelled(_: [*c]const c.atf_tc_t) callconv(.c) void {
+    const case = "namedListenerCancelled";
+    library(case);
+    for (0..2) |i| ask(life(i, "serves").conn, DROP_LISTENER, &lives[i].told[0]);
+    inline for (.{ "process_stays", "process_ends" }, 0..) |kind, i| {
+        const l = &lives[i];
+        fact(case, kind ++ "_answer", DROP_LISTENER + 1, outcome(&l.told[0], 5000));
+        oneInterruption(case, kind, &l.events, l.events.waitFor(1, LIMIT_MS));
+        const said = job.outputOf(l.job);
+        fact(case, kind ++ "_peer_invalid", 1, std.mem.count(u8, said, "life peer INVALID"));
+        fact(case, kind ++ "_listener_invalid", 1, std.mem.count(u8, said, "life listener INVALID"));
+        ask(l.conn, 4, &l.told[1]);
+    }
+    fact(case, "waits", NONE, outcome(&lives[1].told[1], 1000));
+    const p: c.pid_t = @intCast(lives[1].told[0].pid);
+    endProcess(p, true);
+    servedAnew(case, "process_ends", &lives[1].told[1], p, 4);
+    // By now the other request has waited longer than launchd's 10 s.
+    _ = outcome(&lives[0].told[1], 3000);
+    fact(case, "process_stays_outcomes", 0, load(&lives[0].told[1].n));
+    fact(case, "process_stays_starts", 1, std.mem.count(u8, job.outputOf(0), "life start"));
+    for (&lives) |*l| fact(case, "events_at_end", 1, l.events.count());
+    retireLives();
+    finalEvents(case);
+    conclude(case);
+}
+
 // ---- beside an older library ---------------------------------------------------------
 //
 // OLDER is a libxpc from before conversations. The service and its client each
@@ -2858,10 +2885,10 @@ fn againHead(t: [*c]c.atf_tc_t) callconv(.c) void {
     declaredHead(t);
     _ = c.atf_tc_set_md_var(t, "timeout", "%s", "90");
 }
-var cases: [39]c.atf_tc_t = undefined;
+var cases: [40]c.atf_tc_t = undefined;
 fn add(tp: [*c]c.atf_tp_t) callconv(.c) c.atf_error_t {
-    const ids = [_][*:0]const u8{ "unrepliedRequestInterrupted_released", "unrepliedRequestInterrupted_exit", "unexpectedDescriptorReleased", "replyPortsReleased", "replyAfterCancel", "claimedReplyBeforeCancel", "declaredServiceExit", "replyThenExit", "replyQueueIsCurrent", "defaultReplyDoesNotHoldTheConnection", "peerIds", "undeclaredListenerInvalid", "peerTurnedAway", "peerTurnedAwayRequest", "sendAfterInterrupted", "peerCancelledAfterAnswer", "peerCancelledMessageKept", "messagesBehindCancelledPeer", "sendAfterPeerCancelled", "cancelWhileClientSends", "serverExits", "anonymousServerExits", "backlogLostWithPeer", "refusedSendNewPeer", "cancelWhileListenerHeld", "cancelOnFullPort", "lateGone", "peerSendsWhileCancelled", "sentBeforeCancelArrives", "burstAcrossCancel", "receivedDictionarySentOn", "serviceEndsWithWaiting", "serviceEndsUnserved", "serverKilledWithQueue", "replyThenKilled", "resendFromReplyHandler", "requestRetriedOnce", "olderListener", "olderClient" };
-    const bodies = [_]*const fn ([*c]const c.atf_tc_t) callconv(.c) void{ &unrepliedReleased, &unrepliedExit, &unexpectedDescriptorReleased, &replyPortsReleased, &replyAfterCancel, &claimedReplyBeforeCancel, &declaredServiceExit, &replyThenExit, &replyQueueIsCurrent, &defaultReplyDoesNotHoldTheConnection, &peerIds, &undeclaredListenerInvalid, &peerTurnedAway, &peerTurnedAwayRequest, &sendAfterInterrupted, &peerCancelledAfterAnswer, &peerCancelledMessageKept, &messagesBehindCancelledPeer, &sendAfterPeerCancelled, &cancelWhileClientSends, &serverExits, &anonymousServerExits, &backlogLostWithPeer, &refusedSendNewPeer, &cancelWhileListenerHeld, &cancelOnFullPort, &lateGone, &peerSendsWhileCancelled, &sentBeforeCancelArrives, &burstAcrossCancel, &receivedDictionarySentOn, &serviceEndsWithWaiting, &serviceEndsUnserved, &serverKilledWithQueue, &replyThenKilled, &resendFromReplyHandler, &requestRetriedOnce, &olderListener, &olderClient };
+    const ids = [_][*:0]const u8{ "unrepliedRequestInterrupted_released", "unrepliedRequestInterrupted_exit", "unexpectedDescriptorReleased", "replyPortsReleased", "replyAfterCancel", "claimedReplyBeforeCancel", "declaredServiceExit", "replyThenExit", "replyQueueIsCurrent", "defaultReplyDoesNotHoldTheConnection", "peerIds", "undeclaredListenerInvalid", "peerTurnedAway", "peerTurnedAwayRequest", "sendAfterInterrupted", "peerCancelledAfterAnswer", "peerCancelledMessageKept", "messagesBehindCancelledPeer", "sendAfterPeerCancelled", "cancelWhileClientSends", "serverExits", "anonymousServerExits", "backlogLostWithPeer", "refusedSendNewPeer", "cancelWhileListenerHeld", "cancelOnFullPort", "lateGone", "peerSendsWhileCancelled", "sentBeforeCancelArrives", "burstAcrossCancel", "receivedDictionarySentOn", "serviceEndsWithWaiting", "serviceEndsUnserved", "serverKilledWithQueue", "replyThenKilled", "resendFromReplyHandler", "requestRetriedOnce", "namedListenerCancelled", "olderListener", "olderClient" };
+    const bodies = [_]*const fn ([*c]const c.atf_tc_t) callconv(.c) void{ &unrepliedReleased, &unrepliedExit, &unexpectedDescriptorReleased, &replyPortsReleased, &replyAfterCancel, &claimedReplyBeforeCancel, &declaredServiceExit, &replyThenExit, &replyQueueIsCurrent, &defaultReplyDoesNotHoldTheConnection, &peerIds, &undeclaredListenerInvalid, &peerTurnedAway, &peerTurnedAwayRequest, &sendAfterInterrupted, &peerCancelledAfterAnswer, &peerCancelledMessageKept, &messagesBehindCancelledPeer, &sendAfterPeerCancelled, &cancelWhileClientSends, &serverExits, &anonymousServerExits, &backlogLostWithPeer, &refusedSendNewPeer, &cancelWhileListenerHeld, &cancelOnFullPort, &lateGone, &peerSendsWhileCancelled, &sentBeforeCancelArrives, &burstAcrossCancel, &receivedDictionarySentOn, &serviceEndsWithWaiting, &serviceEndsUnserved, &serverKilledWithQueue, &replyThenKilled, &resendFromReplyHandler, &requestRetriedOnce, &namedListenerCancelled, &olderListener, &olderClient };
     for (&cases, ids, bodies, 0..) |*tc, id, body, i| {
         const metadata = if (i < 6 and i != 1) &head else if (i >= 31) &againHead else &declaredHead;
         var err = c.atf_tc_init(tc, id, metadata, body, null, c.atf_tp_get_config(tp));
