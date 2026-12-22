@@ -354,7 +354,8 @@ xpc_array_get_data(xpc_object_t xarray, size_t index, size_t *length)
 	struct xpc_object *xotmp;
 
 	xotmp = xpc_array_get_value(xarray, index);
-	*length = xpc_data_get_length(xotmp);
+	if (length != NULL)
+		*length = xpc_data_get_length(xotmp);
 	return (xpc_data_get_bytes_ptr(xotmp));
 }
 

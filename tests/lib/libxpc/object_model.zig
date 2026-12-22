@@ -12,6 +12,7 @@ const c = @cImport({
     @cInclude("unistd.h");
     @cInclude("dlfcn.h");
     @cInclude("stdio.h");
+    @cInclude("time.h");
 });
 const O = c.xpc_object_t;
 // Zig cannot import extern objects with incomplete C struct types. These are
@@ -70,6 +71,7 @@ extern const _xpc_type_data: u8;
 extern const _xpc_type_array: u8;
 extern const _xpc_type_uuid: u8;
 extern const _xpc_type_null: u8;
+extern const _xpc_type_date: u8;
 extern var _NSConcreteGlobalBlock: [32]?*anyopaque;
 const Descriptor = extern struct { reserved: c_ulong, size: c_ulong };
 const Block = extern struct {
@@ -391,6 +393,67 @@ pub fn dispatchData() !void {
     try check("and at the receiver", holds(c.xpc_dictionary_get_value(r, "joined"), "first second"));
     c.xpc_release(r);
 }
+// xpc.h, xpc_date_create_from_current: nanoseconds since 1970.
+fn realtime() i64 {
+    var t: c.timespec = undefined;
+    _ = c.clock_gettime(c.CLOCK_REALTIME, &t);
+    return @as(i64, t.tv_sec) * 1_000_000_000 + t.tv_nsec;
+}
+pub fn dateFromCurrent() !void {
+    const before = realtime();
+    const date = c.xpc_date_create_from_current();
+    const after = realtime();
+    try check("a date", date != null and isType(date, &_xpc_type_date));
+    const value = c.xpc_date_get_value(date);
+    std.debug.print("object_model dateFromCurrent before={d} value={d} after={d}\n", .{ before, value, after });
+    try check("between two readings of the clock", before <= value and value <= after);
+    c.xpc_release(date);
+}
+// xpc.h, xpc_data_get_bytes: from the offset, the smaller of the two lengths.
+pub fn dataGetBytes() !void {
+    const data = c.xpc_data_create("0123456789", 10);
+    const empty = c.xpc_data_create(null, 0);
+    const text = c.xpc_string_create("0123456789");
+    const Get = struct { o: O, off: usize, length: usize, want: []const u8 };
+    const max = std.math.maxInt(usize);
+    for ([_]Get{
+        .{ .o = data, .off = 0, .length = 10, .want = "0123456789" },
+        .{ .o = data, .off = 0, .length = 4, .want = "0123" },
+        .{ .o = data, .off = 3, .length = 4, .want = "3456" },
+        .{ .o = data, .off = 8, .length = 16, .want = "89" },
+        .{ .o = data, .off = 9, .length = max, .want = "9" },
+        .{ .o = data, .off = 2, .length = 0, .want = "" },
+        .{ .o = data, .off = 10, .length = 16, .want = "" },
+        .{ .o = data, .off = 11, .length = 16, .want = "" },
+        .{ .o = data, .off = max, .length = 16, .want = "" },
+        .{ .o = empty, .off = 0, .length = 16, .want = "" },
+        .{ .o = text, .off = 0, .length = 16, .want = "" },
+    }) |g| {
+        var buffer: [16]u8 = @splat('#');
+        const n = c.xpc_data_get_bytes(g.o, &buffer, g.off, g.length);
+        std.debug.print("object_model dataGetBytes off={d} length={d} want={d} copied={d}\n", .{ g.off, g.length, g.want.len, n });
+        try check("the count copied", n == g.want.len);
+        try check("the bytes copied", std.mem.eql(u8, buffer[0..n], g.want));
+        try check("nothing after them", std.mem.allEqual(u8, buffer[n..], '#'));
+    }
+    c.xpc_release(text);
+    c.xpc_release(empty);
+    c.xpc_release(data);
+}
+// xpc.h, xpc_array_get_data: the length is optional.
+pub fn arrayGetData() !void {
+    const a = c.xpc_array_create(null, 0);
+    c.xpc_array_set_data(a, c.XPC_ARRAY_APPEND, "bytes", 5);
+    c.xpc_array_set_int64(a, c.XPC_ARRAY_APPEND, 7);
+    var length: usize = 99;
+    const bytes = c.xpc_array_get_data(a, 0, &length);
+    try check("bytes and length", bytes != null and length == 5 and std.mem.eql(u8, @as([*]const u8, @ptrCast(bytes))[0..5], "bytes"));
+    length = 99;
+    try check("an element that is not data: NULL and 0", c.xpc_array_get_data(a, 1, &length) == null and length == 0);
+    try check("the same bytes without a length", c.xpc_array_get_data(a, 0, null) == bytes);
+    try check("not data, without a length", c.xpc_array_get_data(a, 1, null) == null);
+    c.xpc_release(a);
+}
 // Apple's names that rmxOS lacked (op-128), found by name, so a library
 // without one fails here and not at the program's link.
 extern const _xpc_type_error: u8;
@@ -597,6 +660,15 @@ test "nullArrives" {
 test "dispatchData" {
     try dispatchData();
 }
+test "dateFromCurrent" {
+    try dateFromCurrent();
+}
+test "dataGetBytes" {
+    try dataGetBytes();
+}
+test "arrayGetData" {
+    try arrayGetData();
+}
 test "laterNames" {
     try laterNames();
 }
@@ -623,8 +695,8 @@ const atf = if (builtin.is_test) struct {} else @cImport({
     @cInclude("atf-c.h");
 });
 extern fn atf_tp_main(c_int, [*c][*c]u8, *const fn ([*c]atf.atf_tp_t) callconv(.c) atf.atf_error_t) c_int;
-const names = [_][*:0]const u8{ "retainedChild", "sharedSlots", "replaceRemove", "inputCopies", "stringBufferIndependence", "booleanConstants", "emptyData", "uuidArrives", "nullArrives", "dispatchData", "laterNames", "noEntitlements", "temporaryBalance", "deepCopy", "valueEquality", "floatingEquality", "resourceCopies" };
-const functions = [_]*const fn () anyerror!void{ &retainedChild, &sharedSlots, &replaceRemove, &inputCopies, &stringBufferIndependence, &booleanConstants, &emptyData, &uuidArrives, &nullArrives, &dispatchData, &laterNames, &noEntitlements, &temporaryBalance, &deepCopy, &valueEquality, &floatingEquality, &resourceCopies };
+const names = [_][*:0]const u8{ "retainedChild", "sharedSlots", "replaceRemove", "inputCopies", "stringBufferIndependence", "booleanConstants", "emptyData", "uuidArrives", "nullArrives", "dispatchData", "dateFromCurrent", "dataGetBytes", "arrayGetData", "laterNames", "noEntitlements", "temporaryBalance", "deepCopy", "valueEquality", "floatingEquality", "resourceCopies" };
+const functions = [_]*const fn () anyerror!void{ &retainedChild, &sharedSlots, &replaceRemove, &inputCopies, &stringBufferIndependence, &booleanConstants, &emptyData, &uuidArrives, &nullArrives, &dispatchData, &dateFromCurrent, &dataGetBytes, &arrayGetData, &laterNames, &noEntitlements, &temporaryBalance, &deepCopy, &valueEquality, &floatingEquality, &resourceCopies };
 var cases: if (builtin.is_test) void else [names.len]atf.atf_tc_t = undefined;
 fn body(t: [*c]const atf.atf_tc_t) callconv(.c) void {
     _ = c.alarm(15);

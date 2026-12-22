@@ -25,9 +25,10 @@
  *
  */
 
-#include <sys/types.h>
+#include <sys/param.h>
 #include <mach/mach.h>
 #include <xpc/launchd.h>
+#include <time.h>
 #include "xpc_internal.h"
 
 struct _xpc_type_s {
@@ -395,7 +396,11 @@ xpc_date_create(int64_t interval)
 xpc_object_t
 xpc_date_create_from_current(void)
 {
+	struct timespec now;
 
+	(void)clock_gettime(CLOCK_REALTIME, &now);
+	return (xpc_date_create((int64_t)now.tv_sec * 1000000000 +
+	    now.tv_nsec));
 }
 
 int64_t
@@ -480,9 +485,17 @@ xpc_data_get_bytes_ptr(xpc_object_t xdata)
 size_t
 xpc_data_get_bytes(xpc_object_t xdata, void *buffer, size_t off, size_t length)
 {
+	const uint8_t *bytes;
+	size_t size;
 
-	/* XXX */
-	return (0);
+	/* Neither an object that is not data nor empty data has a length. */
+	size = xpc_data_get_length(xdata);
+	if (off >= size)
+		return (0);
+	bytes = xpc_data_get_bytes_ptr(xdata);
+	length = MIN(length, size - off);
+	memcpy(buffer, bytes + off, length);
+	return (length);
 }
 
 /* The object takes ownership of str, which destroy frees. */

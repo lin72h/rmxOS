@@ -280,3 +280,6 @@ to after its objects are released.
   17 or 32 bytes is refused, and the same process reads one of 16.
 - `object_model_test:nullArrives`: a null in a dictionary with a value beside
   it, and `[1, null, 3]` with its three elements in their places.
+
+`dateFromCurrent`, `dataGetBytes` and `arrayGetData` call three functions that
+had no body, or wrote through a NULL length, until op-144.
