@@ -233,6 +233,9 @@ struct xpc_service {
  * xpt_count over XPC_MAX_ENDPOINTS or xpt_fd_count over XPC_MAX_FDS refuses
  * the send; the receiver marks in xpt_taken each name an object took, and
  * sets to -1 each descriptor an object took.
+ *
+ * The sender alone: xpt_depth is the level xpc2nv is at, and xpt_refused, when
+ * not empty, why this message cannot be sent.
  */
 struct xpc_port_table {
 	size_t		xpt_count;
@@ -240,6 +243,8 @@ struct xpc_port_table {
 	mach_port_t	xpt_names[XPC_MAX_ENDPOINTS];
 	size_t		xpt_fd_count;
 	int		xpt_fds[XPC_MAX_FDS];
+	int		xpt_depth;
+	char		xpt_refused[96];
 };
 _Static_assert(XPC_MAX_ENDPOINTS <= 64, "xpt_taken has a bit per endpoint");
 _Static_assert(XPC_MAX_FDS <= 64, "nv_slots_valid has a bit per file");

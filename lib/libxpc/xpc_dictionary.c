@@ -33,6 +33,8 @@
 #include <assert.h>
 #include <errno.h>
 #include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
 
 #define NVLIST_XPC_TYPE		"__XPC_TYPE"
 
@@ -289,10 +291,31 @@ nv2xpc(const nvlist_t *nv, struct xpc_port_table *ports)
 }
 
 /*
+ * The message cannot be sent, and this is why: the first reason stays, for the
+ * one line that the sender logs (xpc_pipe_send_msg).
+ */
+static void xpc2nv_refuse(struct xpc_port_table *ports, const char *fmt, ...)
+    __printflike(2, 3);
+
+static void
+xpc2nv_refuse(struct xpc_port_table *ports, const char *fmt, ...)
+{
+	va_list ap;
+
+	if (ports->xpt_refused[0] != '\0')
+		return;
+	va_start(ap, fmt);
+	(void)vsnprintf(ports->xpt_refused, sizeof(ports->xpt_refused), fmt,
+	    ap);
+	va_end(ap);
+}
+
+/*
  * A nested dictionary or array: the parent takes the list xpc2nv made for it.
  * nvlist_add_nvlist_* would add a clone (nvpair_createv_nvlist_type) and leave
  * this list, and every copy in it, behind. A parent already in error does not
  * take it (nvlist_movev_* frees only a list with a parent), so it goes here.
+ * A list in error makes its parent one: a packed list has none at any depth.
  */
 static void
 xpc2nv_nested(nvlist_t *nv, const char *key, struct xpc_object *xo,
@@ -301,6 +324,10 @@ xpc2nv_nested(nvlist_t *nv, const char *key, struct xpc_object *xo,
 	nvlist_t *child;
 
 	child = xpc2nv(xo, ports);
+	if (child == NULL)
+		return;
+	if (nvlist_error(child) != 0)
+		nvlist_set_error(nv, nvlist_error(child));
 	if (nvlist_error(nv) != 0) {
 		nvlist_destroy(child);
 		return;
@@ -361,6 +388,11 @@ xpc2nv_primitive(nvlist_t *nv, const char *key, xpc_object_t value,
 {
 	struct xpc_object *xotmp = value;
 
+	if (strlen(key) >= NV_NAME_MAX) {
+		xpc2nv_refuse(ports, "a key of %zu bytes is over the cap of %u bytes",
+		    strlen(key), (unsigned)NV_NAME_MAX - 1);
+		return;
+	}
 	switch (xotmp->xo_xpc_type) {
 	case _XPC_TYPE_DICTIONARY:
 	case _XPC_TYPE_ARRAY:
@@ -373,9 +405,6 @@ xpc2nv_primitive(nvlist_t *nv, const char *key, xpc_object_t value,
 
 	case _XPC_TYPE_BOOL:
 		nvlist_add_bool(nv, key, xpc_bool_get_value(xotmp));
-		break;
-
-	case _XPC_TYPE_CONNECTION:
 		break;
 
 	case _XPC_TYPE_ENDPOINT:
@@ -413,14 +442,14 @@ xpc2nv_primitive(nvlist_t *nv, const char *key, xpc_object_t value,
 		xpc2nv_fd(nv, key, xotmp, ports);
 		break;
 
-	case _XPC_TYPE_SHMEM:
-		break;
-
-	case _XPC_TYPE_ERROR:
-		break;
-
 	case _XPC_TYPE_DOUBLE:
 		nvlist_add_xpc_double(nv, key, xpc_double_get_value(xotmp));
+		break;
+
+	default:
+		/* A connection, an error, shared memory: no wire form. */
+		xpc2nv_refuse(ports, "a value of type %s cannot be sent",
+		    _xpc_get_type_name(xotmp));
 		break;
 	}	
 }
@@ -433,7 +462,9 @@ nvlist_add_xpc_double(nvlist_t *nv, const char *key, double value)
 
 	memcpy(&bits, &value, sizeof(bits));
 	nvp = nvpair_create_number_type(key, bits, NV_TYPE_DOUBLE);
-	if (nvp != NULL)
+	if (nvp == NULL)
+		nvlist_set_error(nv, errno != 0 ? errno : ENOMEM);
+	else
 		nvlist_move_nvpair(nv, nvp);
 }
 
@@ -456,6 +487,7 @@ nvlist_get_xpc_double(const nvlist_t *nv, const char *key)
 /*
  * The list of a dictionary or array. Endpoints and files at any depth are
  * recorded in their own walk order in ports, which the caller starts empty.
+ * With a reason in xpt_refused, what is returned is not the whole message.
  */
 __private_extern__ nvlist_t *
 xpc2nv(struct xpc_object *xo, struct xpc_port_table *ports)
@@ -463,11 +495,19 @@ xpc2nv(struct xpc_object *xo, struct xpc_port_table *ports)
 	nvlist_t *nv;
 	struct xpc_object *xotmp;
 
+	/* Before the call for a level too many; a dictionary can hold itself. */
+	if (ports->xpt_depth == NV_MAX_DEPTH) {
+		xpc2nv_refuse(ports,
+		    "dictionaries and arrays more than %u deep in one another",
+		    (unsigned)NV_MAX_DEPTH);
+		return (NULL);
+	}
+	ports->xpt_depth++;
 	if (xo->xo_xpc_type == _XPC_TYPE_DICTIONARY) {
 		nv = nvlist_create_dictionary(0);
 		xpc_dictionary_apply(xo, ^(const char *k, xpc_object_t v) {
 			xpc2nv_primitive(nv, k, v, ports);
-			return ((bool)true);
+			return ((bool)(ports->xpt_refused[0] == '\0'));
 		});
 	}
 
@@ -478,9 +518,10 @@ xpc2nv(struct xpc_object *xo, struct xpc_port_table *ports)
 			asprintf(&key, "%ld", index);
 			xpc2nv_primitive(nv, key, v, ports);
 			free(key);
-			return ((bool)true);
+			return ((bool)(ports->xpt_refused[0] == '\0'));
 		});
 	}
+	ports->xpt_depth--;
 
 	return (nv);
 }

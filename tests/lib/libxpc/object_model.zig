@@ -14,6 +14,9 @@ const c = @cImport({
     @cInclude("stdio.h");
     @cInclude("time.h");
 });
+const th = @cImport({
+    @cInclude("pthread.h");
+});
 const O = c.xpc_object_t;
 // Zig cannot import extern objects with incomplete C struct types. These are
 // the public header's backing symbols; only their addresses are used.
@@ -643,6 +646,15 @@ pub fn equalAndHash() !void {
     next("int64 3", n(3));
     item("int64 3 again", n(3));
     next("int64 4", n(4));
+    // The last byte of either end, and one character at the end.
+    next("int64 low byte 7", n(0x0102030405060707));
+    next("int64 low byte 8", n(0x0102030405060708));
+    next("int64 high byte 2", n(0x0202030405060708));
+    next("uint64 low byte 7", c.xpc_uint64_create(0x0102030405060707));
+    next("uint64 low byte 8", c.xpc_uint64_create(0x0102030405060708));
+    next("uint64 high byte 2", c.xpc_uint64_create(0x0202030405060708));
+    next("string ending in a", s("a string of more than sixteen characters a"));
+    next("string ending in b", s("a string of more than sixteen characters b"));
     next("uint64 3", c.xpc_uint64_create(3));
     item("uint64 3 again", c.xpc_uint64_create(3));
     next("date 3", c.xpc_date_create(3));
@@ -757,6 +769,224 @@ pub fn resourceCopies() !void {
     c.xpc_release(other);
 }
 
+// ---- What a program can build, it can send, or it is told (op-171) ----------
+extern const _xpc_error_connection_interrupted: u8;
+extern fn dispatch_async_f(O, ?*anyopaque, *const fn (?*anyopaque) callconv(.c) void) void;
+extern fn dispatch_get_global_queue(c_long, c_ulong) O;
+// One client and one listener for a refused message and the good one after it.
+// Each has a block of its own: the last one's INVALID can come after the next one
+// began. A case has four at most.
+var on_told: [4]Block = undefined;
+var rounds_told: usize = 0;
+var told: O = null;
+var told_count: u32 = 0;
+var told_other: u32 = 0;
+fn toldEvent(_: *const Block, o: O) callconv(.c) void {
+    if (o == @as(O, @ptrCast(@constCast(&_xpc_error_connection_interrupted)))) {
+        _ = @atomicRmw(u32, &told_count, .Add, 1, .seq_cst);
+        _ = dispatch_semaphore_signal(told);
+    } else _ = @atomicRmw(u32, &told_other, .Add, 1, .seq_cst);
+}
+// message is not sent: its client is told once, as for one over a cap, and the
+// next message, {after: 1}, is the first that arrives.
+fn refused(what: []const u8, message: O) Failure!void {
+    on_listener = .{ .isa = @ptrCast(&_NSConcreteGlobalBlock), .invoke = &listenerEvent };
+    on_peer = .{ .isa = @ptrCast(&_NSConcreteGlobalBlock), .invoke = &peerEvent };
+    const on_this = &on_told[rounds_told];
+    rounds_told += 1;
+    on_this.* = .{ .isa = @ptrCast(&_NSConcreteGlobalBlock), .invoke = &toldEvent };
+    arrived = dispatch_semaphore_create(0);
+    told = dispatch_semaphore_create(0);
+    told_count = 0;
+    told_other = 0;
+    const listener = xpc_connection_create(null, null);
+    xpc_connection_set_event_handler(listener, &on_listener);
+    xpc_connection_resume(listener);
+    const endpoint = xpc_endpoint_create(listener);
+    const client = xpc_connection_create_from_endpoint(endpoint);
+    xpc_connection_set_event_handler(client, on_this);
+    xpc_connection_resume(client);
+    xpc_connection_send_message(client, message);
+    const heard = dispatch_semaphore_wait(told, dispatch_time(0, 5_000_000_000)) == 0;
+    const good = c.xpc_dictionary_create(null, null, 0);
+    c.xpc_dictionary_set_int64(good, "after", 1);
+    xpc_connection_send_message(client, good);
+    const came = dispatch_semaphore_wait(arrived, dispatch_time(0, 5_000_000_000)) == 0;
+    const events = @atomicLoad(u32, &told_count, .seq_cst);
+    const others = @atomicLoad(u32, &told_other, .seq_cst);
+    // Its INVALID comes later, to a handler that counts nothing here.
+    on_this.invoke = &clientEvent;
+    xpc_connection_cancel(client);
+    xpc_connection_cancel(listener);
+    c.xpc_release(endpoint);
+    c.xpc_release(client);
+    c.xpc_release(listener);
+    c.xpc_release(good);
+    std.debug.print("object_model refused {s}: told={} events={d} others={d} next={}\n", .{ what, heard, events, others, came });
+    try check("the sender is told once", heard and events == 1 and others == 0);
+    try check("the next message arrives", came and c.xpc_dictionary_get_int64(received, "after") == 1);
+    c.xpc_release(received);
+}
+// levels dictionaries inside one another, the message counted, with a UUID and
+// a null in the innermost.
+fn nested(levels: usize) O {
+    const uuid: [16]u8 = .{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+    var o = c.xpc_dictionary_create(null, null, 0);
+    c.xpc_dictionary_set_uuid(o, "uuid", &uuid);
+    const none = c.xpc_null_create();
+    c.xpc_dictionary_set_value(o, "null", none);
+    c.xpc_release(none);
+    for (1..levels) |i| {
+        // Every other level an array, so that both kinds are nested.
+        const outer = if ((levels - i) % 2 == 0) c.xpc_dictionary_create(null, null, 0) else c.xpc_array_create(null, 0);
+        if ((levels - i) % 2 == 0) c.xpc_dictionary_set_value(outer, "d", o) else c.xpc_array_append_value(outer, o);
+        c.xpc_release(o);
+        o = outer;
+    }
+    if (!isType(o, &_xpc_type_dictionary)) {
+        const outer = c.xpc_dictionary_create(null, null, 0);
+        c.xpc_dictionary_set_value(outer, "d", c.xpc_array_get_value(o, 0));
+        c.xpc_release(o);
+        o = outer;
+    }
+    return o;
+}
+// How much of a dispatch worker's stack a message takes. Workers fill the span
+// below them with a pattern before it, and look how far it is gone after it.
+const span = 512 * 1024;
+const Worker = struct { id: usize = 0, used: usize = 0 };
+const Look = struct { workers: [6]Worker = @splat(.{}), n: usize = 0, paint: bool, in: O = null, out: O = null, done: O = null };
+noinline fn lookBelow(paint: bool) usize {
+    const top = (@frameAddress() - 4096) & ~@as(usize, 15);
+    const words: [*]volatile u64 = @ptrFromInt(top - span);
+    if (paint) {
+        for (0..span / 8) |i| words[i] = 0xa5a5a5a5a5a5a5a5;
+        return 0;
+    }
+    if (words[0] != 0xa5a5a5a5a5a5a5a5) return 0; // not painted
+    var i: usize = 0;
+    while (i < span / 8 and words[i] == 0xa5a5a5a5a5a5a5a5) i += 1;
+    return span - i * 8;
+}
+fn look(ctx: ?*anyopaque) callconv(.c) void {
+    const l: *Look = @ptrCast(@alignCast(ctx.?));
+    const i = @atomicRmw(usize, &l.n, .Add, 1, .seq_cst);
+    l.workers[i] = .{ .id = @frameAddress(), .used = lookBelow(l.paint) };
+    // Every worker at once, so that each is another thread.
+    _ = dispatch_semaphore_signal(l.in);
+    _ = dispatch_semaphore_wait(l.out, dispatch_time(0, 1_000_000_000));
+    _ = dispatch_semaphore_signal(l.done);
+}
+fn allWorkers(l: *Look) void {
+    l.in = dispatch_semaphore_create(0);
+    l.out = dispatch_semaphore_create(0);
+    l.done = dispatch_semaphore_create(0);
+    for (l.workers) |_| dispatch_async_f(dispatch_get_global_queue(0, 0), l, &look);
+    for (l.workers) |_| _ = dispatch_semaphore_wait(l.in, dispatch_time(0, 1_000_000_000));
+    for (l.workers) |_| _ = dispatch_semaphore_signal(l.out);
+    for (l.workers) |_| _ = dispatch_semaphore_wait(l.done, dispatch_time(0, 2_000_000_000));
+}
+fn stackOf(levels: usize) Failure!usize {
+    var most: usize = 0;
+    for (0..3) |_| {
+        var before: Look = .{ .paint = true };
+        allWorkers(&before);
+        const d = nested(levels);
+        const r = try transported(d);
+        c.xpc_release(d);
+        c.xpc_release(r);
+        var after: Look = .{ .paint = false };
+        allWorkers(&after);
+        for (after.workers) |w| most = @max(most, w.used);
+    }
+    return most;
+}
+pub fn deepNesting() !void {
+    for ([_]usize{ 8, 128 }) |levels| {
+        const d = nested(levels);
+        const r = try transported(d);
+        std.debug.print("object_model deepNesting levels={d} equal={}\n", .{ levels, c.xpc_equal(d, r) });
+        try check("equal on arrival", c.xpc_equal(d, r));
+        c.xpc_release(r);
+        c.xpc_release(d);
+    }
+    const over = nested(129);
+    try refused("129 levels", over);
+    c.xpc_release(over);
+    const flat = try stackOf(1);
+    const deep = try stackOf(128);
+    std.debug.print("object_model deepNesting worker_stack levels_1={d} levels_128={d} looked_at={d}\n", .{ flat, deep, span });
+    // Each level takes some of it, or a painted worker was not the one used.
+    try check("the workers looked at carried the message", flat > 0 and deep > flat + 128 * 64);
+    // Workers have the default size of a thread, 2 MiB.
+    var attr: th.pthread_attr_t = undefined;
+    var size: usize = 0;
+    try check("the default stack's size", th.pthread_attr_init(&attr) == 0 and th.pthread_attr_getstacksize(&attr, &size) == 0);
+    std.debug.print("object_model deepNesting stack_size={d}\n", .{size});
+    try check("more than half of the stack is left", deep < size / 2 and deep < span);
+}
+// The empty key, beside another, at the top and in a nested dictionary.
+pub fn emptyKey() !void {
+    const inner = c.xpc_dictionary_create(null, null, 0);
+    c.xpc_dictionary_set_string(inner, "", "inside");
+    const d = c.xpc_dictionary_create(null, null, 0);
+    c.xpc_dictionary_set_int64(d, "", 5);
+    c.xpc_dictionary_set_value(d, "nested", inner);
+    c.xpc_release(inner);
+    const r = try transported(d);
+    try check("equal on arrival", c.xpc_equal(d, r));
+    try check("the value of the empty key", c.xpc_dictionary_get_int64(r, "") == 5);
+    try string(c.xpc_dictionary_get_value(c.xpc_dictionary_get_value(r, "nested"), ""), "inside");
+    c.xpc_release(r);
+    c.xpc_release(d);
+}
+// A value that no message can carry was left out: [1, connection, 3] arrived
+// as [1, 3]. The whole message is refused.
+pub fn unsendableValue() !void {
+    const connection = xpc_connection_create(null, null);
+    const failure: O = @ptrCast(@constCast(&_xpc_error_connection_interrupted));
+    const a = c.xpc_array_create(null, 0);
+    c.xpc_array_set_int64(a, c.XPC_ARRAY_APPEND, 1);
+    c.xpc_array_append_value(a, connection);
+    c.xpc_array_set_int64(a, c.XPC_ARRAY_APPEND, 3);
+    try check("three elements", c.xpc_array_get_count(a) == 3);
+    // An array takes no error object: that one goes into a dictionary.
+    for ([_]O{ a, failure }, [_][]const u8{ "[1, connection, 3]", "an error" }) |value, what| {
+        const d = c.xpc_dictionary_create(null, null, 0);
+        c.xpc_dictionary_set_int64(d, "before", 1);
+        c.xpc_dictionary_set_value(d, "value", value);
+        try refused(what, d);
+        c.xpc_release(d);
+    }
+    c.xpc_release(a);
+    // Its INVALID is no client's news.
+    on_client = .{ .isa = @ptrCast(&_NSConcreteGlobalBlock), .invoke = &clientEvent };
+    xpc_connection_set_event_handler(connection, &on_client);
+    xpc_connection_cancel(connection);
+    // A key too long, for a double alone it was left out; at the top, and below.
+    var long: [2049]u8 = @splat('k');
+    long[2048] = 0;
+    for ([_]bool{ false, true }) |below| {
+        const inner = c.xpc_dictionary_create(null, null, 0);
+        c.xpc_dictionary_set_double(inner, @ptrCast(&long), 1.5);
+        const d = if (below) c.xpc_dictionary_create(null, null, 0) else inner;
+        if (below) {
+            c.xpc_dictionary_set_value(d, "nested", inner);
+            c.xpc_release(inner);
+        }
+        try refused(if (below) "a key of 2048 bytes, nested" else "a key of 2048 bytes", d);
+        c.xpc_release(d);
+    }
+}
+test "deepNesting" {
+    try deepNesting();
+}
+test "emptyKey" {
+    try emptyKey();
+}
+test "unsendableValue" {
+    try unsendableValue();
+}
 test "retainedChild" {
     try retainedChild();
 }
@@ -825,8 +1055,8 @@ const atf = if (builtin.is_test) struct {} else @cImport({
     @cInclude("atf-c.h");
 });
 extern fn atf_tp_main(c_int, [*c][*c]u8, *const fn ([*c]atf.atf_tp_t) callconv(.c) atf.atf_error_t) c_int;
-const names = [_][*:0]const u8{ "retainedChild", "sharedSlots", "replaceRemove", "inputCopies", "stringBufferIndependence", "booleanConstants", "emptyData", "uuidArrives", "nullArrives", "dispatchData", "dateFromCurrent", "dataGetBytes", "arrayGetData", "laterNames", "noEntitlements", "temporaryBalance", "deepCopy", "valueEquality", "equalAndHash", "floatingEquality", "resourceCopies" };
-const functions = [_]*const fn () anyerror!void{ &retainedChild, &sharedSlots, &replaceRemove, &inputCopies, &stringBufferIndependence, &booleanConstants, &emptyData, &uuidArrives, &nullArrives, &dispatchData, &dateFromCurrent, &dataGetBytes, &arrayGetData, &laterNames, &noEntitlements, &temporaryBalance, &deepCopy, &valueEquality, &equalAndHash, &floatingEquality, &resourceCopies };
+const names = [_][*:0]const u8{ "retainedChild", "sharedSlots", "replaceRemove", "inputCopies", "stringBufferIndependence", "booleanConstants", "emptyData", "uuidArrives", "nullArrives", "dispatchData", "dateFromCurrent", "dataGetBytes", "arrayGetData", "laterNames", "noEntitlements", "temporaryBalance", "deepCopy", "valueEquality", "equalAndHash", "floatingEquality", "resourceCopies", "deepNesting", "emptyKey", "unsendableValue" };
+const functions = [_]*const fn () anyerror!void{ &retainedChild, &sharedSlots, &replaceRemove, &inputCopies, &stringBufferIndependence, &booleanConstants, &emptyData, &uuidArrives, &nullArrives, &dispatchData, &dateFromCurrent, &dataGetBytes, &arrayGetData, &laterNames, &noEntitlements, &temporaryBalance, &deepCopy, &valueEquality, &equalAndHash, &floatingEquality, &resourceCopies, &deepNesting, &emptyKey, &unsendableValue };
 var cases: if (builtin.is_test) void else [names.len]atf.atf_tc_t = undefined;
 fn body(t: [*c]const atf.atf_tc_t) callconv(.c) void {
     _ = c.alarm(15);

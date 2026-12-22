@@ -311,3 +311,17 @@ another, the types `NV_TYPE_NUMBER`, `NV_TYPE_PTR` and `NV_TYPE_NVLIST`, a null
 with bytes behind it. Each is refused with `EINVAL` and no object, leaves
 nothing on the heap, and the same process reads the next list, which has 128
 lists inside one another, the most there are.
+
+# What a program can build, it can send, or it is told (op-171)
+
+In `object_model_test`:
+
+- `deepNesting`: 8 and 128 levels of dictionaries and arrays, with a UUID and a
+  null in the innermost, are equal on arrival; 129 are refused. The case also
+  prints how much of a dispatch worker's stack 128 levels take, and fails when
+  less than half of it is left.
+- `emptyKey`: the key `""` arrives, at the top and in a nested dictionary.
+- `unsendableValue`: `[1, connection, 3]`, an error, and a key of 2048 bytes.
+  The whole message is refused, as one over a cap: one line in the log says
+  why, the client gets one INTERRUPTED, and its next message arrives. Before,
+  the connection was left out and `[1, 3]` arrived.

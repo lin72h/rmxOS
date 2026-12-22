@@ -190,10 +190,10 @@ xpc_array_destroy(struct xpc_object *dict)
 
 /*
  * The dictionary's nvlist bytes in a buffer of their own, *size of them, for
- * the caller to free; NULL when the list cannot be packed. The list goes on
- * every path, and with it every copy xpc2nv made. ports gets the endpoints'
- * names and the files' descriptors, which stay their objects' (the send
- * copies them).
+ * the caller to free; NULL when the message cannot be sent, with the reason in
+ * ports. The list goes on every path, and with it every copy xpc2nv made.
+ * ports gets the endpoints' names and the files' descriptors, which stay their
+ * objects' (the send copies them).
  */
 static void *
 xpc_pack(struct xpc_object *xo, size_t *size, struct xpc_port_table *ports)
@@ -204,15 +204,18 @@ xpc_pack(struct xpc_object *xo, size_t *size, struct xpc_port_table *ports)
 	ports->xpt_count = 0;
 	ports->xpt_taken = 0;
 	ports->xpt_fd_count = 0;
+	ports->xpt_depth = 0;
+	ports->xpt_refused[0] = '\0';
 	nv = xpc2nv(xo, ports);
-	if (nv == NULL) {
-		errno = ENOMEM;
+	if (ports->xpt_refused[0] != '\0') {
+		nvlist_destroy(nv);
 		return (NULL);
 	}
-	packed = nvlist_pack_buffer(nv, NULL, size);
+	packed = nv != NULL ? nvlist_pack_buffer(nv, NULL, size) : NULL;
 	nvlist_destroy(nv);
 	if (packed == NULL)
-		errno = EINVAL;
+		(void)strlcpy(ports->xpt_refused, "no memory for its list",
+		    sizeof(ports->xpt_refused));
 	return (packed);
 }
 
@@ -765,8 +768,11 @@ xpc_pipe_send_msg(xpc_object_t xobj, mach_port_t dst,
 		*kept = true;
 
 	/* Packed once per send, into its own buffer, then copied in. */
-	if ((packed = xpc_pack(xo, &size, &ports)) == NULL)
+	if ((packed = xpc_pack(xo, &size, &ports)) == NULL) {
+		os_log_error(xpc_pipe_log(), "send refused: %{public}s",
+		    ports.xpt_refused);
 		return (EINVAL);
+	}
 
 	if (ports.xpt_count > XPC_MAX_ENDPOINTS) {
 		os_log_error(xpc_pipe_log(),

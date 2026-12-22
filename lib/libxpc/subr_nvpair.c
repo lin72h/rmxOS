@@ -801,7 +801,6 @@ nvpair_allocv(int type, uint64_t data, size_t datasize, const char *namefmt,
 	if (namelen < 0)
 		return (NULL);
 
-	PJDLOG_ASSERT(namelen > 0);
 	if (namelen >= NV_NAME_MAX) {
 		nv_free(name);
 		RESTORE_ERRNO(ENAMETOOLONG);
