@@ -205,6 +205,10 @@ nv2xpc(const nvlist_t *nv, struct xpc_port_table *ports)
 		xotmp = NULL;
 
 		switch (type) {
+		case NV_TYPE_NULL:
+			xotmp = xpc_null_create();
+			break;
+
 		case NV_TYPE_BOOL:
 			val.b = nvlist_get_bool(nv, key);
 			xotmp = xpc_bool_create(val.b);
@@ -361,6 +365,10 @@ xpc2nv_primitive(nvlist_t *nv, const char *key, xpc_object_t value,
 	case _XPC_TYPE_DICTIONARY:
 	case _XPC_TYPE_ARRAY:
 		xpc2nv_nested(nv, key, xotmp, ports);
+		break;
+
+	case _XPC_TYPE_NULL:
+		nvlist_add_null(nv, key);
 		break;
 
 	case _XPC_TYPE_BOOL:

@@ -278,3 +278,5 @@ to after its objects are released.
 - `object_model_test:uuidArrives`: UUIDs in a dictionary and in an array.
 - `decode_lifetime_test:uuidLengthRefused`: a list whose UUID has 0, 1, 8, 15,
   17 or 32 bytes is refused, and the same process reads one of 16.
+- `object_model_test:nullArrives`: a null in a dictionary with a value beside
+  it, and `[1, null, 3]` with its three elements in their places.

@@ -69,6 +69,7 @@ extern const _xpc_type_dictionary: u8;
 extern const _xpc_type_data: u8;
 extern const _xpc_type_array: u8;
 extern const _xpc_type_uuid: u8;
+extern const _xpc_type_null: u8;
 extern var _NSConcreteGlobalBlock: [32]?*anyopaque;
 const Descriptor = extern struct { reserved: c_ulong, size: c_ulong };
 const Block = extern struct {
@@ -345,6 +346,30 @@ pub fn uuidArrives() !void {
     try check("the value beside them", c.xpc_dictionary_get_int64(r, "beside") == 7);
     c.xpc_release(r);
 }
+// macOS 27.3.1: a null keeps its key in a dictionary and its place in an array.
+pub fn nullArrives() !void {
+    const none = c.xpc_null_create();
+    const d = c.xpc_dictionary_create(null, null, 0);
+    c.xpc_dictionary_set_value(d, "null", none);
+    c.xpc_dictionary_set_int64(d, "beside", 7);
+    const a = c.xpc_array_create(null, 0);
+    c.xpc_array_set_int64(a, c.XPC_ARRAY_APPEND, 1);
+    c.xpc_array_append_value(a, none);
+    c.xpc_array_set_int64(a, c.XPC_ARRAY_APPEND, 3);
+    c.xpc_dictionary_set_value(d, "array", a);
+    c.xpc_release(a);
+    c.xpc_release(none);
+    const r = try transported(d);
+    c.xpc_release(d);
+    const n = c.xpc_dictionary_get_value(r, "null");
+    const v = c.xpc_dictionary_get_value(r, "array");
+    std.debug.print("object_model nullArrives key={} elements={d}\n", .{ n != null, if (v == null) 0 else c.xpc_array_get_count(v) });
+    try check("a null under its key", n != null and isType(n, &_xpc_type_null));
+    try check("the value beside it", c.xpc_dictionary_get_int64(r, "beside") == 7);
+    try check("three elements", v != null and c.xpc_array_get_count(v) == 3);
+    try check("each in its place", c.xpc_array_get_int64(v, 0) == 1 and isType(c.xpc_array_get_value(v, 1), &_xpc_type_null) and c.xpc_array_get_int64(v, 2) == 3);
+    c.xpc_release(r);
+}
 // xpc.h:744-762; macOS 27.3.1 (op-128): the bytes of every region, in order.
 pub fn dispatchData() !void {
     const none = xpc_data_create_with_dispatch_data(@ptrCast(@constCast(&_dispatch_data_empty)));
@@ -566,6 +591,9 @@ test "emptyData" {
 test "uuidArrives" {
     try uuidArrives();
 }
+test "nullArrives" {
+    try nullArrives();
+}
 test "dispatchData" {
     try dispatchData();
 }
@@ -595,8 +623,8 @@ const atf = if (builtin.is_test) struct {} else @cImport({
     @cInclude("atf-c.h");
 });
 extern fn atf_tp_main(c_int, [*c][*c]u8, *const fn ([*c]atf.atf_tp_t) callconv(.c) atf.atf_error_t) c_int;
-const names = [_][*:0]const u8{ "retainedChild", "sharedSlots", "replaceRemove", "inputCopies", "stringBufferIndependence", "booleanConstants", "emptyData", "uuidArrives", "dispatchData", "laterNames", "noEntitlements", "temporaryBalance", "deepCopy", "valueEquality", "floatingEquality", "resourceCopies" };
-const functions = [_]*const fn () anyerror!void{ &retainedChild, &sharedSlots, &replaceRemove, &inputCopies, &stringBufferIndependence, &booleanConstants, &emptyData, &uuidArrives, &dispatchData, &laterNames, &noEntitlements, &temporaryBalance, &deepCopy, &valueEquality, &floatingEquality, &resourceCopies };
+const names = [_][*:0]const u8{ "retainedChild", "sharedSlots", "replaceRemove", "inputCopies", "stringBufferIndependence", "booleanConstants", "emptyData", "uuidArrives", "nullArrives", "dispatchData", "laterNames", "noEntitlements", "temporaryBalance", "deepCopy", "valueEquality", "floatingEquality", "resourceCopies" };
+const functions = [_]*const fn () anyerror!void{ &retainedChild, &sharedSlots, &replaceRemove, &inputCopies, &stringBufferIndependence, &booleanConstants, &emptyData, &uuidArrives, &nullArrives, &dispatchData, &laterNames, &noEntitlements, &temporaryBalance, &deepCopy, &valueEquality, &floatingEquality, &resourceCopies };
 var cases: if (builtin.is_test) void else [names.len]atf.atf_tc_t = undefined;
 fn body(t: [*c]const atf.atf_tc_t) callconv(.c) void {
     _ = c.alarm(15);
