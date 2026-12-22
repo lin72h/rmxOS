@@ -435,3 +435,18 @@ the client is to think that its peer is there.
   sends to the main queue runs there, and the handler itself does not. The fifth
   connection gets two requests at once and is activated 200 ms after the
   handler returned: both are answered.
+
+# The send barrier, continued (op-144)
+
+In `endpoint_listener_test`, after op-128's `barrierOrder`,
+`barrierBeforeActivation` and `barrierCancelled`:
+
+- `barrierNested`: a barrier's block issues a second barrier, cancels the
+  connection and releases its last reference. Each block runs once, in order, on
+  the target queue; the finalizer runs once, after the second.
+- `barrierTargetChanged`: the target queue changes while the first block is held;
+  the second block runs on the new queue.
+- `barrierFromTargetQueue`: a block on the client's serial target queue issues a
+  barrier, sends a message and a request, and keeps the queue. Nothing arrives and
+  the barrier's block does not run until the queue is free. Without the barrier
+  both arrive while it is held.

@@ -484,6 +484,9 @@ xpc_connection_send_message(xpc_connection_t connection, xpc_object_t message);
  * This call returns without waiting for the block. The block runs once, on the
  * connection's target queue. A barrier issued before the connection is
  * activated runs after its activation or, on rmxOS, when it is canceled.
+ * The block needs the target queue, and everything sent after the barrier waits
+ * for the block; so code on a serial target queue must not issue a barrier and
+ * then, before it returns, wait for a later reply or for the block.
  *
  * It is important to note that a barrier block's execution order is not
  * guaranteed with respect to other blocks that have been scheduled on the
