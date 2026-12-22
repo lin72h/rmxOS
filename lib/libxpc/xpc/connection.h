@@ -327,7 +327,7 @@ __OSX_AVAILABLE_STARTING(__MAC_10_7, __IPHONE_5_0)
 XPC_EXPORT XPC_NONNULL_ALL
 void
 xpc_connection_set_event_handler(xpc_connection_t connection, 
-	xpc_handler_t handler);
+	XPC_SWIFT_SENDABLE xpc_handler_t handler);
 
 /*!
  * @function xpc_connection_suspend
@@ -536,7 +536,8 @@ __OSX_AVAILABLE_STARTING(__MAC_10_7, __IPHONE_5_0)
 XPC_EXPORT XPC_NONNULL1 XPC_NONNULL2 XPC_NONNULL4
 void
 xpc_connection_send_message_with_reply(xpc_connection_t connection,
-	xpc_object_t message, dispatch_queue_t _Nullable replyq, xpc_handler_t handler);
+	xpc_object_t message, dispatch_queue_t _Nullable replyq,
+	XPC_SWIFT_SENDABLE xpc_handler_t handler);
 
 /*!
  * @function xpc_connection_send_message_with_reply_sync

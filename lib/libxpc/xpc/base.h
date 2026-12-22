@@ -33,6 +33,11 @@ __BEGIN_DECLS
 #endif // __XPC_INDIRECT__ 
 
 #pragma mark Attribute Shims
+#if defined(__swift__) && __has_attribute(swift_attr)
+#define XPC_SWIFT_SENDABLE __attribute__((swift_attr("@Sendable")))
+#else
+#define XPC_SWIFT_SENDABLE
+#endif
 #ifdef __GNUC__
 #define XPC_CONSTRUCTOR __attribute__((constructor))
 #define XPC_NORETURN __attribute__((__noreturn__))
