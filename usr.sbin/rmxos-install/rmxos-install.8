@@ -196,6 +196,8 @@ is given, and a catalog without a full stream.
 It also refuses a disk too small for the release: the ZFS partition left
 after the GPT, the ESP and the swap must hold twice the full stream's size,
 room for the release and one update.
+So a disk needs about twice the stream's size for ZFS, and 262 MB and the swap
+besides; no option changes that.
 It refuses a pool name that an imported pool already has, a release whose
 .Cm Tag-
 name does not match the catalog's full
@@ -214,6 +216,13 @@ With
 an existing partition table is destroyed before erasing the disk's ends;
 a failed table destruction stops the install.
 A failure part-way names what was made, unmounts and exports the pool.
+.Pp
+Only the names of imported pools are compared.
+When another disk holds an exported pool with the new pool's name,
+.Nm
+does not say so, and at the restart the kernel, which looks for its root pool
+by name, can take the other disk's pool as root.
+Rename that pool, or detach its disk, before the restart.
 .Sh DATASET NAMES AND EARLY VALIDATION
 Build snapshots use
 .Cm Tag-

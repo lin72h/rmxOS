@@ -294,6 +294,14 @@ Optional
 has the same fields as an update except for
 .Cm origin_guid ;
 its stream must have a zero origin GUID.
+.Cm full
+may also have
+.Cm commit ,
+the release's full commit as 40 lowercase hexadecimal digits.
+A
+.Cm commit
+of another form makes the whole catalog malformed, and then its updates are
+refused too.
 Unknown catalog fields are ignored.
 .Sh EXIT STATUS
 0 on success, 1 when an operation is refused or fails, 2 for invalid arguments.
