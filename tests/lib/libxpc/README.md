@@ -427,16 +427,26 @@ Known bounds:
   before its introduction is on the client's port, and another message of that
   conversation is queued: the client is told when the next process takes that
   one.
-- (b) A send barrier on the server's peer whose block cannot run holds back the
-  peer's word that it is gone.
+- (b) The peer's word that it is gone goes behind everything the peer still has
+  to send. A send barrier whose block cannot run holds it back, and so does a
+  send that waits for room on the client's full port. The word itself waits for
+  room too: without limit for a client in the same process, and for
+  `XPC_PART_TIMEOUT_MS` for another process that nothing of this peer has
+  reached.
 - (c) A server that releases a request and ends at once: the client has the note
   before any sign of the end, so a retry from that reply handler can still belong
   to the old conversation, and then gets INTERRUPTED as well. So it can after a
   process whose introduction did not arrive (an older library's, or the client's
   port was full).
-- A request that the kernel releases in a server that lives, because it is over
-  the cap or its reply carries a right that the kernel refuses, ends the
-  conversation: one INTERRUPTED, and the next message makes a new peer.
+- A request that a living server drops because it cancelled the peer: the client
+  can have the request's INTERRUPTED before the peer's word. A retry from that
+  reply handler can then still belong to the old conversation, and gets
+  INTERRUPTED as well.
+- A request that the kernel releases in a server that lives ends the
+  conversation: one INTERRUPTED, and the next message makes a new peer. There
+  are four causes: the request is over the cap; there is no memory for its
+  buffer; its reply carries a right that the kernel refuses; the server has no
+  free descriptor for the request's right.
 - (d) An older listener does not know the numbers: a message sent before the
   client is told can make a new peer there.
 - launchd starts a job for messages that the new process then drops. macOS does
