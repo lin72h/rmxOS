@@ -287,6 +287,7 @@ pub const Layout = struct {
     bootEnvironment: []const u8,
     dataDatasets: []const Dataset,
 };
+pub const firmware_action = "Create the firmware's boot entry rmxOS, select it for the next boot, and remove older entries named rmxOS, also those of other disks";
 pub const Review = struct {
     layout: Layout,
     destructiveActions: []const []const u8,
@@ -342,6 +343,8 @@ pub fn review(a: Allocator, p: Plan) !Review {
     try actions.append(a, try std.fmt.allocPrint(a, "Receive {s}{s}{s}{s} and create boot environment {s}", .{ p.release.snapshot, if (short != null) " (commit " else "", short orelse "", if (short != null) ")" else "", p.boot_environment }));
     try actions.append(a, try std.fmt.allocPrint(a, "Create {s}/Data/private, {s}/Data/Users (case-insensitive, case-preserving), {s}/Data/Library and {s}/Data/local", .{ p.pool, p.pool, p.pool, p.pool }));
     try actions.append(a, "Write loader.efi; copy and configure rmxOS");
+    // Outside the disk: rmxos-install.zig's firmwareEntry.
+    try actions.append(a, firmware_action);
     return .{
         .layout = .{ .partitions = parts.items, .pool = .{ .name = p.pool }, .bootEnvironment = p.boot_environment, .dataDatasets = sets.items },
         .destructiveActions = actions.items,
@@ -468,6 +471,14 @@ test "ok: Pool, 8192 MiB swap, the release's boot environment" {
     try t.expectEqual(@as(u64, 8192 * mib), p.swap.?.bytes);
     try t.expectEqualStrings("Pool-swap", p.swap.?.label);
     try t.expectEqualStrings("Pool/System/Tag-4dbcd5e", p.boot_environment);
+}
+
+test "the Review names what changes in the firmware" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const actions = (try review(a, try agreed(a, okInput()))).destructiveActions;
+    try t.expectEqualStrings("Create the firmware's boot entry rmxOS, select it for the next boot, and remove older entries named rmxOS, also those of other disks", actions[actions.len - 1]);
 }
 
 test "collision: an importable Pool on a second disk gives Pool2 and 8192 MiB swap" {
