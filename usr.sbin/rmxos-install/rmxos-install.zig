@@ -419,7 +419,9 @@ fn steps(r: *Run, key: []const u8, source: []const u8, lineage: []const u8, full
     try r.did("FAT32 filesystem on ESP {s}", .{esp});
 
     // The pool as the image builder creates its own.
-    try sys.mkdirs(ctx.a, o.altroot);
+    const altroot = try ctx.z(o.altroot);
+    const had_altroot = sys.exists(altroot);
+    try sys.mkdirs(ctx.a, altroot);
     _ = try r.cmd(try plan.poolCreate(ctx.a, p, o.altroot, try ctx.fmt("/dev/{s}", .{part})));
     r.pool_created = true;
     try r.did("pool {s}", .{p.pool});
@@ -453,7 +455,8 @@ fn steps(r: *Run, key: []const u8, source: []const u8, lineage: []const u8, full
     // Nothing stays mounted; the next import is the machine's own.
     _ = try r.cmd(&.{ "/sbin/zpool", "export", p.pool });
     r.pool_created = false;
-    _ = sys.c.rmdir(try ctx.z(o.altroot));
+    // An empty directory that was there, the running system's /mnt, stays.
+    if (!had_altroot) _ = sys.c.rmdir(altroot);
 }
 
 // A disk with a serial number is also /dev/diskid/..., with partitions of its

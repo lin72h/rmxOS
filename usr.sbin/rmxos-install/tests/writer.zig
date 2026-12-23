@@ -65,8 +65,12 @@ const Bench = struct {
         files.clear(bench.a, bench.top);
     }
 
+    fn path(bench: *Bench, rel: []const u8) ![:0]const u8 {
+        return std.fmt.allocPrintSentinel(bench.a, "{s}/{s}", .{ bench.top, rel }, 0);
+    }
+
     fn write(bench: *Bench, rel: []const u8, bytes: []const u8) !void {
-        try sys.replace(bench.a, try std.fmt.allocPrintSentinel(bench.a, "{s}/{s}", .{ bench.top, rel }, 0), bytes);
+        try sys.replace(bench.a, try bench.path(rel), bytes);
     }
 
     fn install(bench: *Bench, swap: []const u8) !u8 {
@@ -109,6 +113,12 @@ const Bench = struct {
         if (eql(u8, line, "/sbin/zfs mount " ++ clone)) {
             try bench.write("new/usr/share/zoneinfo/UTC", "zone\n");
             try bench.write("new/boot/loader.efi", "loader\n");
+        }
+        // The new system goes with its pool, and an empty directory is left.
+        if (is(u8, line, "/sbin/zpool export ")) {
+            const root = try bench.a.dupeZ(u8, bench.altroot);
+            try t.expectEqual(0, sys.c.rename(root, try bench.path("exported")));
+            try t.expectEqual(0, sys.c.mkdir(root, 0o755));
         }
         return "";
     }
@@ -197,9 +207,24 @@ test "--swap auto gives swap, and none gives none" {
         for (changes) |change| found = found or eql(u8, change, line);
         try t.expectEqual(case[2], found);
         // The name fstab has for the swap stays only without the disk's own one.
-        const conf = try std.fmt.allocPrintSentinel(bench.a, "{s}/private/etc/loader.conf", .{bench.altroot}, 0);
+        const conf = try bench.path("exported/private/etc/loader.conf");
         try t.expectEqual(case[2], sys.exists(conf));
         if (case[2]) try t.expectEqualStrings("kern.geom.label.disk_ident.enable=\"0\"\n", try sys.read(bench.a, conf));
+    }
+}
+
+test "an empty alternate root that was there stays, and one the writer made goes" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    for ([_]bool{ true, false }) |there| {
+        var bench: Bench = undefined;
+        try bench.start(arena.allocator(), guid);
+        defer bench.stop();
+        const root = try bench.path("new");
+        if (there) try t.expectEqual(0, sys.c.mkdir(root, 0o755));
+        try t.expectEqual(0, try bench.install("none"));
+        try t.expect(sys.exists(try bench.path("exported/boot/loader.efi")));
+        try t.expectEqual(there, sys.exists(root));
     }
 }
 
