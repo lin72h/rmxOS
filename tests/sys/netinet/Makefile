@@ -10,6 +10,7 @@ ATF_TESTS_C=	broadcast \
 		ip_reass_test \
 		ip6_v4mapped_test \
 		sctp_asconf_test \
+		sctp_partial_delivery_test \
 		so_reuseport_lb_test \
 		socket_afinet \
 		tcp_connect_port_test \
@@ -37,6 +38,7 @@ ATF_TESTS_PYTEST+=	fib_bind.py
 
 LIBADD.so_reuseport_lb_test=	pthread
 LIBADD.udp_bindings=		pthread
+LIBADD.sctp_partial_delivery_test= pthread
 
 # Some of the arp tests look for log messages in the dmesg buffer, so run them
 # serially to avoid problems with interleaved output.
