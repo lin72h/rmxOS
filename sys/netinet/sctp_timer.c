@@ -1218,10 +1218,8 @@ sctp_asconf_timer(struct sctp_inpcb *inp, struct sctp_tcb *stcb,
 		 */
 		sctp_backoff_on_timeout(stcb, net, 1, 0, 0);
 		alt = sctp_find_alternate_net(stcb, net, 0);
-		if (asconf->whoTo != alt) {
-			asconf->whoTo = alt;
-			atomic_add_int(&alt->ref_count, 1);
-		}
+		asconf->whoTo = alt;
+		atomic_add_int(&alt->ref_count, 1);
 
 		/* See if an ECN Echo is also stranded */
 		TAILQ_FOREACH(chk, &stcb->asoc.control_send_queue, sctp_next) {
