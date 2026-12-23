@@ -1001,6 +1001,12 @@ test "loader_conf profile writes Data settings in order and skips an empty profi
         "loader_conf=rmxos_loader_probe=\"op901\"\nloader=boot_verbose=YES\nloader_conf=cpu_microcode_load=\"YES\"\n");
     try ri.applyProfileData(ctx, o);
     try t.expectEqualStrings("rmxos_loader_probe=\"op901\"\ncpu_microcode_load=\"YES\"\n", try sys.read(a, path));
+    // With swap the installer's own line is first, so a profile can change it.
+    o.swap = "auto";
+    try ri.applyProfileData(ctx, o);
+    try t.expectEqualStrings(ri.swap_loader_conf ++ "rmxos_loader_probe=\"op901\"\ncpu_microcode_load=\"YES\"\n", try sys.read(a, path));
+    o.swap = null;
+    try ri.applyProfileData(ctx, o);
     var st: sys.c.struct_stat = undefined;
     try t.expectEqual(@as(c_int, 0), sys.c.lstat(path, &st));
     try t.expectEqual(@as(sys.c.mode_t, 0o644), st.st_mode & 0o777);

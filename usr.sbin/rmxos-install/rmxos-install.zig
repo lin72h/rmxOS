@@ -456,6 +456,11 @@ fn steps(r: *Run, key: []const u8, source: []const u8, lineage: []const u8, full
     _ = sys.c.rmdir(try ctx.z(o.altroot));
 }
 
+// A disk with a serial number is also /dev/diskid/..., with partitions of its
+// own. When the pool opens that name, the other one's partitions go, and the
+// swap's /dev/gptid name in fstab with them. FreeBSD's installer sets this too.
+pub const swap_loader_conf = "kern.geom.label.disk_ident.enable=\"0\"\n";
+
 // Kept separate so the profile's Data effects can be checked without a disk.
 pub fn applyProfileData(ctx: Ctx, o: Options) !void {
     try checkProfileRoot(ctx, o);
@@ -468,7 +473,8 @@ pub fn applyProfileData(ctx: Ctx, o: Options) !void {
         _ = sys.c.close(fd);
     }
 
-    const loader_conf = try o.profile.extras(ctx.a, "loader_conf");
+    const settings = try o.profile.extras(ctx.a, "loader_conf");
+    const loader_conf = if (o.swap == null) settings else try ctx.fmt(swap_loader_conf ++ "{s}", .{settings});
     if (loader_conf.len == 0) return;
     const path = try ctx.z(try ctx.fmt("{s}/private/etc/loader.conf", .{std.mem.trimEnd(u8, o.altroot, "/")}));
     try sys.replace(ctx.a, path, loader_conf);

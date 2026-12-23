@@ -196,6 +196,10 @@ test "--swap auto gives swap, and none gives none" {
         var found = false;
         for (changes) |change| found = found or eql(u8, change, line);
         try t.expectEqual(case[2], found);
+        // The name fstab has for the swap stays only without the disk's own one.
+        const conf = try std.fmt.allocPrintSentinel(bench.a, "{s}/private/etc/loader.conf", .{bench.altroot}, 0);
+        try t.expectEqual(case[2], sys.exists(conf));
+        if (case[2]) try t.expectEqualStrings("kern.geom.label.disk_ident.enable=\"0\"\n", try sys.read(bench.a, conf));
     }
 }
 

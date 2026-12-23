@@ -1,4 +1,4 @@
-.Dd November 28, 2026
+.Dd December 23, 2026
 .Dt RMXOS-INSTALL 8
 .Os
 .Sh NAME
@@ -41,6 +41,11 @@ Data's
 .Pa /private/etc/fstab
 enables swap by partition UUID under
 .Pa /dev/gptid ,
+.Va kern.geom.label.disk_ident.enable
+is set to 0 in
+.Pa loader.conf
+there, so that the disk has no second name under
+.Pa /dev/diskid ,
 and
 .Va dumpdev
 is set to
@@ -293,7 +298,8 @@ or
 The installer writes these assignments in profile order to
 .Pa /private/etc/loader.conf
 on Data, owned by root:wheel with mode 0644.
-When there are no such assignments, the installer writes no file.
+With swap, the installer's own assignment comes before them.
+When there is neither, the installer writes no file.
 The ZFS loader reads this file after the boot environment's configuration.
 The
 .Cm loader
