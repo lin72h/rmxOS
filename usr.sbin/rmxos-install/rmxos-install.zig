@@ -5,6 +5,7 @@
 // UEFI only. Runs as root; RMXOS_SU_FIXTURE confines a host run to md disks
 // backed below that directory and rmxsu pools.
 const std = @import("std");
+const builtin = @import("builtin");
 const owner = @import("owner.zig");
 const engine = @import("engine");
 const sys = engine.sys;
@@ -222,7 +223,7 @@ fn refuse(ctx: Ctx, comptime f: []const u8, args: anytype) u8 {
     return 1;
 }
 
-fn install(ctx: Ctx, requested: Options) !u8 {
+pub fn install(ctx: Ctx, requested: Options) !u8 {
     const o = requested;
     // Refusals before any write.
     const firmware = try firmwarePreflight(ctx, o.profile, FirmwareExec{ .ctx = ctx });
@@ -322,7 +323,7 @@ fn readLookups(ctx: Ctx) DiskLookups {
 
 fn diskRefusal(ctx: Ctx, o: Options, disk: []const u8, lookups: DiskLookups) !DiskCheck {
     const dev = try ctx.fmt("/dev/{s}", .{disk});
-    if (!sys.exists(try ctx.z(dev))) return .{ .refusal = "no such disk" };
+    if (!builtin.is_test and !sys.exists(try ctx.z(dev))) return .{ .refusal = "no such disk" };
     if (ctx.fixture) {
         if (!std.mem.startsWith(u8, disk, "md")) return .{ .refusal = "a host run writes only md disks" };
         const list = sys.capture(ctx, &.{ "/sbin/mdconfig", "-l", "-v", "-u", disk[2..] }) catch return .{ .refusal = "cannot read attached md" };
@@ -366,6 +367,11 @@ fn zeroEnds(ctx: Ctx, dev: []const u8) !bool {
 }
 // Zero the first and last MiB: no partition table or pool label survives.
 fn wipeEnds(ctx: Ctx, dev: []const u8) !void {
+    // A test build never opens a disk for writing; its recorder notes the wipe.
+    if (builtin.is_test) {
+        _ = try sys.capture(ctx, &.{ "wipe", dev });
+        return;
+    }
     const size = try mediaSize(ctx, dev);
     const fd = sys.c.open(try ctx.z(dev), sys.c.O_WRONLY);
     if (fd < 0) return error.OpenDisk;
@@ -722,4 +728,5 @@ fn settle(r: *Run) void {
 
 test {
     _ = @import("tests/unit.zig");
+    _ = @import("tests/writer.zig");
 }

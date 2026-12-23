@@ -650,6 +650,38 @@ test "explicit Pool and no swap render today's gpart, zpool and zfs argv" {
     try t.expectEqualDeep(@as([]const []const u8, &.{ "/sbin/gpart", "add", "-a", "1m", "-s", "8192m", "-t", "freebsd-swap", "-l", "Pool-swap", "ada0" }), try swapAdd(a, q, q.swap.?));
 }
 
+test "the operations in order, with two tables and swap" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var in = okInput();
+    in.lookups.geom = "0 DISK ada0 274877906944 512\n1 LABEL gpt/old 274877906944 512\n";
+    in.lookups.tables = "=> 40 2008 ada0 GPT (256G)\n\n=> 40 2008 gpt/old GPT (256G)\n";
+    const ops = try operations(a, (try make(a, in)).plan, "/mnt");
+    const want = [_]Op{
+        .{ .command = &.{ "/sbin/gpart", "destroy", "-F", "gpt/old" } },
+        .{ .command = &.{ "/sbin/gpart", "destroy", "-F", "ada0" } },
+        .{ .wipe = "/dev/ada0" },
+        .{ .command = &.{ "/sbin/gpart", "create", "-s", "gpt", "ada0" } },
+        .{ .command = &.{ "/sbin/gpart", "add", "-a", "1m", "-s", "260m", "-t", "efi", "ada0" } },
+        .{ .command = &.{ "/sbin/gpart", "add", "-a", "1m", "-s", "8192m", "-t", "freebsd-swap", "-l", "Pool-swap", "ada0" } },
+        .{ .command = &.{ "/sbin/gpart", "add", "-a", "1m", "-t", "freebsd-zfs", "ada0" } },
+        .{ .wipe = zfs_partition },
+        .newfs_esp,
+        .{ .command = &.{ "/sbin/zpool", "create", "-R", "/mnt", "-o", "cachefile=none", "-o", "ashift=12", "-O", "mountpoint=none", "-O", "atime=off", "-O", "compression=lz4", "Pool", zfs_partition } },
+        .{ .receive = .{ .snapshot = "Tag-4dbcd5e", .guid = "17252328299317702936", .stream_size = 1417320768, .commit = "4dbcd5ed45964a20f88af19039500ddf7c68fb11", .boot_environment = "Pool/System/Tag-4dbcd5e" } },
+        .{ .command = &.{ "/sbin/zfs", "create", "-o", "mountpoint=none", "-o", "canmount=off", "Pool/Data" } },
+        .{ .command = &.{ "/sbin/zfs", "create", "-o", "canmount=noauto", "-o", "mountpoint=/private", "Pool/Data/private" } },
+        .{ .command = &.{ "/sbin/zfs", "create", "-o", "canmount=noauto", "-o", "mountpoint=/Users", "-o", "casesensitivity=insensitive", "Pool/Data/Users" } },
+        .{ .command = &.{ "/sbin/zfs", "create", "-o", "canmount=noauto", "-o", "mountpoint=/Library", "Pool/Data/Library" } },
+        .{ .command = &.{ "/sbin/zfs", "create", "-o", "canmount=noauto", "-o", "mountpoint=/usr/local", "Pool/Data/local" } },
+    };
+    try t.expectEqual(want.len, ops.len);
+    for (want, ops) |w, got| try t.expectEqualDeep(w, got);
+    in.erase = false;
+    try t.expectEqualDeep(want[3], (try operations(a, (try make(a, in)).plan, "/mnt"))[0]);
+}
+
 test "explicit pool names: refused when imported or importable; explicit swap sizes" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();

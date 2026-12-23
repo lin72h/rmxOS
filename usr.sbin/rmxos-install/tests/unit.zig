@@ -236,13 +236,13 @@ const sys = engine.sys;
 const dirent = @cImport(@cInclude("dirent.h"));
 
 // A scratch directory below $TMPDIR (default /tmp); `clear` removes it.
-fn scratch(a: std.mem.Allocator) ![:0]const u8 {
+pub fn scratch(a: std.mem.Allocator) ![:0]const u8 {
     const base = if (sys.c.getenv("TMPDIR")) |p| std.mem.span(p) else "/tmp";
     const p = try std.fmt.allocPrintSentinel(a, "{s}/rmxos-install-unit-XXXXXX", .{std.mem.trimEnd(u8, base, "/")}, 0);
     if (sys.c.mkdtemp(p.ptr) == null) return error.Scratch;
     return p;
 }
-fn clear(a: std.mem.Allocator, p: [:0]const u8) void {
+pub fn clear(a: std.mem.Allocator, p: [:0]const u8) void {
     const d = dirent.opendir(p) orelse {
         _ = sys.c.unlink(p);
         return;

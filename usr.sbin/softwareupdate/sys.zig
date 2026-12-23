@@ -6,6 +6,7 @@
 // The fixture boot happened at the time(3) second in DIR/booted (without it,
 // when the host booted), and only msdosfs mounts below DIR count as mounted.
 const std = @import("std");
+const builtin = @import("builtin");
 pub const c = @cImport({
     @cInclude("sys/cdefs.h");
     @cInclude("sys/types.h");
@@ -200,9 +201,18 @@ pub fn append(a: std.mem.Allocator, p: [:0]const u8, bytes: []const u8) !void {
 
 pub const Result = struct { status: c_int, stdout: []const u8, stderr: []const u8 };
 
+// A unit test puts its recorder here, and then no command runs. Only test
+// builds have it.
+pub const Recorder = struct {
+    context: *anyopaque,
+    runFn: *const fn (*anyopaque, argv: []const []const u8, input: ?[:0]const u8) anyerror!Result,
+};
+pub var recorder: if (builtin.is_test) ?Recorder else void = if (builtin.is_test) null else {};
+
 // Run argv with stdin from `input` (or /dev/null); stdout and stderr captured
 // (stderr through an unlinked temporary file, so two pipes cannot deadlock).
 pub fn run(a: std.mem.Allocator, argv: []const []const u8, input: ?[:0]const u8) !Result {
+    if (builtin.is_test) if (recorder) |r| return r.runFn(r.context, argv, input);
     const errors = c.tmpfile() orelse return error.TemporaryFile;
     defer _ = c.fclose(errors);
     var pipes: [2]c_int = undefined;
