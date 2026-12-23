@@ -27,9 +27,6 @@ SCRIPTS+= large_message_test
 SCRIPTS+= endpoint_message_test
 CLEANFILES+= ${SCRIPTS}
 SCRIPTSDIR= ${TESTSDIR}
-# BSD.tests.dist does not have this directory: make it before its files.
-_scriptsinstall: installdirs
-.ORDER: installdirs ${SCRIPTS:S/^/_SCRIPTSINS_/}
 ZIG?= zig
 ZIG_SYSROOT?= ${SYSROOT}
 ATF_C_ARCHIVE?= ${SYSROOT}/usr/lib/libprivateatf-c.a

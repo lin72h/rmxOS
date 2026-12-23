@@ -21,9 +21,9 @@ mach_init_test: ${.CURDIR}/mach_init.zig
 # only explicit C ABI imports, so the native driver supplies static startup.
 mach_init_probe.o: ${.CURDIR}/mach_init_probe.zig
 	${ZIG} build-obj ${.ALLSRC} -target x86_64-freestanding -O ReleaseFast -D__FreeBSD__=15 -I${SYSROOT}/usr/include -femit-bin=${.TARGET}
-mach_init_static: mach_init_probe.o ${MACH_A}
+mach_init_static: mach_init_probe.o
 	${CC} --sysroot=${ZIG_SYSROOT} -static mach_init_probe.o -Wl,--start-group ${MACH_A} ${THR_A} ${SYS_A} -Wl,--end-group -o ${.TARGET}
-mach_init_dynamic: ${.CURDIR}/mach_init_probe.zig ${MACH_SO}
+mach_init_dynamic: ${.CURDIR}/mach_init_probe.zig
 	${ZIG} build-exe ${.CURDIR}/mach_init_probe.zig ${MACH_SO} ${THR_SO} ${SYS_SO} ${SYSROOT}/lib/libc.so.7 -rdynamic -target x86_64-freebsd -lc --sysroot ${ZIG_SYSROOT} -I${SYSROOT}/usr/include -femit-bin=${.TARGET}
 CLEANFILES+= mach_init_probe.o
 mach_destroy_test: ${.CURDIR}/mach_destroy.zig
