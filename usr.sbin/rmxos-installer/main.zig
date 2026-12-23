@@ -1,12 +1,19 @@
 const std = @import("std");
 const wire = @import("wire.zig");
 const machine = @import("machine.zig");
+const connections = @import("connections.zig");
 const Service = @import("service.zig").Service;
 const Timeline = @import("timeline.zig").Timeline;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Reply = wire.Reply;
 const eq = wire.eq;
+
+// A client has this long to send its head, and then as long again for its body.
+const request_ms = 10_000;
+// What is read and dropped of a refused body, so that the refusal arrives:
+// a close with bytes unread resets the connection.
+const refused_body_bytes = 1024 * 1024;
 
 const Options = struct {
     address: []const u8 = "0.0.0.0:8080",
@@ -34,11 +41,48 @@ const Server = struct {
     a: Allocator,
     io: Io,
     web: ?Io.Dir,
-    active: std.atomic.Value(u32) = .init(0),
+    lock: Io.Mutex = .init,
+    open: connections.Table(Io.net.Stream) = .{},
 
-    fn connection(server: *Server, stream: Io.net.Stream) void {
-        defer _ = server.active.fetchSub(1, .monotonic);
-        defer stream.close(server.io);
+    fn now(server: *Server) i64 {
+        return Io.Clock.awake.now(server.io).toMilliseconds();
+    }
+
+    fn enter(server: *Server, stream: Io.net.Stream) ?usize {
+        server.lock.lockUncancelable(server.io);
+        defer server.lock.unlock(server.io);
+        return server.open.enter(connections.addressOf(stream.socket.address), stream, server.now() + request_ms);
+    }
+
+    fn setDeadline(server: *Server, slot: usize, deadline: ?i64) void {
+        server.lock.lockUncancelable(server.io);
+        defer server.lock.unlock(server.io);
+        server.open.setDeadline(slot, deadline);
+    }
+
+    // The slot goes first: a stream in the table is never a closed one.
+    fn leave(server: *Server, slot: usize, stream: Io.net.Stream) void {
+        {
+            server.lock.lockUncancelable(server.io);
+            defer server.lock.unlock(server.io);
+            server.open.leave(slot);
+        }
+        stream.close(server.io);
+    }
+
+    // A read that waits for a late client ends as if the client had closed.
+    // The other direction stays open for the answer.
+    fn endLateRequests(server: *Server) void {
+        while (true) {
+            Io.sleep(server.io, .fromMilliseconds(100), .awake) catch return;
+            server.lock.lockUncancelable(server.io);
+            defer server.lock.unlock(server.io);
+            while (server.open.expired(server.now())) |stream| stream.shutdown(server.io, .recv) catch {};
+        }
+    }
+
+    fn connection(server: *Server, stream: Io.net.Stream, slot: usize) void {
+        defer server.leave(slot, stream);
         var receive: [8192]u8 = undefined;
         defer std.crypto.secureZero(u8, &receive);
         var send: [4096]u8 = undefined;
@@ -46,15 +90,20 @@ const Server = struct {
         var writer = stream.writer(server.io, &send);
         var http = std.http.Server.init(&reader.interface, &writer.interface);
         var request = http.receiveHead() catch return;
+        server.setDeadline(slot, server.now() + request_ms);
         var scratch = std.heap.ArenaAllocator.init(server.a);
         defer scratch.deinit();
-        server.serve(scratch.allocator(), &request, stream.socket.handle) catch |err| switch (err) {
+        server.serve(scratch.allocator(), &request, stream.socket.handle, slot) catch |err| switch (err) {
             error.WriteFailed, error.ReadFailed, error.Canceled => {},
             else => std.log.err("request processing failed: {s}", .{@errorName(err)}),
         };
     }
 
-    fn serve(server: *Server, a: Allocator, req: *std.http.Server.Request, socket: Io.net.Socket.Handle) !void {
+    fn serve(server: *Server, a: Allocator, req: *std.http.Server.Request, socket: Io.net.Socket.Handle, slot: usize) !void {
+        // The library also takes a head that ends in CR CR LF, and its header
+        // iterator then finds no end of the last line.
+        if (!std.mem.endsWith(u8, req.head_buffer, "\r\n\r\n"))
+            return respond(req, try Reply.invalid(a, "The request head does not end in an empty line"));
         const path, const query = if (std.mem.cutScalar(u8, req.head.target, '?')) |parts|
             .{ parts[0], @as(?[]const u8, parts[1]) }
         else
@@ -125,7 +174,10 @@ const Server = struct {
             defer std.crypto.secureZero(u8, &body_buffer);
             const body = try req.readerExpectContinue(&body_buffer);
             const size = body.readSliceShort(buffer) catch return respond(req, try Reply.invalid(a, "Malformed request body"));
-            if (size == buffer.len) return respond(req, try Reply.invalid(a, "Request body exceeds 64 KiB"));
+            if (size == buffer.len) {
+                _ = body.discardShort(refused_body_bytes) catch {};
+                return respond(req, try Reply.invalid(a, "Request body exceeds 64 KiB"));
+            }
             input = wire.decode(a, buffer[0..size]) catch return respond(req, try Reply.invalid(a, "Malformed JSON object"));
         }
 
@@ -141,7 +193,10 @@ const Server = struct {
         };
         switch (reply) {
             .json => try respond(req, reply),
-            .events => |after| try server.events(req, after, socket),
+            .events => |after| {
+                server.setDeadline(slot, null);
+                try server.events(req, after, socket);
+            },
         }
     }
 
@@ -159,7 +214,7 @@ const Server = struct {
         } });
         try stream.flush();
         var cursor = after;
-        var heartbeat = Io.Clock.awake.now(server.io).toMilliseconds() + 15000;
+        var heartbeat = server.now() + 15000;
         while (true) {
             const entry = try server.service.event(cursor);
             if (entry.terminal) return stream.end();
@@ -169,11 +224,11 @@ const Server = struct {
                 cursor += 1;
                 continue;
             }
-            const now = Io.Clock.awake.now(server.io).toMilliseconds();
-            if (now >= heartbeat) {
+            const now_ms = server.now();
+            if (now_ms >= heartbeat) {
                 try stream.writer.writeAll(": keep-alive\n\n");
                 try stream.flush();
-                heartbeat = now + 15000;
+                heartbeat = now_ms + 15000;
             }
             var fds = [_]std.posix.pollfd{.{ .fd = socket, .events = 0, .revents = 0 }};
             if (try std.posix.poll(&fds, 20) != 0) return;
@@ -245,6 +300,11 @@ fn sendFile(req: *std.http.Server.Request, mime: []const u8, bytes: []const u8) 
 }
 
 fn respond(req: *std.http.Server.Request, reply: Reply) !void {
+    const has_body = req.head.content_length != null or req.head.transfer_encoding != .none;
+    if (req.server.reader.state == .received_head and req.head.method.requestHasBody() and has_body) {
+        const body = try req.readerExpectContinue(&.{});
+        _ = body.discardShort(refused_body_bytes) catch {};
+    }
     try req.respond(reply.json.body, .{
         .status = reply.json.status,
         .keep_alive = false,
@@ -322,16 +382,26 @@ pub fn main(init: std.process.Init) !void {
     console_thread.detach();
     const timer_thread = try std.Thread.spawn(.{}, runTimeline, .{ &service, io });
     timer_thread.detach();
+    const late_thread = try std.Thread.spawn(.{}, Server.endLateRequests, .{&server});
+    late_thread.detach();
     while (true) {
-        const stream = try listener.accept(io);
-        if (server.active.fetchAdd(1, .monotonic) >= 128) {
-            _ = server.active.fetchSub(1, .monotonic);
+        const stream = listener.accept(io) catch |err| switch (err) {
+            error.Canceled => return err,
+            // The client was gone before its turn came.
+            error.ConnectionAborted => continue,
+            // Such as no descriptor left: connections that end give some back.
+            else => {
+                std.log.err("accept failed: {s}", .{@errorName(err)});
+                try Io.sleep(io, .fromMilliseconds(100), .awake);
+                continue;
+            },
+        };
+        const slot = server.enter(stream) orelse {
             stream.close(io);
             continue;
-        }
-        const thread = std.Thread.spawn(.{}, Server.connection, .{ &server, stream }) catch {
-            _ = server.active.fetchSub(1, .monotonic);
-            stream.close(io);
+        };
+        const thread = std.Thread.spawn(.{}, Server.connection, .{ &server, stream, slot }) catch {
+            server.leave(slot, stream);
             continue;
         };
         thread.detach();
@@ -339,6 +409,7 @@ pub fn main(init: std.process.Init) !void {
 }
 
 test {
+    _ = connections;
     _ = @import("wire.zig");
     _ = @import("service.zig");
 }

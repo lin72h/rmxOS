@@ -79,6 +79,37 @@ const Answer = struct {
     }
 };
 
+// The tokens given out, by their digests, oldest first. One that has paired
+// stays; of the others only the newest are kept, since anybody can ask for one.
+const Clients = struct {
+    const unpaired_limit = 1024;
+
+    known: std.AutoArrayHashMapUnmanaged(Digest, struct { paired: bool }) = .empty,
+    unpaired: usize = 0,
+
+    fn contains(clients: *const Clients, token: Digest) bool {
+        return clients.known.contains(token);
+    }
+
+    fn add(clients: *Clients, a: Allocator, token: Digest) !void {
+        try clients.known.putNoClobber(a, token, .{ .paired = false });
+        clients.unpaired += 1;
+        if (clients.unpaired <= unpaired_limit) return;
+        const oldest = for (clients.known.values(), 0..) |client, index| {
+            if (!client.paired) break index;
+        } else unreachable;
+        clients.known.orderedRemoveAt(oldest);
+        clients.unpaired -= 1;
+    }
+
+    fn setPaired(clients: *Clients, token: Digest) void {
+        const client = clients.known.getPtr(token).?;
+        if (client.paired) return;
+        client.paired = true;
+        clients.unpaired -= 1;
+    }
+};
+
 const State = struct {
     mode: []const u8 = mode,
     sessionId: []const u8,
@@ -110,7 +141,7 @@ pub const Service = struct {
     engine: timeline.Engine,
     mutex: Io.Mutex = .init,
     pairing: Pairing = .{},
-    clients: std.AutoHashMapUnmanaged(Digest, void) = .empty,
+    clients: Clients = .{},
     session_id: [36]u8 = undefined,
     owner: ?Digest = null,
     disk: Answer,
@@ -431,6 +462,7 @@ pub const Service = struct {
                         .paired => {
                             const transfer = service.owner != null and !service.owns(token);
                             service.owner = token;
+                            service.clients.setPaired(token);
                             try service.emit(.{ ._tag = "SessionChanged", .change = if (transfer) "transferred" else "paired" });
                             return Reply.ok(a, .{ .state = service.state(token) });
                         },
@@ -442,7 +474,7 @@ pub const Service = struct {
                     try service.io.randomSecure(&random);
                     new_token = std.fmt.bytesToHex(random, .lower);
                     token = tokenDigest(&new_token);
-                    try service.clients.putNoClobber(service.a, token, {});
+                    try service.clients.add(service.a, token);
                     break :blk &new_token;
                 };
                 return Reply.ok(a, .{ .mode = mode, .clientToken = text, .state = service.state(token), .hardware = snapshot.hardware, .versions = versionsOf(snapshot) });
@@ -641,4 +673,65 @@ test "retry journal keeps positive increasing frame IDs" {
     try journal.append(arena.allocator(), .{ ._tag = "Phase" });
     try std.testing.expectEqualStrings("id: 1\ndata: {\"id\":1,\"event\":{\"_tag\":\"Cancelled\"}}\n\n", journal.entries.items[0]);
     try std.testing.expectEqualStrings("id: 2\ndata: {\"id\":2,\"event\":{\"_tag\":\"Phase\"}}\n\n", journal.entries.items[1]);
+}
+
+// A service with the fixtures' lists and machine, driven as main.zig drives it.
+const TestBench = struct {
+    fixture: machine.Fixture = .{ .path = "fixtures/plan-ok.json" },
+    dry_run: timeline.Timeline = .{ .speed = 1 },
+    service: Service = undefined,
+    token: []const u8 = "",
+
+    fn start(bench: *TestBench, a: Allocator) !void {
+        const io = std.testing.io;
+        const lists = try machine.Lists.read(a, io, "fixtures/lists");
+        bench.service = try Service.init(a, io, .{ .context = bench, .readFn = read }, lists, bench.dry_run.engine());
+        _ = try bench.service.issueCode();
+    }
+
+    fn read(context: *const anyopaque, a: Allocator, io: Io) !machine.Snapshot {
+        const bench: *const TestBench = @ptrCast(@alignCast(context));
+        return bench.fixture.provider().read(a, io);
+    }
+
+    fn call(bench: *TestBench, a: Allocator, route: Route, body: []const u8, status: std.http.Status) !Value {
+        const reply = try bench.service.handle(a, .{ .route = route, .token = bench.token, .input = try wire.decode(a, body) });
+        std.testing.expectEqual(status, reply.json.status) catch |err| {
+            std.debug.print("{s}: {s}\n", .{ @tagName(route), reply.json.body });
+            return err;
+        };
+        return std.json.parseFromSliceLeaky(Value, a, reply.json.body, .{});
+    }
+
+    fn pair(bench: *TestBench, a: Allocator) !void {
+        bench.token = (try bench.call(a, .session, "{}", .ok)).object.get("clientToken").?.string;
+        _ = try bench.call(a, .pair, try std.fmt.allocPrint(a, "{{\"code\":\"{s}\"}}", .{&bench.service.pairing.code}), .ok);
+    }
+};
+
+test "of the tokens that never paired only the newest are kept" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var bench: TestBench = .{};
+    try bench.start(a);
+    try bench.pair(a);
+    const paired = bench.token;
+    bench.token = "";
+    const early = (try bench.call(a, .session, "{}", .ok)).object.get("clientToken").?.string;
+    var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer scratch.deinit();
+    for (0..Clients.unpaired_limit + 50) |_| {
+        _ = try bench.call(scratch.allocator(), .session, "{}", .ok);
+        _ = scratch.reset(.retain_capacity);
+    }
+    const last = (try bench.call(a, .session, "{}", .ok)).object.get("clientToken").?.string;
+    try std.testing.expectEqual(Clients.unpaired_limit, bench.service.clients.unpaired);
+    try std.testing.expectEqual(Clients.unpaired_limit + 1, bench.service.clients.known.count());
+    bench.token = paired;
+    _ = try bench.call(a, .disks, "{}", .ok);
+    bench.token = last;
+    _ = try bench.call(a, .disks, "{}", .ok);
+    bench.token = early;
+    _ = try bench.call(a, .disks, "{}", .forbidden);
 }
