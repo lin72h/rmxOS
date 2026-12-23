@@ -4514,10 +4514,29 @@ sctp_add_vtag_to_timewait(uint32_t tag, uint16_t lport, uint16_t rport)
 	}
 }
 
+static void
+sctp_clean_up_reasm(struct sctp_tcb *stcb, struct sctp_queued_to_read *control)
+{
+	struct sctp_tmit_chunk *chk, *nchk;
+
+	TAILQ_FOREACH_SAFE(chk, &control->reasm, sctp_next, nchk) {
+		TAILQ_REMOVE(&control->reasm, chk, sctp_next);
+		if (chk->data) {
+			sctp_m_freem(chk->data);
+			chk->data = NULL;
+		}
+		if (chk->holds_key_ref)
+			sctp_auth_key_release(stcb, chk->auth_keyid, SCTP_SO_LOCKED);
+		sctp_free_remote_addr(chk->whoTo);
+		SCTP_ZONE_FREE(SCTP_BASE_INFO(ipi_zone_chunk), chk);
+		SCTP_DECR_CHK_COUNT();
+		/* sa_ignore FREED_MEMORY */
+	}
+}
+
 void
 sctp_clean_up_stream(struct sctp_tcb *stcb, struct sctp_readhead *rh)
 {
-	struct sctp_tmit_chunk *chk, *nchk;
 	struct sctp_queued_to_read *control, *ncontrol;
 
 	TAILQ_FOREACH_SAFE(control, rh, next_instrm, ncontrol) {
@@ -4531,19 +4550,7 @@ sctp_clean_up_stream(struct sctp_tcb *stcb, struct sctp_readhead *rh)
 			}
 		}
 		/* Reassembly free? */
-		TAILQ_FOREACH_SAFE(chk, &control->reasm, sctp_next, nchk) {
-			TAILQ_REMOVE(&control->reasm, chk, sctp_next);
-			if (chk->data) {
-				sctp_m_freem(chk->data);
-				chk->data = NULL;
-			}
-			if (chk->holds_key_ref)
-				sctp_auth_key_release(stcb, chk->auth_keyid, SCTP_SO_LOCKED);
-			sctp_free_remote_addr(chk->whoTo);
-			SCTP_ZONE_FREE(SCTP_BASE_INFO(ipi_zone_chunk), chk);
-			SCTP_DECR_CHK_COUNT();
-			/* sa_ignore FREED_MEMORY */
-		}
+		sctp_clean_up_reasm(stcb, control);
 		/*
 		 * We don't free the address here since all the net's were
 		 * freed above.
@@ -4656,6 +4663,22 @@ sctp_free_assoc(struct sctp_inpcb *inp, struct sctp_tcb *stcb, int from_inpcbfre
 						    SCTP_PARTIAL_DELIVERY_ABORTED,
 						    (void *)sq,
 						    SCTP_SO_LOCKED);
+					}
+					/*
+					 * Once it has an end, the reader
+					 * may free it, so it must not stay
+					 * on the stream queue.
+					 */
+					if (sq->on_strm_q == SCTP_ON_ORDERED) {
+						TAILQ_REMOVE(&stcb->asoc.strmin[sq->sinfo_stream].inqueue,
+						    sq, next_instrm);
+						sq->on_strm_q = 0;
+						sctp_clean_up_reasm(stcb, sq);
+					} else if (sq->on_strm_q == SCTP_ON_UNORDERED) {
+						TAILQ_REMOVE(&stcb->asoc.strmin[sq->sinfo_stream].uno_inqueue,
+						    sq, next_instrm);
+						sq->on_strm_q = 0;
+						sctp_clean_up_reasm(stcb, sq);
 					}
 					/* Add an end to wake them */
 					sq->end_added = 1;
