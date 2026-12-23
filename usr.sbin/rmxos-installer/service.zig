@@ -678,6 +678,7 @@ test "retry journal keeps positive increasing frame IDs" {
 // A service with the fixtures' lists and machine, driven as main.zig drives it.
 const TestBench = struct {
     fixture: machine.Fixture = .{ .path = "fixtures/plan-ok.json" },
+    other_serial: bool = false,
     dry_run: timeline.Timeline = .{ .speed = 1 },
     service: Service = undefined,
     token: []const u8 = "",
@@ -691,7 +692,9 @@ const TestBench = struct {
 
     fn read(context: *const anyopaque, a: Allocator, io: Io) !machine.Snapshot {
         const bench: *const TestBench = @ptrCast(@alignCast(context));
-        return bench.fixture.provider().read(a, io);
+        const snapshot = try bench.fixture.provider().read(a, io);
+        if (bench.other_serial) @constCast(&snapshot.hardware.disks[0]).serial = "ANOTHER-DISK";
+        return snapshot;
     }
 
     fn call(bench: *TestBench, a: Allocator, route: Route, body: []const u8, status: std.http.Status) !Value {
@@ -706,6 +709,20 @@ const TestBench = struct {
     fn pair(bench: *TestBench, a: Allocator) !void {
         bench.token = (try bench.call(a, .session, "{}", .ok)).object.get("clientToken").?.string;
         _ = try bench.call(a, .pair, try std.fmt.allocPrint(a, "{{\"code\":\"{s}\"}}", .{&bench.service.pairing.code}), .ok);
+    }
+
+    const disk = "\"disk\":{\"device\":\"/dev/ada0\",\"model\":\"Mock SSD\",\"serial\":\"MOCK-SSD-001\",\"sizeBytes\":274877906944}";
+
+    fn account(bench: *TestBench, a: Allocator, password: []const u8) !void {
+        _ = try bench.call(a, .account, try std.fmt.allocPrint(a, "{{\"fullName\":\"A B\",\"shortName\":\"anna\",\"password\":\"{s}\"}}", .{password}), .ok);
+    }
+
+    fn answer(bench: *TestBench, a: Allocator) !void {
+        try bench.pair(a);
+        _ = try bench.call(a, .disk, "{" ++ disk ++ "}", .ok);
+        _ = try bench.call(a, .system, "{\"system\":{\"hostName\":\"rx9\",\"timeZone\":\"Pacific/Auckland\",\"keyboardLayout\":\"us\"}}", .ok);
+        _ = try bench.call(a, .network, "{\"network\":{\"mode\":\"dhcp\",\"interfaceId\":\"em0\"}}", .ok);
+        try bench.account(a, "first-long-password");
     }
 };
 
@@ -734,4 +751,33 @@ test "of the tokens that never paired only the newest are kept" {
     _ = try bench.call(a, .disks, "{}", .ok);
     bench.token = early;
     _ = try bench.call(a, .disks, "{}", .forbidden);
+}
+
+test "Install looks at the disk again: another disk under the name is refused" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var bench: TestBench = .{};
+    try bench.start(a);
+    try bench.answer(a);
+    const install = "{\"confirmErase\":true," ++ TestBench.disk ++ "}";
+    bench.other_serial = true;
+    const refusal = try bench.call(a, .install, install, .conflict);
+    try std.testing.expectEqualStrings("DiskIdentityMismatch", refusal.object.get("_tag").?.string);
+    try std.testing.expect(!bench.service.running);
+    bench.other_serial = false;
+    _ = try bench.call(a, .install, install, .ok);
+}
+
+test "a new password leaves nothing of the old one" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var bench: TestBench = .{};
+    try bench.start(a);
+    try bench.answer(a);
+    try bench.account(a, "short-one");
+    try std.testing.expectEqual("short-one".len, bench.service.password_len);
+    try std.testing.expectEqualStrings("short-one", bench.service.password[0..bench.service.password_len]);
+    try std.testing.expect(std.mem.allEqual(u8, bench.service.password[bench.service.password_len..], 0));
 }
